@@ -25,7 +25,15 @@ Proxy credentials are encrypted via Electron safeStorage (Windows DPAPI or macOS
 
 **Advanced** stores startup tabs, a note, window size, device scale, preferred web languages, WebRTC IP handling, default location permissions and graphics privacy settings per profile. Browser language preferences affect web languages. Chrome's UI language follows the platform. Graphics privacy can block WebGL, Canvas pixel readback or both.
 
-Use the shield button to run **Network & Privacy Diagnostics**. IPv4 and IPv6 are checked separately through ipify. Browser values come from an isolated local Chrome sample. A private DevTools pipe applies the optional QA User-Agent, time zone and simulated location to the local sample page. The DNS check compares a reserved test hostname against Chrome NetLog and the local proxy gateway. The WebRTC check samples ICE candidates without a STUN server. These checks describe the sample and do not rule out other resolver or WebRTC paths.
+Use the shield button to run **Network & Privacy Diagnostics**. IPv4 is checked through ipify with ipinfo as a backup. IPv6 is checked separately through ipify. Browser values come from an isolated local Chrome sample. A private DevTools pipe applies the optional QA User-Agent, time zone and simulated location to the local sample page. The DNS check compares a reserved test hostname against Chrome NetLog and the local proxy gateway. The WebRTC check samples ICE candidates without a STUN server. These checks describe the sample and do not rule out other resolver or WebRTC paths.
+
+## Proxy list import
+
+Click **Import proxies** on Profiles or Connections. Paste one proxy per line, up to 500, and select the default type for entries without a scheme. HTTP, HTTPS and SOCKS5 are supported. The preview masks passwords, lists parsing errors and checks duplicates against the saved profiles and the current batch. Duplicate checks include the type, normalized host, port, username and password. Turn off **Skip duplicates** to keep repeated entries.
+
+Supported entries include `host:port{Remark}`, `host:port:username:password{Remark}`, `socks5://host:port[https://provider.example/change]{Remark}`, `http://[2001:db8::1]:8000[https://provider.example/change]{Remark}` and `socks5://username:password@host:port[https://provider.example/change]{Remark}`. Both suffixes are optional. URL credentials support percent-encoding. An explicit `socks5h://` scheme is accepted as SOCKS5.
+
+Each imported entry creates a profile. Its remark becomes the profile note and, when present, the profile name. Passwords and Change IP URLs are encrypted using safeStorage. Change IP URLs are stored for the profile and can be replaced or removed in its editor. Importing does not call these URLs. Any invalid line or encryption error cancels the entire import.
 
 ## Android Emulator
 
@@ -41,7 +49,7 @@ Android Chrome stores its browsing data in the selected AVD. Proxied profiles se
 
 Use **Screen zoom** and **Expand viewer** to enlarge Android. **Phone-size Chrome** opens desktop Chrome in a small window with the profile's existing connection and browser data. It starts without an Android SDK or emulator.
 
-The connection check contacts [ipify](https://www.ipify.org/) through the same local proxy gateway Chrome uses. It verifies the route to that endpoint. Proxied profiles block launch if the check fails, and are launched with a fixed gateway and no direct fallback for proxied web requests. This setting applies to browser web requests and does not serve as an operating-system VPN or firewall.
+The connection check contacts [ipify](https://www.ipify.org/) through the same local proxy gateway Chrome uses. If that check fails, it tries [ipinfo](https://ipinfo.io/) through the same gateway. Each service has a ten-second request limit. Authentication rejection stops the check immediately. A backup result identifies its service and retains the first failure in a tooltip and diagnostics. Proxy tunnel errors include available SOCKS destination error codes. Proxied profiles block launch if both checks fail, and are launched with a fixed gateway and no direct fallback for proxied web requests. This setting applies to browser web requests and does not serve as an operating-system VPN or firewall.
 
 ## Development
 

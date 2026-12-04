@@ -183,7 +183,7 @@ function validateProfile(input) {
   if (!name || name.length > 100) throw Error('Enter a profile name between 1 and 100 characters.');
   const scheme = input.scheme;
   const advanced = validateAdvanced(input);
-  if (scheme === 'direct') return {name, scheme, host: '', port: null, username: '', password: '', ...advanced};
+  if (scheme === 'direct') return {name, scheme, host: '', port: null, username: '', password: '', changeIpUrl:'', ...advanced};
   if (!['http', 'https', 'socks5'].includes(scheme)) throw Error('Choose a proxy protocol.');
   const host = typeof input.host === 'string' ? input.host.trim() : '';
   if (!isIP(host) && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i.test(host)) {
@@ -194,7 +194,70 @@ function validateProfile(input) {
   const username = typeof input.username === 'string' ? input.username : '';
   const password = typeof input.password === 'string' ? input.password : '';
   if (password && !username) throw Error('Enter the proxy username.');
-  return {name, scheme, host, port, username, password, ...advanced};
+  const changeIpUrl = typeof input.changeIpUrl === 'string' ? input.changeIpUrl.trim() : '';
+  const rotation = changeIpUrl && URL.parse(changeIpUrl);
+  if (changeIpUrl && (!rotation || !['http:', 'https:'].includes(rotation.protocol) || rotation.username || rotation.password || changeIpUrl.length > 2048)) {
+    throw Error('Change IP URL must be an HTTP or HTTPS address without embedded credentials, up to 2048 characters.');
+  }
+  return {name, scheme, host, port, username, password, changeIpUrl, ...advanced};
+}
+
+function parseProxyList(text, defaultScheme = 'socks5') {
+  if (typeof text !== 'string' || text.length > 1000000) throw Error('Enter a proxy list up to 1 MB.');
+  if (!['http','https','socks5'].includes(defaultScheme)) throw Error('Choose HTTP, HTTPS or SOCKS5 as the default type.');
+  const lines = text.split(/\r?\n/).map((value,index) => ({value:value.trim(), line:index + 1})).filter(row => row.value);
+  if (!lines.length || lines.length > 500) throw Error('Enter between 1 and 500 proxies, one per line.');
+  const entries = [];
+  const errors = [];
+  for (const row of lines) {
+    try {
+      let value = row.value;
+      let notes = '';
+      let changeIpUrl = '';
+      const remark = /\{([^{}]*)\}$/.exec(value);
+      if (remark) { notes = remark[1].trim(); value = value.slice(0, remark.index); }
+      const rotation = /\[https?:\/\//i.exec(value);
+      if (rotation) {
+        if (!value.endsWith(']')) throw Error('Close the Change IP URL with ].');
+        changeIpUrl = value.slice(rotation.index + 1,-1);
+        value = value.slice(0, rotation.index);
+      }
+      const type = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value);
+      const scheme = type ? type[1].toLowerCase().replace(/^socks5h$/, 'socks5') : defaultScheme;
+      if (type) value = value.slice(type[0].length);
+      if (value.endsWith('/')) value = value.slice(0,-1);
+      let username = '';
+      let password = '';
+      const at = value.lastIndexOf('@');
+      if (at >= 0) {
+        const credentials = value.slice(0,at);
+        const separator = credentials.indexOf(':');
+        if (separator < 0) throw Error('Use username:password@host:port for URL credentials.');
+        username = decodeURIComponent(credentials.slice(0,separator));
+        password = decodeURIComponent(credentials.slice(separator + 1));
+        value = value.slice(at + 1);
+      }
+      const address = /^(?:\[([^\]]+)\]|([^:[\]]+)):(\d+)(?::([^:]*):(.*))?$/.exec(value);
+      if (!address) throw Error('Use host:port, host:port:username:password or a proxy URL. Put IPv6 hosts in [].');
+      if (address[4] !== undefined) {
+        if (at >= 0) throw Error('Use a single credentials format per proxy.');
+        username = address[4]; password = address[5];
+      }
+      const host = address[1] ?? address[2];
+      if (address[1] && isIP(host) !== 6) throw Error('Only IPv6 hosts use [].');
+      const profile = validateProfile({name:notes.slice(0,100) || host + ':' + address[3], scheme, host,
+        port:address[3], username, password, notes, changeIpUrl});
+      entries.push({line:row.line, profile});
+    } catch (error) {
+      errors.push({line:row.line, message:error instanceof URIError ? 'Use valid percent-encoding in URL credentials.' : error.message});
+    }
+  }
+  return {entries, errors};
+}
+
+function proxyIdentity(profile) {
+  const host = isIP(profile.host) === 6 ? new URL('http://[' + profile.host + ']').hostname : (profile.host ?? '').toLowerCase();
+  return JSON.stringify([profile.scheme,host,profile.port,profile.username ?? '']);
 }
 
 function upstreamUrl(profile) {
@@ -204,10 +267,10 @@ function upstreamUrl(profile) {
   return scheme + '://' + auth + address + ':' + port;
 }
 
-function publicProfile({secret, ...profile}) {
+function publicProfile({secret, rotationSecret, ...profile}) {
   return {notes: '', startupUrls: [], windowPreset: 'default', preferredLanguages: [],
     webRtcPolicy: 'chrome-default', locationPermission: 'chrome-default', graphicsPrivacy: 'chrome-default',
-    ...profile, hasPassword: Boolean(secret)};
+    ...profile, hasPassword: Boolean(secret), hasChangeIpUrl:Boolean(rotationSecret)};
 }
 
 class ProfileStore {
@@ -233,27 +296,73 @@ class ProfileStore {
   async get(id) {
     const row = (await this.read()).find(profile => profile.id === id);
     if (!row) throw Error('Profile not found.');
-    return {...publicProfile(row), password: row.secret ? await this.crypto.decrypt(Buffer.from(row.secret, 'base64')) : ''};
+    return {...publicProfile(row), password: row.secret ? await this.crypto.decrypt(Buffer.from(row.secret, 'base64')) : '',
+      changeIpUrl:row.rotationSecret ? await this.crypto.decrypt(Buffer.from(row.rotationSecret, 'base64')) : ''};
   }
 
   save(input) {
     return this.change(async rows => {
-      const {password, ...data} = validateProfile(input);
+      const {password, changeIpUrl, ...data} = validateProfile(input);
       const index = input.id ? rows.findIndex(row => row.id === input.id) : -1;
       if (input.id && index === -1) throw Error('Profile not found.');
       const previous = rows[index];
       const sameProxy = previous && ['scheme', 'host', 'port', 'username'].every(key => previous[key] === data[key]);
       const secret = password ? (await this.crypto.encrypt(password)).toString('base64') :
         (sameProxy && !input.clearPassword ? previous.secret : undefined);
+      const rotationSecret = changeIpUrl ? (await this.crypto.encrypt(changeIpUrl)).toString('base64') :
+        (sameProxy && !input.clearChangeIpUrl ? previous.rotationSecret : undefined);
       const profile = {
         ...data,
         id: previous?.id ?? randomUUID(),
         createdAt: previous?.createdAt ?? new Date().toISOString(),
-        secret
+        secret, rotationSecret
       };
       if (previous) rows[index] = profile;
       else rows.push(profile);
       return publicProfile(profile);
+    });
+  }
+
+  async planProxyImport(input, rows) {
+    const parsed = parseProxyList(input?.text, input?.scheme);
+    const identities = new Set(parsed.entries.map(entry => proxyIdentity(entry.profile)));
+    const known = new Set();
+    for (const row of rows) {
+      if (!identities.has(proxyIdentity(row))) continue;
+      const password = row.secret ? await this.crypto.decrypt(Buffer.from(row.secret,'base64')) : '';
+      known.add(proxyIdentity(row) + JSON.stringify(password));
+    }
+    const entries = parsed.entries.map(entry => {
+      const key = proxyIdentity(entry.profile) + JSON.stringify(entry.profile.password);
+      const duplicate = known.has(key);
+      known.add(key);
+      return {...entry, duplicate, skip:duplicate && input.skipDuplicates !== false};
+    });
+    return {entries, errors:parsed.errors};
+  }
+
+  async previewProxies(input) {
+    await this.writes;
+    const plan = await this.planProxyImport(input, await this.read());
+    return {errors:plan.errors, entries:plan.entries.map(({profile, ...entry}) => ({...entry,
+      scheme:profile.scheme, host:profile.host, port:profile.port, username:profile.username, notes:profile.notes,
+      hasPassword:Boolean(profile.password), changeIpHost:profile.changeIpUrl ? new URL(profile.changeIpUrl).host : ''}))};
+  }
+
+  importProxies(input) {
+    return this.change(async rows => {
+      const plan = await this.planProxyImport(input, rows);
+      if (plan.errors.length) throw Error(plan.errors.map(error => 'Line ' + error.line + ': ' + error.message).join('\n'));
+      const profiles = [];
+      for (const entry of plan.entries.filter(entry => !entry.skip)) {
+        const {password, changeIpUrl, ...data} = entry.profile;
+        const secret = password ? (await this.crypto.encrypt(password)).toString('base64') : undefined;
+        const rotationSecret = changeIpUrl ? (await this.crypto.encrypt(changeIpUrl)).toString('base64') : undefined;
+        const profile = {...data, id:randomUUID(), createdAt:new Date().toISOString(), secret, rotationSecret};
+        rows.push(profile);
+        profiles.push(publicProfile(profile));
+      }
+      return {profiles, imported:profiles.length, skipped:plan.entries.length - profiles.length};
     });
   }
 
@@ -281,4 +390,4 @@ class ProfileStore {
   }
 }
 
-module.exports = {buildChromeArgs, chromeCandidates, validateProfile, upstreamUrl, ProfileStore, applyChromePreferences};
+module.exports = {buildChromeArgs, chromeCandidates, validateProfile, upstreamUrl, ProfileStore, applyChromePreferences, parseProxyList};

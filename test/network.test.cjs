@@ -103,4 +103,75 @@ test('preserves authenticated SOCKS5 connections and reports rejected credential
   t.after(rejected.close);
   assert.equal((await checkIp(accepted.url, url)).ip, '192.0.2.8');
   await assert.rejects(checkIp(rejected.url, url), {kind:'auth'});
+  await server.close();
+  await assert.rejects(checkIp(accepted.url, url), error => {
+    assert.match(error.message, /connect to the proxy server.*ECONNREFUSED/);
+    assert.equal(error.kind, 'upstream');
+    return true;
+  });
+});
+
+test('retains the SOCKS destination error instead of blaming proxy configuration', async t => {
+  const upstream = net.createServer(socket => {
+    let handshake = false;
+    socket.on('data', () => {
+      if (!handshake) {
+        handshake = true;
+        socket.write(Buffer.from([5, 0]));
+      } else {
+        socket.end(Buffer.from([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
+      }
+    });
+  });
+  const server = await serve(upstream);
+  t.after(server.close);
+  const gateway = await openProxy({scheme:'socks5',host:'127.0.0.1',port:server.port,username:'',password:''});
+  t.after(gateway.close);
+  await assert.rejects(checkIp(gateway.url, 'https://ip-check.invalid/'), error => {
+    assert.match(error.message, /HostUnreachable/);
+    assert.doesNotMatch(error.message, /Check its configuration/);
+    assert.equal(error.kind, 'upstream');
+    return true;
+  });
+});
+
+test('falls back to a second IP service through the same gateway and stops on auth rejection', async t => {
+  const observed = [];
+  const gatewayServer = http.createServer();
+  gatewayServer.on('connect', (request, socket) => {
+    observed.push(request.url);
+    if (request.url === 'auth.invalid:80') {
+      socket.end('HTTP/1.1 597 Auth Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    } else if (request.url === 'first.invalid:80') {
+      socket.end('HTTP/1.1 599 Socks5 proxy rejected connection - HostUnreachable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    } else {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      const body = '{"ip":"192.0.2.9"}';
+      socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body));
+    }
+  });
+  const server = await serve(gatewayServer);
+  t.after(server.close);
+  const url = 'http://127.0.0.1:' + server.port;
+  const endpoints = ['http://first.invalid/', 'http://second.invalid/'];
+  const result = await checkIp(url, endpoints);
+  assert.equal(result.ip, '192.0.2.9');
+  assert.equal(result.source, endpoints[1]);
+  assert.match(result.warning, /first.invalid.*HostUnreachable/);
+  assert.deepEqual(observed, ['first.invalid:80','second.invalid:80']);
+  observed.length = 0;
+  await assert.rejects(checkIp(url, ['http://auth.invalid/', ...endpoints]), {kind:'auth'});
+  assert.deepEqual(observed, ['auth.invalid:80']);
+  observed.length = 0;
+  const [unreachable, authentication] = await Promise.allSettled([
+    checkIp(url, [endpoints[0], endpoints[0]]),
+    checkIp(url, 'http://auth.invalid/')
+  ]);
+  assert.equal(unreachable.status, 'rejected');
+  assert.equal(unreachable.reason.kind, 'check');
+  assert.match(unreachable.reason.message, /HostUnreachable/);
+  assert.equal(authentication.status, 'rejected');
+  assert.equal(authentication.reason.kind, 'auth');
+  assert.equal(observed.filter(host => host === 'first.invalid:80').length, 2);
+  assert.equal(observed.filter(host => host === 'auth.invalid:80').length, 1);
 });

@@ -41,6 +41,27 @@ main { min-width: 0; }
 .btn .ti { font-size: 16px; }
 .btn-primary { --tblr-btn-bg: var(--green); --tblr-btn-border-color: var(--green); --tblr-btn-hover-bg: #214c39; --tblr-btn-hover-border-color: #214c39; }
 .new-button { padding: 9px 14px; white-space: nowrap; }
+.heading-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.rotation-label { margin-top: 12px; margin-bottom: 5px; }
+#proxy-import { width: min(1050px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: hidden; }
+#proxy-import-form { display: flex; flex-direction: column; max-height: inherit; }
+#proxy-import :is(.dialog-head, .dialog-footer) { flex: none; }
+body:has(#proxy-import[open]) { overflow: hidden; }
+#proxy-import .import-body { gap: 10px; flex: 1; min-height: 0; max-height: none; }
+.import-options { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
+.import-options .form-select { margin-top: 6px; min-width: 165px; }
+.import-options .form-check { margin-bottom: 8px; }
+.import-text { font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.65; resize: vertical; min-height: 135px; }
+.import-formats { padding: 10px 12px; background: #f0f4ed; border: 1px solid var(--line); border-radius: 8px; }
+.import-formats summary { cursor: pointer; font-size: 12px; font-weight: 650; color: var(--green); }
+.import-formats code { display: block; padding: 3px 0; background: none; color: #35593f; font-size: 11px; overflow-wrap: anywhere; }
+.import-formats .meta { margin-top: 6px; }
+.import-preview { overflow: auto; max-height: 285px; border: 1px solid var(--line); border-radius: 9px; }
+.import-preview .table { font-size: 11px; }
+.import-preview thead { position: sticky; top: 0; z-index: 1; }
+.import-preview .table td { padding: 9px; max-width: 240px; overflow-wrap: anywhere; }
+.import-skipped { color: var(--muted); }
+#proxy-import-error { white-space: pre-wrap; }
 .overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px; margin-bottom: 21px; }
 .summary { display: flex; align-items: center; gap: 12px; min-height: 83px; padding: 13px; background: #fcfdfb; border: 1px solid var(--line); border-radius: 11px; }
 .summary-icon, .empty-icon, .avatar-mark { display: grid; flex: none; place-items: center; border-radius: 10px; width: 39px; height: 39px; font-size: 19px; }

@@ -90,6 +90,11 @@ function profileRow(profile) {
   if (profile.result?.ip) {
     const details = element('span', 'meta', profile.result.duration + ' ms · ' + new Date(profile.result.checkedAt).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}));
     checked.append(element('strong', '', profile.result.ip), details);
+    if (profile.result.warning) {
+      const source = element('span', 'meta', 'Verified via ' + new URL(profile.result.source).hostname);
+      source.title = profile.result.warning;
+      checked.append(source);
+    }
   } else if (profile.result?.error) {
     checked.append(element('span', 'meta failed', profile.result.error));
   } else {
@@ -145,7 +150,7 @@ function updateFields() {
   $('proxy-fields').hidden = !hasProxy;
   form.host.required = hasProxy;
   form.port.required = hasProxy;
-  for (const field of ['host', 'port', 'username', 'password', 'clearPassword']) {
+  for (const field of ['host', 'port', 'username', 'password', 'clearPassword', 'changeIpUrl', 'clearChangeIpUrl']) {
     form.elements[field].disabled = !hasProxy;
   }
 }
@@ -157,9 +162,11 @@ function showEditor(profile) {
   $('editor-title').textContent = profile ? 'Edit profile' : 'New profile';
   $('form-error').hidden = true;
   $('clear-wrap').hidden = !profile?.hasPassword;
+  $('clear-rotation-wrap').hidden = !profile?.hasChangeIpUrl;
   $('host-os').textContent = workspace.hostOs ?? 'Unknown';
   $('advanced').open = false;
   form.password.placeholder = profile?.hasPassword ? 'Saved password' : 'Optional';
+  form.elements.changeIpUrl.placeholder = profile?.hasChangeIpUrl ? 'Saved URL' : 'Optional';
   if (profile) {
     for (const field of ['name', 'scheme', 'host', 'port', 'username', 'notes', 'windowWidth', 'windowHeight',
       'scaleFactor', 'browserLanguage', 'qaUserAgent', 'qaTimezone', 'qaLatitude', 'qaLongitude']) {
@@ -179,6 +186,106 @@ function showEditor(profile) {
   $('editor').showModal();
   form.elements.name.focus();
 }
+
+let proxyPreviewSequence = 0;
+let proxyPreviewTimer;
+let proxyImportBusy = false;
+
+function proxyImportInput() {
+  return {text:$('proxy-import-text').value, scheme:$('proxy-import-scheme').value,
+    skipDuplicates:$('proxy-import-duplicates').checked};
+}
+
+function scheduleProxyPreview() {
+  proxyPreviewSequence++;
+  clearTimeout(proxyPreviewTimer);
+  $('proxy-import-save').disabled = true;
+  $('proxy-import-preview').hidden = true;
+  $('proxy-import-error').hidden = true;
+  $('proxy-import-status').textContent = 'Reading proxy list…';
+  proxyPreviewTimer = setTimeout(previewProxyImport,250);
+}
+
+async function previewProxyImport() {
+  const sequence = proxyPreviewSequence;
+  if (!$('proxy-import-text').value.trim()) {
+    $('proxy-import-status').textContent = 'Paste proxies to preview them.';
+    return;
+  }
+  try {
+    const preview = await api.previewProxies(proxyImportInput());
+    if (sequence !== proxyPreviewSequence || !$('proxy-import').open) return;
+    const count = preview.entries.filter(entry => !entry.skip).length;
+    const skipped = preview.entries.filter(entry => entry.skip).length;
+    const rows = preview.entries.map(entry => {
+      const row = element('tr');
+      const host = entry.host.includes(':') ? '[' + entry.host + ']' : entry.host;
+      const status = entry.skip ? 'Duplicate · skipped' : entry.duplicate ? 'Duplicate · included' : 'Ready';
+      row.append(...[entry.line,entry.scheme.toUpperCase() + ' · ' + host + ':' + entry.port,
+        entry.username || '—', entry.hasPassword ? '••••••••' : '—',entry.changeIpHost || '—',entry.notes || '—',status]
+        .map(value => element('td','',String(value))));
+      row.lastElementChild.className = entry.skip ? 'import-skipped' : 'running';
+      return row;
+    });
+    for (const error of preview.errors) {
+      const row = element('tr');
+      const message = element('td','failed',error.message);
+      message.colSpan = 6;
+      row.append(element('td','',String(error.line)),message);
+      rows.push(row);
+    }
+    $('proxy-import-rows').replaceChildren(...rows);
+    $('proxy-import-preview').hidden = !rows.length;
+    $('proxy-import-status').textContent = count + ' ready · ' + skipped + ' skipped · ' + preview.errors.length + ' errors';
+    $('proxy-import-save').disabled = proxyImportBusy || !count || Boolean(preview.errors.length);
+  } catch (error) {
+    if (sequence !== proxyPreviewSequence || !$('proxy-import').open) return;
+    $('proxy-import-status').textContent = error.message;
+  }
+}
+
+$('import-proxies').addEventListener('click', () => {
+  $('proxy-import-form').reset();
+  $('proxy-import-rows').replaceChildren();
+  $('proxy-import-preview').hidden = true;
+  $('proxy-import-error').hidden = true;
+  $('proxy-import-save').disabled = true;
+  $('proxy-import-status').textContent = 'Paste proxies to preview them.';
+  $('proxy-import').showModal();
+  $('proxy-import-text').focus();
+});
+$('proxy-import-text').addEventListener('input',scheduleProxyPreview);
+for (const id of ['proxy-import-scheme','proxy-import-duplicates']) $(id).addEventListener('change',scheduleProxyPreview);
+for (const id of ['proxy-import-dismiss','proxy-import-cancel']) $(id).addEventListener('click', () => $('proxy-import').close());
+$('proxy-import').addEventListener('cancel', event => {if (proxyImportBusy) event.preventDefault();});
+$('proxy-import').addEventListener('close', () => {
+  proxyPreviewSequence++;
+  clearTimeout(proxyPreviewTimer);
+  $('proxy-import-text').value = '';
+  $('proxy-import-rows').replaceChildren();
+});
+$('proxy-import-form').addEventListener('submit',async event => {
+  event.preventDefault();
+  if (proxyImportBusy || $('proxy-import-save').disabled) return;
+  proxyImportBusy = true;
+  const input = proxyImportInput();
+  for (const control of event.currentTarget.elements) control.disabled = true;
+  $('proxy-import-error').hidden = true;
+  $('proxy-import-status').textContent = 'Saving proxy profiles…';
+  try {
+    const result = await api.importProxies(input);
+    $('proxy-import').close();
+    notify(result.imported + ' proxy profiles imported · ' + result.skipped + ' duplicates skipped');
+    await refresh();
+  } catch (error) {
+    $('proxy-import-error').textContent = error.message;
+    $('proxy-import-error').hidden = false;
+  } finally {
+    proxyImportBusy = false;
+    for (const control of $('proxy-import-form').elements) control.disabled = false;
+    if ($('proxy-import').open) await previewProxyImport();
+  }
+});
 
 let diagnosticSequence = 0;
 let androidSequence = 0;
@@ -515,6 +622,8 @@ async function showDiagnostics(profile) {
     const address = result => result.ip ? result.ip + ' · ' + result.duration + ' ms' : result.error;
     add('Public IPv4', address(route.ipv4));
     add('Public IPv6', address(route.ipv6));
+    if (route.ipv4.source) add('IPv4 check service', new URL(route.ipv4.source).hostname);
+    if (route.ipv4.warning) add('IPv4 check warning', route.ipv4.warning);
     add('Proxy authentication', route.authentication);
     if (browser.error) {
       status.textContent = 'Network checks complete. Browser diagnostics unavailable.';
@@ -522,7 +631,7 @@ async function showDiagnostics(profile) {
       return;
     }
     const {native, qa, dns, warnings} = browser;
-    status.textContent = 'IP and response time from ipify. Browser values measured in a separate, local headless Chrome session.';
+    status.textContent = 'IP and response time measured through the configured connection. Browser values measured in a separate, local headless Chrome session.';
     add('DNS sample', dns);
     add('WebRTC IP sample', native.ice
       ? native.ice.numericAddresses + ' numeric IP candidate(s), ' + native.ice.mdnsAddresses + ' mDNS, ' + native.ice.udpCandidates + ' UDP. ' +

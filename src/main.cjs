@@ -262,6 +262,8 @@ if (!app.requestSingleInstanceLock()) {
       return true;
     }));
     register('profile:open', id => exclusive(id, () => openProfile(id)));
+    register('proxy:preview', input => store.previewProxies(input));
+    register('proxy:import', input => exclusive('proxy-import', () => store.importProxies(input)));
     register('profile:open-phone-size', id => exclusive(id, () => openProfile(id, true)));
     register('profile:test', id => exclusive(id, () => testRoute(id)));
     register('profile:diagnose', id => exclusive(id, () => diagnoseProfile(id)));

@@ -9,6 +9,8 @@ async function invoke(channel, input) {
 contextBridge.exposeInMainWorld('desk', {
   read: () => invoke('workspace:read'),
   save: profile => invoke('profile:save', profile),
+  previewProxies: options => invoke('proxy:preview', options),
+  importProxies: options => invoke('proxy:import', options),
   remove: id => invoke('profile:remove', id),
   open: id => invoke('profile:open', id),
   openPhoneSize: id => invoke('profile:open-phone-size', id),
