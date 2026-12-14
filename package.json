@@ -14,7 +14,10 @@
     "@fontsource-variable/inter": "5.3.0",
     "@tabler/core": "1.7.4",
     "@tabler/icons-webfont": "3.51.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "proxy-chain": "3.0.3",
+    "ssh2": "^1.17.0",
     "undici": "7.30.2"
   },
   "devDependencies": {

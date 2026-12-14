@@ -8,18 +8,21 @@ const {ProfileStore, buildChromeArgs, chromeCandidates, applyChromePreferences} 
 const {openProxy, checkIp, inspectRoute} = require('./network.cjs');
 const {createDnsProbe, probeBrowser} = require('./diagnostics.cjs');
 const {findAndroidTools, defaultAndroidUrl, createAndroidLauncher, androidSetupSpec, launchAndroidSetup} = require('./android.cjs');
+const {SshStore, SshManager} = require('./ssh.cjs');
 
 const page = path.join(__dirname, 'index.html');
 const active = new Map();
 const busy = new Set();
 const results = new Map();
 const android = createAndroidLauncher();
+const sshManager = new SshManager();
 let androidViewer;
 let androidOpening;
 const androidSetup = {status:'idle', log:'', restartRequired:false};
 let setupUpdate;
 let window;
 let store;
+let sshStore;
 
 async function findChrome() {
   for (const candidate of chromeCandidates(process.platform, process.env, app.getPath('home'))) {
@@ -199,6 +202,16 @@ function register(channel, handler) {
   });
 }
 
+function sendToWindow(channel, payload) {
+  if (window && !window.isDestroyed()) window.webContents.send(channel, payload);
+}
+
+async function findProfile(id) {
+  const profile = (await store.list()).find(item => item.id === id);
+  if (!profile) throw Error('Profile not found.');
+  return profile;
+}
+
 function createWindow() {
   window = new BrowserWindow({
     width: 1240,
@@ -218,7 +231,10 @@ function createWindow() {
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   window.once('ready-to-show', () => window.show());
-  window.on('closed', () => {window = null;});
+  window.on('closed', () => {
+    sshManager.closeAll();
+    window = null;
+  });
   window.loadFile(page);
 }
 
@@ -233,10 +249,12 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId('com.profiledesk.desktop');
-    store = new ProfileStore(app.getPath('userData'), {
+    const cryptoAdapter = {
       encrypt: text => safeStorage.encryptStringAsync(text),
       decrypt: async buffer => (await safeStorage.decryptStringAsync(buffer)).result
-    });
+    };
+    store = new ProfileStore(app.getPath('userData'), cryptoAdapter);
+    sshStore = new SshStore(app.getPath('userData'), cryptoAdapter);
 
     register('workspace:read', async () => ({
       chrome: Boolean(await findChrome()),
@@ -258,6 +276,7 @@ if (!app.requestSingleInstanceLock()) {
       if (active.has(id)) throw Error('Close the Chrome window before removing its profile.');
       if (androidOpening === id || androidViewer?.id === id) throw Error('Stop Android before removing this profile.');
       await store.remove(id);
+      await sshStore.removeConfig(id);
       results.delete(id);
       return true;
     }));
@@ -330,6 +349,53 @@ if (!app.requestSingleInstanceLock()) {
     register('android:stop', id => stopAndroidViewer(viewerFor(id)));
     register('android:setup', startAndroidSetup);
     register('android:license', () => shell.openExternal('https://developer.android.com/studio#terms-and-conditions').then(() => true));
+    register('ssh:state', async id => {
+      const profile = await findProfile(id);
+      const [config, presets] = await Promise.all([
+        sshStore.getConfig(profile.id, profile.host),
+        sshStore.listPresets()
+      ]);
+      return { config, presets };
+    });
+    register('ssh:config-save', async input => {
+      const profile = await findProfile(input?.profileId);
+      return sshStore.saveConfig(profile.id, input, profile.host);
+    });
+    register('ssh:test', async input => {
+      const profile = await findProfile(input?.profileId);
+      const credentials = await sshStore.getCredentials(profile.id, profile.host, input?.useOverrides ? input : null);
+      return sshManager.testConnection(credentials);
+    });
+    register('ssh:preset-save', async input => {
+      const preset = await sshStore.savePreset(input);
+      return { preset, presets: await sshStore.listPresets() };
+    });
+    register('ssh:preset-remove', async id => {
+      await sshStore.removePreset(id);
+      return { presets: await sshStore.listPresets() };
+    });
+    register('ssh:shell-open', async input => {
+      const profile = await findProfile(input?.profileId);
+      const credentials = await sshStore.getCredentials(profile.id, profile.host);
+      return sshManager.openShell(credentials, { cols: input?.cols, rows: input?.rows }, {
+        onData: payload => sendToWindow('ssh:shell-data', payload),
+        onClose: payload => sendToWindow('ssh:shell-close', payload)
+      });
+    });
+    register('ssh:shell-write', input => sshManager.writeShell(input?.sessionId, input?.data));
+    register('ssh:shell-resize', input => sshManager.resizeShell(input?.sessionId, input));
+    register('ssh:shell-close', sessionId => sshManager.closeShell(sessionId));
+    register('ssh:preset-run', async input => {
+      const profile = await findProfile(input?.profileId);
+      const preset = await sshStore.getPreset(input?.presetId);
+      const credentials = await sshStore.getCredentials(profile.id, profile.host);
+      const started = sshManager.startCommand(credentials, preset.command, {
+        onData: payload => sendToWindow('ssh:run-data', payload),
+        onDone: payload => sendToWindow('ssh:run-done', payload)
+      });
+      return { ...started, presetId: preset.id, presetName: preset.name };
+    });
+    register('ssh:run-cancel', runId => sshManager.cancelRun(runId));
     createWindow();
     app.on('activate', () => {if (!window) createWindow();});
   });
@@ -339,6 +405,7 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.on('before-quit', event => {
     if (!active.size && !busy.size && androidSetup.status !== 'running' && !androidOpening) {
+      sshManager.closeAll();
       if (!androidViewer?.device.startedHere) return;
       event.preventDefault();
       if (!androidViewer.stopping) {

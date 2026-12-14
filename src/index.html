@@ -2,13 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Profile Desk</title>
   <link rel="stylesheet" href="../node_modules/@tabler/core/dist/css/tabler.min.css">
   <link rel="stylesheet" href="../node_modules/@tabler/icons-webfont/dist/tabler-icons.min.css">
   <link rel="stylesheet" href="../node_modules/@fontsource-variable/inter/index.css">
+  <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
   <link rel="stylesheet" href="styles.css">
+  <script src="../node_modules/@xterm/xterm/lib/xterm.js" defer></script>
+  <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js" defer></script>
   <script src="renderer.js" defer></script>
 </head>
 <body>
@@ -286,6 +289,154 @@
         </div>
       </footer>
     </form>
+  </dialog>
+  <dialog id="tools" aria-labelledby="tools-title">
+    <div class="tools-shell">
+      <div class="tools-header">
+        <div class="tools-identity">
+          <span class="tools-mark"><i class="ti ti-terminal-2" aria-hidden="true"></i></span>
+          <div>
+            <h2 id="tools-title">SSH Tools</h2>
+            <p id="tools-subtitle"></p>
+          </div>
+        </div>
+        <div class="tools-header-actions">
+          <button type="button" class="icon-button" id="tools-expand" aria-pressed="false" aria-label="Expand SSH Tools" title="Expand SSH Tools"><i class="ti ti-maximize" aria-hidden="true"></i></button>
+          <button type="button" class="icon-button" id="tools-dismiss" aria-label="Close SSH Tools" title="Close SSH Tools"><i class="ti ti-x" aria-hidden="true"></i></button>
+        </div>
+      </div>
+      <div class="tools-tabs" role="tablist" aria-label="SSH tools sections">
+        <button type="button" class="tools-tab selected" role="tab" id="tools-tab-manual" data-tools-tab="manual" aria-selected="true" aria-controls="tools-panel-manual">
+          <i class="ti ti-terminal-2" aria-hidden="true"></i> Manual SSH
+        </button>
+        <button type="button" class="tools-tab" role="tab" id="tools-tab-presets" data-tools-tab="presets" aria-selected="false" aria-controls="tools-panel-presets">
+          <i class="ti ti-bolt" aria-hidden="true"></i> Presets <span class="tools-badge" id="tools-presets-count">0</span>
+        </button>
+        <button type="button" class="tools-tab" role="tab" id="tools-tab-config" data-tools-tab="config" aria-selected="false" aria-controls="tools-panel-config">
+          <i class="ti ti-settings" aria-hidden="true"></i> Config <span class="tools-config-dot" id="tools-config-dot" hidden title="SSH password not saved yet"></span>
+        </button>
+      </div>
+      <div class="tools-status-bar" id="tools-status-bar" data-state="idle">
+        <span class="tools-status-dot" aria-hidden="true"></span>
+        <p id="tools-status" role="status">Ready</p>
+      </div>
+      <section class="tools-panel" id="tools-panel-manual" role="tabpanel" aria-labelledby="tools-tab-manual">
+        <div class="tools-panel-bar">
+          <span class="tools-target-chip" id="ssh-manual-target"></span>
+          <div class="tools-bar-actions">
+            <button type="button" class="btn btn-sm" id="ssh-manual-clear" title="Clear terminal"><i class="ti ti-eraser" aria-hidden="true"></i> Clear</button>
+            <button type="button" class="btn btn-sm tools-danger-btn" id="ssh-manual-disconnect" hidden><i class="ti ti-plug-connected-x" aria-hidden="true"></i> Disconnect</button>
+            <button type="button" class="btn btn-sm btn-primary" id="ssh-manual-connect"><i class="ti ti-plug-connected" aria-hidden="true"></i> Connect</button>
+          </div>
+        </div>
+        <div class="tools-hint" id="ssh-manual-hint" hidden>
+          <i class="ti ti-alert-circle" aria-hidden="true"></i>
+          <span id="ssh-manual-hint-text">Save your SSH password in Config once so Manual SSH and Presets connect automatically.</span>
+          <button type="button" class="btn btn-sm" id="ssh-manual-open-config">Open Config</button>
+        </div>
+        <div class="ssh-terminal-wrap">
+          <div id="ssh-terminal-host" class="ssh-terminal-host"></div>
+          <div id="ssh-terminal-overlay" class="ssh-terminal-overlay">
+            <div class="ssh-overlay-card">
+              <i class="ti ti-terminal-2" aria-hidden="true"></i>
+              <strong id="ssh-overlay-title">Ready to open SSH terminal</strong>
+              <p id="ssh-overlay-target"></p>
+              <button type="button" class="btn btn-primary" id="ssh-overlay-connect"><i class="ti ti-plug-connected" aria-hidden="true"></i> Connect SSH</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="tools-panel" id="tools-panel-presets" role="tabpanel" aria-labelledby="tools-tab-presets" hidden>
+        <div class="tools-panel-bar">
+          <span class="tools-target-chip" id="ssh-presets-target"></span>
+          <div class="tools-bar-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="ssh-preset-new"><i class="ti ti-plus" aria-hidden="true"></i> New preset</button>
+          </div>
+        </div>
+        <div class="tools-hint" id="ssh-presets-hint" hidden>
+          <i class="ti ti-alert-circle" aria-hidden="true"></i>
+          <span id="ssh-presets-hint-text">Save your SSH host and password in Config first so presets run instantly without prompts.</span>
+          <button type="button" class="btn btn-sm" id="ssh-presets-open-config">Open Config</button>
+        </div>
+        <form class="ssh-preset-editor" id="ssh-preset-form" hidden>
+          <div class="ssh-preset-editor-head">
+            <strong id="ssh-preset-form-title">New preset</strong>
+            <button type="button" class="icon-button" id="ssh-preset-cancel-x" aria-label="Cancel preset edit"><i class="ti ti-x" aria-hidden="true"></i></button>
+          </div>
+          <label class="form-label" for="ssh-preset-name">Preset name</label>
+          <input class="form-control" id="ssh-preset-name" name="name" maxlength="100" placeholder="e.g. Restart SOCKS5 or Setup server" required>
+          <label class="form-label" for="ssh-preset-command">SSH command (multi-line supported)</label>
+          <textarea class="form-control ssh-preset-textarea" id="ssh-preset-command" name="command" rows="8" maxlength="100000" spellcheck="false" placeholder="# Paste any single or multi-line bash command&#10;apt update&#10;systemctl restart danted" required></textarea>
+          <small class="meta">Clicking Run executes the entire command immediately over SSH using this profile's Config.</small>
+          <p class="form-error" id="ssh-preset-error" role="alert" hidden></p>
+          <div class="ssh-preset-editor-actions">
+            <button type="button" class="btn btn-sm" id="ssh-preset-cancel">Cancel</button>
+            <button type="submit" class="btn btn-sm btn-primary" id="ssh-preset-save"><i class="ti ti-check" aria-hidden="true"></i> Save preset</button>
+          </div>
+        </form>
+        <div class="ssh-presets-scroll">
+          <div id="ssh-presets-list" class="ssh-presets-list"></div>
+          <div id="ssh-presets-empty" class="ssh-presets-empty" hidden>
+            <div class="empty-icon"><i class="ti ti-bolt" aria-hidden="true"></i></div>
+            <h3>No command presets yet</h3>
+            <p>Save long or multi-line SSH commands once and execute them in a single click on any proxy.</p>
+            <button type="button" class="btn btn-outline-primary btn-sm" id="ssh-presets-empty-new"><i class="ti ti-plus" aria-hidden="true"></i> Create preset</button>
+          </div>
+        </div>
+        <div class="ssh-output-panel" id="ssh-output-panel" hidden>
+          <div class="ssh-output-bar">
+            <div class="ssh-output-title">
+              <strong id="ssh-output-name">Preset output</strong>
+              <span class="ssh-output-badge" id="ssh-output-badge"></span>
+            </div>
+            <div class="tools-bar-actions">
+              <button type="button" class="btn btn-sm tools-danger-btn" id="ssh-output-stop" hidden><i class="ti ti-player-stop" aria-hidden="true"></i> Stop</button>
+              <button type="button" class="icon-button" id="ssh-output-copy" aria-label="Copy output" title="Copy output"><i class="ti ti-copy" aria-hidden="true"></i></button>
+              <button type="button" class="icon-button" id="ssh-output-clear" aria-label="Clear output" title="Clear output"><i class="ti ti-eraser" aria-hidden="true"></i></button>
+            </div>
+          </div>
+          <pre id="ssh-output-log" class="ssh-output-log" tabindex="0" aria-label="Preset SSH output"></pre>
+        </div>
+      </section>
+      <section class="tools-panel tools-config-panel" id="tools-panel-config" role="tabpanel" aria-labelledby="tools-tab-config" hidden>
+        <form id="ssh-config-form" class="ssh-config-form">
+          <div class="ssh-config-info" id="ssh-config-proxy-info"></div>
+          <div class="field-grid">
+            <label class="form-label">SSH Host / IP
+              <input class="form-control" id="ssh-cfg-host" name="host" autocomplete="off" placeholder="e.g. 192.255.160.240">
+            </label>
+            <label class="form-label">Port
+              <input class="form-control" id="ssh-cfg-port" name="port" type="number" min="1" max="65535" value="22" placeholder="22">
+            </label>
+          </div>
+          <div class="ssh-host-reset-row" id="ssh-host-reset-row" hidden>
+            <small class="meta" id="ssh-host-reset-note"></small>
+            <button type="button" class="btn btn-link btn-sm" id="ssh-host-reset">Use proxy IP</button>
+          </div>
+          <div class="field-grid credentials">
+            <label class="form-label">Username
+              <input class="form-control" id="ssh-cfg-username" name="username" autocomplete="off" value="root" placeholder="root">
+            </label>
+            <label class="form-label">Password
+              <div class="ssh-password-wrap">
+                <input class="form-control" id="ssh-cfg-password" name="password" type="password" autocomplete="new-password" placeholder="Enter SSH password">
+                <button type="button" class="icon-button ssh-password-toggle" id="ssh-cfg-toggle-pass" aria-label="Show password" title="Show password"><i class="ti ti-eye" aria-hidden="true"></i></button>
+              </div>
+            </label>
+          </div>
+          <label class="form-check" id="ssh-cfg-clear-wrap" hidden>
+            <input class="form-check-input" id="ssh-cfg-clear" name="clearPassword" type="checkbox">
+            <span class="form-check-label">Remove saved SSH password</span>
+          </label>
+          <small class="meta">Credentials are stored encrypted on this device and used automatically by Manual SSH and Presets.</small>
+          <p class="ssh-config-feedback" id="ssh-config-feedback" role="status" hidden></p>
+          <div class="ssh-config-actions">
+            <button type="button" class="btn" id="ssh-config-test"><i class="ti ti-plug-connected" aria-hidden="true"></i> Test SSH</button>
+            <button type="submit" class="btn btn-primary" id="ssh-config-save"><i class="ti ti-check" aria-hidden="true"></i> Save config</button>
+          </div>
+        </form>
+      </section>
+    </div>
   </dialog>
   <div id="toast" class="notice" role="status" hidden></div>
 </body>

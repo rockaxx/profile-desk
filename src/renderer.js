@@ -112,6 +112,16 @@ function profileRow(profile) {
   );
   if (view === 'profiles') {
     buttons.append(action('Open in Android', 'device-mobile', () => showAndroid(profile), busy));
+  }
+  const toolsButton = element('button', 'btn btn-sm tools-button');
+  toolsButton.type = 'button';
+  toolsButton.title = 'SSH Tools';
+  toolsButton.setAttribute('aria-label', 'SSH Tools');
+  toolsButton.disabled = busy;
+  toolsButton.append(icon('tool'), document.createTextNode('Tools'));
+  toolsButton.addEventListener('click', () => showTools(profile));
+  buttons.append(toolsButton);
+  if (view === 'profiles') {
     buttons.append(action(profile.running ? 'Open now' : 'Open', 'external-link', () => run(profile, api.open), busy || profile.running || !workspace.chrome, true));
   }
   controls.append(buttons);
@@ -715,4 +725,724 @@ for (const button of document.querySelectorAll('[data-view]')) {
 
 api.onChange(refresh);
 api.onQuitBlocked(message => notify(message, true));
+
+let toolsSequence = 0;
+let toolsProfile = null;
+let toolsConfig = null;
+let toolsPresets = [];
+let toolsTab = 'manual';
+let sshTerm = null;
+let sshFitAddon = null;
+let sshResizeObserver = null;
+let sshSessionId = null;
+let sshConnecting = false;
+let sshRunId = null;
+let sshPresetEditingId = null;
+const pendingShellEvents = new Map();
+const pendingRunEvents = new Map();
+
+function formatSshTarget(config) {
+  if (!config) return 'Not configured';
+  const host = config.effectiveHost || 'No host';
+  const user = config.username || 'root';
+  const port = config.port || 22;
+  return `${user}@${host}:${port}`;
+}
+
+function setToolsStatus(state, text) {
+  $('tools-status-bar').dataset.state = state;
+  $('tools-status').textContent = text;
+}
+
+function stripAnsi(text) {
+  return String(text || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\r\n?/g, '\n');
+}
+
+function setToolsExpanded(expanded) {
+  const button = $('tools-expand');
+  $('tools').classList.toggle('is-expanded', expanded);
+  button.setAttribute('aria-pressed', String(expanded));
+  button.title = expanded ? 'Restore SSH Tools' : 'Expand SSH Tools';
+  button.setAttribute('aria-label', button.title);
+  button.firstElementChild.className = expanded ? 'ti ti-minimize' : 'ti ti-maximize';
+  fitTerminalSoon();
+}
+
+function fitTerminalSoon() {
+  requestAnimationFrame(() => {
+    if (!sshFitAddon || !$('tools').open || $('tools-panel-manual').hidden) return;
+    try { sshFitAddon.fit(); } catch {}
+  });
+}
+
+function ensureTerminal() {
+  if (sshTerm || typeof window.Terminal !== 'function') return sshTerm;
+  const FitCtor = window.FitAddon?.FitAddon ?? window.FitAddon;
+  sshTerm = new window.Terminal({
+    cursorBlink: true,
+    convertEol: false,
+    fontFamily: "ui-monospace, 'Cascadia Mono', Consolas, 'SFMono-Regular', monospace",
+    fontSize: 13,
+    lineHeight: 1.35,
+    scrollback: 5000,
+    theme: {
+      background: '#121714',
+      foreground: '#e9f0ea',
+      cursor: '#cde9ae',
+      cursorAccent: '#121714',
+      selectionBackground: '#365842',
+      black: '#1c241f',
+      red: '#e07a72',
+      green: '#82c896',
+      yellow: '#e3bc72',
+      blue: '#7fb3d5',
+      magenta: '#c59ad6',
+      cyan: '#7ac7be',
+      white: '#e6eee7',
+      brightBlack: '#66756b',
+      brightRed: '#f29b94',
+      brightGreen: '#a8e2b8',
+      brightYellow: '#f2d394',
+      brightBlue: '#a4ceeb',
+      brightMagenta: '#d8b7e6',
+      brightCyan: '#9fe0d8',
+      brightWhite: '#ffffff'
+    }
+  });
+  if (typeof FitCtor === 'function') {
+    sshFitAddon = new FitCtor();
+    sshTerm.loadAddon(sshFitAddon);
+  }
+  const host = $('ssh-terminal-host');
+  sshTerm.open(host);
+  sshTerm.onData(data => {
+    if (sshSessionId) api.sshWriteShell(sshSessionId, data).catch(() => {});
+  });
+  sshTerm.onResize(({cols, rows}) => {
+    if (sshSessionId) api.sshResizeShell(sshSessionId, cols, rows).catch(() => {});
+  });
+  sshTerm.attachCustomKeyEventHandler(event => {
+    if (event.type !== 'keydown') return true;
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.key.toLowerCase() === 'c' && sshTerm.hasSelection()) {
+      navigator.clipboard?.writeText(sshTerm.getSelection()).catch(() => {});
+      sshTerm.clearSelection();
+      return false;
+    }
+    if (mod && event.key.toLowerCase() === 'v') {
+      navigator.clipboard?.readText().then(text => {
+        if (text && sshSessionId) api.sshWriteShell(sshSessionId, text).catch(() => {});
+      }).catch(() => {});
+      return false;
+    }
+    return true;
+  });
+  host.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    if (sshTerm.hasSelection()) {
+      navigator.clipboard?.writeText(sshTerm.getSelection()).catch(() => {});
+      sshTerm.clearSelection();
+    } else if (sshSessionId) {
+      navigator.clipboard?.readText().then(text => {
+        if (text && sshSessionId) api.sshWriteShell(sshSessionId, text).catch(() => {});
+      }).catch(() => {});
+    }
+  });
+  if (typeof ResizeObserver === 'function') {
+    sshResizeObserver = new ResizeObserver(() => fitTerminalSoon());
+    sshResizeObserver.observe(host);
+  }
+  return sshTerm;
+}
+
+function updateToolsChrome() {
+  if (!toolsProfile) return;
+  const target = formatSshTarget(toolsConfig);
+  $('tools-subtitle').textContent = toolsProfile.name + ' · ' + target;
+  $('ssh-manual-target').textContent = target;
+  $('ssh-presets-target').textContent = 'Target: ' + target;
+  $('ssh-overlay-target').textContent = target;
+  $('tools-presets-count').textContent = String(toolsPresets.length);
+  const missingCreds = !toolsConfig?.effectiveHost || !toolsConfig?.hasPassword;
+  $('tools-config-dot').hidden = !missingCreds;
+  $('ssh-manual-hint').hidden = Boolean(sshSessionId) || !missingCreds;
+  $('ssh-presets-hint').hidden = !missingCreds;
+  $('ssh-manual-hint-text').textContent = !toolsConfig?.effectiveHost
+    ? 'Set an SSH host and password in Config before connecting.'
+    : 'Save your SSH password in Config once so Manual SSH and Presets connect automatically without asking.';
+  $('ssh-presets-hint-text').textContent = !toolsConfig?.effectiveHost
+    ? 'Set an SSH host and password in Config so presets know where to connect.'
+    : 'Save your SSH password in Config once so presets run immediately in one click.';
+  updateManualButtons();
+  updateConfigResetRow();
+}
+
+function updateManualButtons() {
+  const connected = Boolean(sshSessionId);
+  const connectBtn = $('ssh-manual-connect');
+  const overlayBtn = $('ssh-overlay-connect');
+  connectBtn.disabled = sshConnecting;
+  overlayBtn.disabled = sshConnecting;
+  connectBtn.replaceChildren(
+    icon(connected ? 'refresh' : 'plug-connected'),
+    document.createTextNode(sshConnecting ? 'Connecting…' : connected ? 'Reconnect' : 'Connect')
+  );
+  overlayBtn.replaceChildren(
+    icon('plug-connected'),
+    document.createTextNode(sshConnecting ? 'Connecting…' : 'Connect SSH')
+  );
+  $('ssh-manual-disconnect').hidden = !connected;
+  $('ssh-terminal-overlay').hidden = connected || sshConnecting;
+}
+
+function setToolsTab(tab) {
+  toolsTab = tab;
+  for (const button of document.querySelectorAll('[data-tools-tab]')) {
+    const active = button.dataset.toolsTab === tab;
+    button.classList.toggle('selected', active);
+    button.setAttribute('aria-selected', String(active));
+  }
+  $('tools-panel-manual').hidden = tab !== 'manual';
+  $('tools-panel-presets').hidden = tab !== 'presets';
+  $('tools-panel-config').hidden = tab !== 'config';
+  if (tab === 'manual') {
+    ensureTerminal();
+    fitTerminalSoon();
+    if (sshSessionId) sshTerm?.focus();
+  }
+}
+
+function populateConfigForm() {
+  if (!toolsConfig) return;
+  const form = $('ssh-config-form');
+  form.reset();
+  $('ssh-cfg-host').value = toolsConfig.effectiveHost || '';
+  $('ssh-cfg-port').value = toolsConfig.port ?? 22;
+  $('ssh-cfg-username').value = toolsConfig.username || 'root';
+  const passInput = $('ssh-cfg-password');
+  passInput.type = 'password';
+  passInput.value = '';
+  passInput.placeholder = toolsConfig.hasPassword ? 'Saved password (leave blank to keep)' : 'Enter SSH password';
+  $('ssh-cfg-toggle-pass').firstElementChild.className = 'ti ti-eye';
+  $('ssh-cfg-clear').checked = false;
+  $('ssh-cfg-clear-wrap').hidden = !toolsConfig.hasPassword;
+  $('ssh-config-feedback').hidden = true;
+  const info = $('ssh-config-proxy-info');
+  info.replaceChildren(
+    icon('route'),
+    document.createTextNode(toolsConfig.proxyHost
+      ? 'Auto-detected proxy IP: ' + toolsConfig.proxyHost + ' (editable below if SSH uses a different IP).'
+      : 'Direct profile — enter the SSH host IP or hostname below.')
+  );
+  updateConfigResetRow();
+}
+
+function updateConfigResetRow() {
+  const row = $('ssh-host-reset-row');
+  if (!toolsConfig?.proxyHost) {
+    row.hidden = true;
+    return;
+  }
+  const current = $('ssh-cfg-host').value.trim();
+  const differs = current !== toolsConfig.proxyHost;
+  row.hidden = !differs;
+  $('ssh-host-reset-note').textContent = 'Default proxy IP: ' + toolsConfig.proxyHost;
+}
+
+function renderPresets() {
+  const list = $('ssh-presets-list');
+  const empty = $('ssh-presets-empty');
+  $('tools-presets-count').textContent = String(toolsPresets.length);
+  empty.hidden = Boolean(toolsPresets.length);
+  const running = Boolean(sshRunId);
+  const cards = toolsPresets.map(preset => {
+    const card = element('div', 'ssh-preset-card');
+    const meta = element('div', 'ssh-preset-meta');
+    const head = element('div', 'ssh-preset-head');
+    const lineCount = preset.command.split('\n').length;
+    head.append(
+      element('strong', '', preset.name),
+      element('span', 'ssh-preset-lines', lineCount === 1 ? '1 line' : lineCount + ' lines')
+    );
+    const previewLines = preset.command.split('\n').slice(0, 2).join('\n');
+    const preview = element('pre', 'ssh-preset-preview', lineCount > 2 ? previewLines + '\n…' : previewLines);
+    preview.title = preset.command;
+    meta.append(head, preview);
+
+    const actions = element('div', 'ssh-preset-actions');
+    const runBtn = element('button', 'btn btn-sm btn-primary');
+    runBtn.type = 'button';
+    runBtn.disabled = running;
+    runBtn.title = 'Run preset via SSH';
+    runBtn.append(icon('bolt'), document.createTextNode('Run'));
+    runBtn.addEventListener('click', () => runPreset(preset));
+
+    const editBtn = action('Edit preset', 'pencil', () => openPresetEditor(preset), running);
+    const deleteBtn = action('Delete preset', 'trash', () => deletePreset(preset), running);
+    actions.append(runBtn, editBtn, deleteBtn);
+    card.append(meta, actions);
+    return card;
+  });
+  list.replaceChildren(...cards);
+}
+
+function openPresetEditor(preset = null) {
+  sshPresetEditingId = preset?.id ?? null;
+  $('ssh-preset-form-title').textContent = preset ? 'Edit preset' : 'New preset';
+  $('ssh-preset-name').value = preset?.name ?? '';
+  $('ssh-preset-command').value = preset?.command ?? '';
+  $('ssh-preset-error').hidden = true;
+  $('ssh-preset-form').hidden = false;
+  $('ssh-preset-name').focus();
+}
+
+function closePresetEditor() {
+  sshPresetEditingId = null;
+  $('ssh-preset-form').hidden = true;
+  $('ssh-preset-error').hidden = true;
+  $('ssh-preset-form').reset();
+}
+
+async function deletePreset(preset) {
+  const sequence = toolsSequence;
+  try {
+    const {presets} = await api.sshRemovePreset(preset.id);
+    if (sequence !== toolsSequence) return;
+    toolsPresets = presets;
+    if (sshPresetEditingId === preset.id) closePresetEditor();
+    renderPresets();
+    notify('Preset removed');
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function appendPresetOutput(text, kind = 'stdout') {
+  const log = $('ssh-output-log');
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  const cleaned = stripAnsi(text);
+  if (kind === 'stdout') {
+    log.append(document.createTextNode(cleaned));
+  } else {
+    log.append(element('span', kind === 'stderr' ? 'ssh-output-stderr' : 'ssh-output-sys', cleaned));
+  }
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+async function runPreset(preset) {
+  if (!toolsProfile || sshRunId) return;
+  if (!toolsConfig?.effectiveHost) {
+    setToolsTab('config');
+    setToolsStatus('error', 'Configure an SSH host first.');
+    $('ssh-cfg-host').focus();
+    return;
+  }
+  const sequence = toolsSequence;
+  const target = formatSshTarget(toolsConfig);
+  $('ssh-output-panel').hidden = false;
+  $('ssh-output-name').textContent = preset.name;
+  const badge = $('ssh-output-badge');
+  badge.className = 'ssh-output-badge running';
+  badge.textContent = 'Running…';
+  $('ssh-output-stop').hidden = false;
+  $('ssh-output-stop').disabled = false;
+  $('ssh-output-log').replaceChildren();
+  appendPresetOutput(`$ Running "${preset.name}" on ${target}…\n`, 'sys');
+  setToolsStatus('busy', `Running preset "${preset.name}" on ${target}…`);
+  sshRunId = 'starting';
+  renderPresets();
+  try {
+    const started = await api.sshRunPreset(toolsProfile.id, preset.id);
+    if (sequence !== toolsSequence) {
+      api.sshCancelRun(started.runId).catch(() => {});
+      return;
+    }
+    sshRunId = started.runId;
+    const queued = pendingRunEvents.get(started.runId);
+    if (queued) {
+      pendingRunEvents.delete(started.runId);
+      for (const item of queued) {
+        if (item.type === 'data') handleRunData(item.payload);
+        else if (item.type === 'done') handleRunDone(item.payload);
+      }
+    }
+  } catch (error) {
+    if (sequence !== toolsSequence) return;
+    sshRunId = null;
+    badge.className = 'ssh-output-badge err';
+    badge.textContent = 'Error';
+    $('ssh-output-stop').hidden = true;
+    appendPresetOutput('\n[Error] ' + error.message + '\n', 'stderr');
+    setToolsStatus('error', error.message);
+    renderPresets();
+  }
+}
+
+async function connectManualSsh() {
+  if (!toolsProfile || sshConnecting) return;
+  if (!toolsConfig?.effectiveHost) {
+    setToolsTab('config');
+    setToolsStatus('error', 'Configure an SSH host first.');
+    $('ssh-cfg-host').focus();
+    return;
+  }
+  const sequence = toolsSequence;
+  if (sshSessionId) {
+    const previous = sshSessionId;
+    sshSessionId = null;
+    await api.sshCloseShell(previous).catch(() => {});
+  }
+  ensureTerminal();
+  fitTerminalSoon();
+  sshConnecting = true;
+  updateManualButtons();
+  const target = formatSshTarget(toolsConfig);
+  setToolsStatus('busy', 'Connecting to ' + target + '…');
+  sshTerm?.reset();
+  sshTerm?.writeln('\x1b[90mConnecting to ' + target + '…\x1b[0m');
+  const cols = sshTerm?.cols || 80;
+  const rows = sshTerm?.rows || 24;
+  try {
+    const session = await api.sshOpenShell({profileId: toolsProfile.id, cols, rows});
+    if (sequence !== toolsSequence) {
+      api.sshCloseShell(session.sessionId).catch(() => {});
+      return;
+    }
+    sshSessionId = session.sessionId;
+    sshConnecting = false;
+    updateToolsChrome();
+    setToolsStatus('live', 'Connected · ' + target);
+    fitTerminalSoon();
+    sshTerm?.focus();
+    const queuedShell = pendingShellEvents.get(session.sessionId);
+    if (queuedShell) {
+      pendingShellEvents.delete(session.sessionId);
+      for (const item of queuedShell) {
+        if (item.type === 'data') handleShellData(item.payload);
+        else if (item.type === 'close') handleShellClose(item.payload);
+      }
+    }
+  } catch (error) {
+    if (sequence !== toolsSequence) return;
+    sshConnecting = false;
+    sshSessionId = null;
+    updateToolsChrome();
+    setToolsStatus('error', error.message);
+    sshTerm?.writeln('\x1b[31m' + error.message + '\x1b[0m');
+  }
+}
+
+async function disconnectManualSsh() {
+  if (!sshSessionId) return;
+  const id = sshSessionId;
+  sshSessionId = null;
+  updateToolsChrome();
+  setToolsStatus('idle', 'Disconnected.');
+  sshTerm?.writeln('\r\n\x1b[90m[Disconnected]\x1b[0m');
+  await api.sshCloseShell(id).catch(() => {});
+}
+
+async function showTools(profile) {
+  const sequence = ++toolsSequence;
+  toolsProfile = profile;
+  toolsConfig = {
+    profileId: profile.id,
+    host: '',
+    proxyHost: profile.host || '',
+    effectiveHost: profile.host || '',
+    port: 22,
+    username: 'root',
+    hasPassword: false
+  };
+  toolsPresets = [];
+  sshSessionId = null;
+  sshConnecting = false;
+  sshRunId = null;
+  closePresetEditor();
+  $('ssh-output-panel').hidden = true;
+  $('ssh-output-log').replaceChildren();
+  setToolsExpanded(false);
+  setToolsTab('manual');
+  updateToolsChrome();
+  setToolsStatus('busy', 'Loading SSH configuration…');
+  $('tools').showModal();
+  ensureTerminal();
+  sshTerm?.reset();
+  fitTerminalSoon();
+  try {
+    const state = await api.sshState(profile.id);
+    if (sequence !== toolsSequence) return;
+    toolsConfig = state.config;
+    toolsPresets = state.presets;
+    populateConfigForm();
+    renderPresets();
+    updateToolsChrome();
+    if (!toolsConfig.effectiveHost) {
+      setToolsStatus('idle', 'Configure an SSH host and password in the Config tab.');
+    } else if (!toolsConfig.hasPassword) {
+      setToolsStatus('idle', 'Save your SSH password in Config for automatic login.');
+    } else {
+      setToolsStatus('idle', 'Ready · ' + formatSshTarget(toolsConfig));
+    }
+  } catch (error) {
+    if (sequence !== toolsSequence) return;
+    setToolsStatus('error', error.message);
+  }
+}
+
+for (const button of document.querySelectorAll('[data-tools-tab]')) {
+  button.addEventListener('click', () => setToolsTab(button.dataset.toolsTab));
+}
+for (const id of ['ssh-manual-open-config', 'ssh-presets-open-config']) {
+  $(id).addEventListener('click', () => {
+    setToolsTab('config');
+    (toolsConfig?.effectiveHost ? $('ssh-cfg-password') : $('ssh-cfg-host')).focus();
+  });
+}
+$('tools-expand').addEventListener('click', () => setToolsExpanded(!$('tools').classList.contains('is-expanded')));
+$('tools-dismiss').addEventListener('click', () => $('tools').close());
+$('tools').addEventListener('close', () => {
+  toolsSequence++;
+  if (sshSessionId) {
+    api.sshCloseShell(sshSessionId).catch(() => {});
+    sshSessionId = null;
+  }
+  if (sshRunId && sshRunId !== 'starting') {
+    api.sshCancelRun(sshRunId).catch(() => {});
+  }
+  sshRunId = null;
+  sshConnecting = false;
+  pendingShellEvents.clear();
+  pendingRunEvents.clear();
+  closePresetEditor();
+  setToolsExpanded(false);
+});
+
+for (const id of ['ssh-manual-connect', 'ssh-overlay-connect']) {
+  $(id).addEventListener('click', connectManualSsh);
+}
+$('ssh-manual-disconnect').addEventListener('click', disconnectManualSsh);
+$('ssh-manual-clear').addEventListener('click', () => sshTerm?.clear());
+
+for (const id of ['ssh-preset-new', 'ssh-presets-empty-new']) {
+  $(id).addEventListener('click', () => openPresetEditor(null));
+}
+for (const id of ['ssh-preset-cancel', 'ssh-preset-cancel-x']) {
+  $(id).addEventListener('click', closePresetEditor);
+}
+$('ssh-preset-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const sequence = toolsSequence;
+  const saveBtn = $('ssh-preset-save');
+  saveBtn.disabled = true;
+  $('ssh-preset-error').hidden = true;
+  try {
+    const {presets} = await api.sshSavePreset({
+      id: sshPresetEditingId ?? undefined,
+      name: $('ssh-preset-name').value,
+      command: $('ssh-preset-command').value
+    });
+    if (sequence !== toolsSequence) return;
+    toolsPresets = presets;
+    closePresetEditor();
+    renderPresets();
+    notify('Preset saved');
+  } catch (error) {
+    if (sequence !== toolsSequence) return;
+    $('ssh-preset-error').textContent = error.message;
+    $('ssh-preset-error').hidden = false;
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
+$('ssh-output-stop').addEventListener('click', () => {
+  if (!sshRunId || sshRunId === 'starting') return;
+  $('ssh-output-stop').disabled = true;
+  api.sshCancelRun(sshRunId).catch(() => {});
+});
+$('ssh-output-copy').addEventListener('click', () => {
+  const text = $('ssh-output-log').textContent;
+  if (!text) return;
+  navigator.clipboard?.writeText(text).then(() => notify('Output copied')).catch(() => notify('Could not copy output', true));
+});
+$('ssh-output-clear').addEventListener('click', () => {
+  $('ssh-output-log').replaceChildren();
+  if (!sshRunId) $('ssh-output-panel').hidden = true;
+});
+
+$('ssh-cfg-host').addEventListener('input', updateConfigResetRow);
+$('ssh-host-reset').addEventListener('click', () => {
+  if (!toolsConfig?.proxyHost) return;
+  $('ssh-cfg-host').value = toolsConfig.proxyHost;
+  updateConfigResetRow();
+});
+$('ssh-cfg-toggle-pass').addEventListener('click', () => {
+  const input = $('ssh-cfg-password');
+  const reveal = input.type === 'password';
+  input.type = reveal ? 'text' : 'password';
+  $('ssh-cfg-toggle-pass').firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
+  $('ssh-cfg-toggle-pass').title = reveal ? 'Hide password' : 'Show password';
+  $('ssh-cfg-toggle-pass').setAttribute('aria-label', $('ssh-cfg-toggle-pass').title);
+});
+
+function readConfigForm() {
+  return {
+    profileId: toolsProfile?.id,
+    host: $('ssh-cfg-host').value,
+    port: $('ssh-cfg-port').value,
+    username: $('ssh-cfg-username').value,
+    password: $('ssh-cfg-password').value,
+    clearPassword: $('ssh-cfg-clear').checked
+  };
+}
+
+$('ssh-config-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!toolsProfile) return;
+  const sequence = toolsSequence;
+  const saveBtn = $('ssh-config-save');
+  const feedback = $('ssh-config-feedback');
+  saveBtn.disabled = true;
+  feedback.hidden = true;
+  try {
+    const saved = await api.sshSaveConfig(readConfigForm());
+    if (sequence !== toolsSequence) return;
+    toolsConfig = saved;
+    populateConfigForm();
+    updateToolsChrome();
+    feedback.className = 'ssh-config-feedback ok';
+    feedback.textContent = 'SSH config saved · ' + formatSshTarget(saved);
+    feedback.hidden = false;
+    setToolsStatus('live', 'Config saved · ' + formatSshTarget(saved));
+    notify('SSH config saved');
+  } catch (error) {
+    if (sequence !== toolsSequence) return;
+    feedback.className = 'ssh-config-feedback err';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
+    setToolsStatus('error', error.message);
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
+$('ssh-config-test').addEventListener('click', async () => {
+  if (!toolsProfile) return;
+  const sequence = toolsSequence;
+  const testBtn = $('ssh-config-test');
+  const feedback = $('ssh-config-feedback');
+  testBtn.disabled = true;
+  feedback.hidden = true;
+  setToolsStatus('busy', 'Testing SSH connection…');
+  try {
+    const result = await api.sshTest({...readConfigForm(), useOverrides: true});
+    if (sequence !== toolsSequence) return;
+    const summary = 'Connected to ' + result.username + '@' + result.host + ':' + result.port +
+      (result.system ? ' · ' + result.system : '') + ' (' + result.duration + ' ms)';
+    feedback.className = 'ssh-config-feedback ok';
+    feedback.textContent = summary;
+    feedback.hidden = false;
+    setToolsStatus('live', summary);
+  } catch (error) {
+    if (sequence !== toolsSequence) return;
+    feedback.className = 'ssh-config-feedback err';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
+    setToolsStatus('error', error.message);
+  } finally {
+    testBtn.disabled = false;
+  }
+});
+
+function handleShellData({sessionId, data}) {
+  if (sessionId !== sshSessionId || !sshTerm) return;
+  sshTerm.write(data);
+}
+
+function handleShellClose({sessionId, reason}) {
+  if (sessionId !== sshSessionId) return;
+  sshSessionId = null;
+  updateToolsChrome();
+  const message = reason && reason !== 'closed' ? 'Disconnected · ' + reason : 'SSH session closed.';
+  setToolsStatus(reason && reason !== 'closed' ? 'error' : 'idle', message);
+  sshTerm?.writeln('\r\n\x1b[90m[' + message + ']\x1b[0m');
+}
+
+function handleRunData({runId, stream, data}) {
+  if (runId !== sshRunId) return;
+  appendPresetOutput(data, stream === 'stderr' ? 'stderr' : 'stdout');
+}
+
+function handleRunDone({runId, code, signal, error, cancelled, duration}) {
+  if (runId !== sshRunId) return;
+  sshRunId = null;
+  $('ssh-output-stop').hidden = true;
+  const badge = $('ssh-output-badge');
+  const secs = duration >= 1000 ? (duration / 1000).toFixed(1) + ' s' : duration + ' ms';
+  if (cancelled) {
+    badge.className = 'ssh-output-badge';
+    badge.textContent = 'Cancelled · ' + secs;
+    appendPresetOutput('\n[Cancelled]\n', 'sys');
+    setToolsStatus('idle', 'Preset execution cancelled.');
+  } else if (error) {
+    badge.className = 'ssh-output-badge err';
+    badge.textContent = 'Error';
+    appendPresetOutput('\n[Error] ' + error + '\n', 'stderr');
+    setToolsStatus('error', error);
+  } else if (code === 0) {
+    badge.className = 'ssh-output-badge ok';
+    badge.textContent = 'Exit 0 · ' + secs;
+    appendPresetOutput('\n[Done · exit 0 in ' + secs + ']\n', 'sys');
+    setToolsStatus('live', 'Preset finished (exit 0 · ' + secs + ')');
+  } else {
+    const label = signal ? 'Signal ' + signal : 'Exit ' + code;
+    badge.className = 'ssh-output-badge err';
+    badge.textContent = label + ' · ' + secs;
+    appendPresetOutput('\n[Finished · ' + label + ' in ' + secs + ']\n', 'stderr');
+    setToolsStatus('error', 'Preset exited with ' + label);
+  }
+  renderPresets();
+}
+
+api.onSshShellData(payload => {
+  if (sshConnecting && payload.sessionId !== sshSessionId) {
+    const list = pendingShellEvents.get(payload.sessionId) ?? [];
+    list.push({type: 'data', payload});
+    pendingShellEvents.set(payload.sessionId, list);
+    return;
+  }
+  handleShellData(payload);
+});
+
+api.onSshShellClose(payload => {
+  if (sshConnecting && payload.sessionId !== sshSessionId) {
+    const list = pendingShellEvents.get(payload.sessionId) ?? [];
+    list.push({type: 'close', payload});
+    pendingShellEvents.set(payload.sessionId, list);
+    return;
+  }
+  handleShellClose(payload);
+});
+
+api.onSshRunData(payload => {
+  if (sshRunId === 'starting') {
+    const list = pendingRunEvents.get(payload.runId) ?? [];
+    list.push({type: 'data', payload});
+    pendingRunEvents.set(payload.runId, list);
+    return;
+  }
+  handleRunData(payload);
+});
+
+api.onSshRunDone(payload => {
+  if (sshRunId === 'starting') {
+    const list = pendingRunEvents.get(payload.runId) ?? [];
+    list.push({type: 'done', payload});
+    pendingRunEvents.set(payload.runId, list);
+    return;
+  }
+  handleRunDone(payload);
+});
+
 refresh();
