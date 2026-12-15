@@ -41,6 +41,7 @@
         <div class="summary"><div class="summary-icon amber"><i class="ti ti-player-play" aria-hidden="true"></i></div><div><span>Open sessions</span><strong id="count-running">0</strong></div></div>
         <div class="summary"><div class="summary-icon blue"><i class="ti ti-route" aria-hidden="true"></i></div><div><span>Proxy profiles</span><strong id="count-proxies">0</strong></div></div>
       </section>
+      <p class="tor-setup" id="tor-setup" role="status" hidden></p>
       <section class="card profile-card" aria-labelledby="table-heading">
         <div class="card-header toolbar">
           <h2 id="table-heading">All profiles</h2>
@@ -59,7 +60,7 @@
           <button type="button" class="btn btn-outline-primary" id="empty-create"><i class="ti ti-plus" aria-hidden="true"></i> Add profile</button>
         </div>
       </section>
-      <p class="footnote"><i class="ti ti-info-circle" aria-hidden="true"></i> IP checks use ipify, with ipinfo as a backup, through the configured connection.</p>
+      <p class="footnote"><i class="ti ti-info-circle" aria-hidden="true"></i> IP checks use ipify or IPinfo. Locations from IPinfo or FreeIPAPI are approximate. A dash means unavailable.</p>
     </div>
   </main>
   <dialog id="editor" aria-labelledby="editor-title">

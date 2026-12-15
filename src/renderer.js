@@ -5,7 +5,7 @@ let view = 'profiles';
 let editing;
 let noticeTimeout;
 let refreshId = 0;
-const pending = new Set();
+const pending = new Map();
 const torChoices = new Map();
 const chromeWarning = 'Chrome via Tor can reveal identifying information and stores cookies. For anonymity, use Tor Browser.';
 
@@ -56,7 +56,7 @@ function action(label, symbol, handler, disabled, primary = false) {
 }
 
 async function run(profile, fn, message) {
-  pending.add(profile.id);
+  pending.set(profile.id, fn);
   render();
   try {
     const value = await fn(profile.id);
@@ -69,11 +69,31 @@ async function run(profile, fn, message) {
   }
 }
 
+const countryNames = new Intl.DisplayNames(['en'], {type:'region'});
+
+function ipLocation(result) {
+  const box = element('div', 'ip-location');
+  if (result.location === undefined) {
+    box.append(element('span', 'meta', 'Looking up location…'));
+    return box;
+  }
+  const location = result.location ?? {};
+  const code = location.country || result.country;
+  const country = /^[A-Z]{2}$/.test(code) ? countryNames.of(code) : '';
+  for (const [label, value] of [['Country', country], ['State', location.state], ['City', location.city], ['ZIP code', location.zip]]) {
+    const field = element('span', 'ip-field');
+    field.append(element('span', 'ip-label', label), document.createTextNode(value || '—'));
+    box.append(field);
+  }
+  return box;
+}
+
 function profileRow(profile) {
   const tor = profile.scheme === 'tor';
   const choice = profile.activeTorBrowser ?? torChoices.get(profile.id) ?? profile.torBrowser ?? 'tor';
   const browser = tor && choice === 'tor' ? 'Tor Browser' : 'Chrome';
   const busy = pending.has(profile.id);
+  const testing = pending.get(profile.id) === api.test;
   const row = element('tr', tor ? 'tor-row' : '');
   const title = element('td');
   const name = element('div', 'profile-label');
@@ -98,11 +118,11 @@ function profileRow(profile) {
     const progress = profile.result.progress;
     checked.append(element('span', 'meta', progress === '100%' ? 'Checking exit IP…' : 'Connecting to Tor · ' + progress));
   } else if (tor && busy) {
-    checked.append(element('span', 'meta', profile.running ? 'Requesting a new circuit…' : 'Connecting to Tor…'));
+    checked.append(element('span', 'meta', testing ? 'Testing connection…' : profile.running ? 'Requesting a new circuit…' : 'Connecting to Tor…'));
   } else if (profile.result?.ip) {
     const details = element('span', 'meta', profile.result.duration + ' ms · ' + new Date(profile.result.checkedAt).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}));
-    checked.append(element('strong', '', profile.result.ip), details);
-    if (tor) checked.append(element('span', 'meta', 'Tor sample · ' + (profile.result.country || 'Unknown region')));
+    if (tor) details.append(document.createTextNode(' · Tor sample ' + (profile.result.country || '')));
+    checked.append(element('strong', '', profile.result.ip), details, ipLocation(profile.result));
     if (profile.result.warning) {
       const source = element('span', 'meta', 'Verified via ' + new URL(profile.result.source).hostname);
       source.title = profile.result.warning;
@@ -111,17 +131,15 @@ function profileRow(profile) {
   } else if (profile.result?.error) {
     checked.append(element('span', 'meta failed', profile.result.error));
   } else if (tor) {
-    checked.append(element('span', 'meta', workspace.tor ? 'Checked on open' : 'Tor Browser not found'));
+    checked.append(element('span', 'meta', workspace.tor ? 'Not checked' : workspace.hostOs === 'macOS' ? 'Tor setup required' : 'Tor Browser not found'));
   } else {
     checked.append(element('span', 'meta', 'Not checked'));
   }
 
   const controls = element('td');
   const buttons = element('div', 'actions');
-  if (!tor) buttons.append(
-    action('Test connection', 'activity', () => run(profile, api.test, result => 'Connection verified · ' + result.ip), busy),
-    action('Network and privacy diagnostics', 'shield-check', () => showDiagnostics(profile), busy)
-  );
+  buttons.append(action('Test connection', 'activity', () => run(profile, api.test, result => 'Connection verified · ' + result.ip), busy));
+  if (!tor) buttons.append(action('Network and privacy diagnostics', 'shield-check', () => showDiagnostics(profile), busy));
   buttons.append(
     action('Edit profile', 'pencil', () => showEditor(profile), busy || profile.running),
     action('Remove profile', 'trash', () => askRemove(profile), busy || profile.running)
@@ -156,7 +174,7 @@ function profileRow(profile) {
   }
   if (view === 'profiles') {
     const launch = tor ? id => api.openTor(id, choice) : api.open;
-    const label = profile.running ? 'Running' : tor && busy ? 'Opening…' : 'Open';
+    const label = profile.running ? 'Running' : tor && busy && !testing ? 'Opening…' : 'Open';
     buttons.append(action(label, profile.running ? 'check' : 'external-link', () => run(profile, launch), busy || profile.running || (browser === 'Chrome' && !workspace.chrome), true));
   }
   controls.append(buttons);
@@ -168,6 +186,10 @@ function render() {
   const profiles = workspace.profiles;
   const proxied = profiles.filter(profile => profile.scheme !== 'direct' && profile.scheme !== 'tor');
   const connections = view === 'connections';
+  const setup = $('tor-setup');
+  setup.hidden = connections || !workspace.torSetup || workspace.tor;
+  setup.textContent = workspace.torSetup?.message ?? '';
+  setup.classList.toggle('failed', !workspace.torSetup?.running);
   const list = connections ? proxied : profiles;
   const query = $('search').value.trim().toLowerCase();
   const shown = list.filter(profile => [profile.name, profile.notes, profile.host, profile.scheme, profile.result?.ip].some(value => value?.toLowerCase().includes(query)));
@@ -194,7 +216,9 @@ function updateFields() {
   const tor = form.scheme.value === 'tor';
   const hasProxy = !tor && form.scheme.value !== 'direct';
   $('tor-info').hidden = !tor;
-  $('tor-status').textContent = workspace.tor ? 'Tor Browser detected' : 'Both modes require Tor Browser on the Desktop (Windows) or in Applications (Mac).';
+  $('tor-status').textContent = workspace.tor ? 'Tor Browser detected' : workspace.hostOs === 'macOS'
+    ? 'Saving installs Tor Browser in ~/Applications. The download uses your regular connection. Both modes use Tor.'
+    : 'Both modes require Tor Browser on the Desktop (Windows).';
   $('tor-help').textContent = $('tor-browser').value === 'chrome' ? chromeWarning : 'Tor Browser isolates sites. Chrome uses a separate data folder.';
   $('advanced').hidden = tor;
   for (const field of $('advanced').querySelectorAll('input, textarea, select')) field.disabled = tor;

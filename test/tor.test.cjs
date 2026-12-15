@@ -70,6 +70,12 @@ test('macOS resolves the Tor Browser application bundle', async t => {
   const dir = path.join(bundle, 'Contents', 'Resources');
   await fs.mkdir(dir, {recursive:true});
   await fs.writeFile(path.join(dir, 'application.ini'), 'Vendor=Tor Project\nCodeName=Tor Browser\n');
+  assert.equal(await findTor('darwin', [bundle]), null);
+  const {browser, binary, assets} = torPaths(bundle, 'darwin');
+  for (const file of [browser, binary, path.join(assets, 'geoip'), path.join(assets, 'geoip6')]) {
+    await fs.mkdir(path.dirname(file), {recursive:true});
+    await fs.writeFile(file, 'fixture', {mode:0o755});
+  }
   assert.equal(await findTor('darwin', [bundle]), bundle);
 });
 

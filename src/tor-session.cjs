@@ -4,16 +4,9 @@ const net = require('node:net');
 const {spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
 const {openProxy, checkIp} = require('./network.cjs');
+const {torPaths} = require('./tor.cjs');
 
 const host = '127.0.0.1';
-
-function torPaths(target, platform = process.platform) {
-  const mac = platform === 'darwin';
-  const browser = mac ? path.join(target, 'Contents', 'MacOS', 'firefox') : target;
-  const assets = path.join(mac ? path.join(target, 'Contents', 'Resources') : path.dirname(target), 'TorBrowser', 'Tor');
-  const binary = mac ? path.join(path.dirname(browser), 'Tor', 'tor') : path.join(assets, 'tor.exe');
-  return {browser, assets, binary};
-}
 
 function daemonArgs(assets, dir, exit) {
   if (!['us', 'any'].includes(exit)) throw Error('Unknown Tor exit region.');

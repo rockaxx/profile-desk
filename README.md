@@ -27,11 +27,17 @@ Proxy credentials are encrypted via Electron safeStorage (Windows DPAPI or macOS
 
 Use the shield button to run **Network & Privacy Diagnostics**. IPv4 is checked through ipify with ipinfo as a backup. IPv6 is checked separately through ipify. Browser values come from an isolated local Chrome sample. A private DevTools pipe applies the optional QA User-Agent, time zone and simulated location to the local sample page. The DNS check compares a reserved test hostname against Chrome NetLog and the local proxy gateway. The WebRTC check samples ICE candidates without a STUN server. These checks describe the sample and do not rule out other resolver or WebRTC paths.
 
+The **Last check** column shows the country, state or region, city and ZIP or postal code for the measured IP. Profile Desk uses location fields from IPinfo when available. Otherwise it looks up the measured IP through the same profile connection using [IPinfo](https://ipinfo.io/) with [FreeIPAPI](https://freeipapi.com/docs/api-reference/api-introduction) as a backup. IP locations are approximate. Missing fields appear as a dash. Lookup failures do not block opening a browser or rotating a Tor circuit.
+
 ## Tor profiles
 
 Choose **Profiles → New profile → Connection → Tor**. Select **Tor Browser** or **Chrome via Tor**, choose an exit region and save. The selector beside **Open** switches browsers while the profile is closed. Edit the profile to change its saved default.
 
-Both modes use the network client and GeoIP files from an installed [Tor Browser](https://www.torproject.org/download/). On Windows, install it in the Desktop's **Tor Browser** folder. Profile Desk checks **%LOCALAPPDATA%/Programs/Profile Desk/Tor Browser** first. On macOS, use **Applications/Tor Browser.app**. Chrome mode also requires Chrome Stable. Missing prerequisites or a failed IP check block launch. There is no direct fallback.
+Both modes use the network client and GeoIP files from [Tor Browser](https://www.torproject.org/download/). Chrome mode also requires Chrome Stable. Missing prerequisites or a failed IP check block launch. There is no direct fallback.
+
+On macOS, Profile Desk looks in **/Applications** and **~/Applications**. If Tor Browser is missing, saving a Tor profile automatically downloads the stable universal DMG from Tor Project over your regular internet connection. **Test connection** and **Open** also start or retry setup. Profile Desk checks SHA-256, the Tor Project Developer ID signature and Gatekeeper approval before installing in **~/Applications**. Setup keeps existing installations intact. On Windows, install Tor Browser on the Desktop or in **%LOCALAPPDATA%/Programs/Profile Desk/Tor Browser**.
+
+**Test connection** checks the active Tor connection without rotating it. For a closed profile, it starts a temporary Tor process, checks the exit IP and location, then stops the process without launching a browser. The next launch can use another IP.
 
 New profiles default to **United States only**. This restricts exit selection to US relays according to Tor GeoIP and checks the sampled IP before launch. Sites may use different location databases. **Any country** leaves selection to Tor and is the default for older entries. Restricting exits can reduce anonymity and availability.
 

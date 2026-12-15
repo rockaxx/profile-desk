@@ -7,7 +7,8 @@ const {pathToFileURL} = require('node:url');
 const {ProfileStore, buildChromeArgs, chromeCandidates, applyChromePreferences} = require('./core.cjs');
 const {torCandidates, findTor, requireChromeProfile} = require('./tor.cjs');
 const {startTor} = require('./tor-session.cjs');
-const {openProxy, checkIp, inspectRoute} = require('./network.cjs');
+const {createTorSetup} = require('./tor-macos.cjs');
+const {openProxy, checkIp, lookupLocation, inspectRoute} = require('./network.cjs');
 const {createDnsProbe, probeBrowser} = require('./diagnostics.cjs');
 const {findAndroidTools, defaultAndroidUrl, createAndroidLauncher, androidSetupSpec, launchAndroidSetup} = require('./android.cjs');
 const {SshStore, SshManager} = require('./ssh.cjs');
@@ -25,6 +26,8 @@ let setupUpdate;
 let window;
 let store;
 let sshStore;
+let torSetup = null;
+let ensureTor;
 
 async function findChrome() {
   for (const candidate of chromeCandidates(process.platform, process.env, app.getPath('home'))) {
@@ -121,40 +124,59 @@ async function exclusive(id, action) {
   }
 }
 
+async function recordResult(id, result, proxyUrl) {
+  results.set(id, result);
+  broadcast();
+  const location = await lookupLocation(result.ip, proxyUrl, undefined, result.location).catch(() => result.location ?? null);
+  // A later check, rotation or edit can replace the result mid-lookup.
+  if (results.get(id) !== result) return;
+  results.set(id, {...result, location});
+  broadcast();
+}
+
 async function testRoute(id) {
-  const profile = requireChromeProfile(await store.get(id));
+  const profile = await store.get(id);
   const existing = active.get(id);
-  const gateway = !existing && profile.scheme !== 'direct' ? await openProxy(profile) : null;
+  const tor = profile.scheme === 'tor';
+  let temporary;
   try {
-    const result = await checkIp(existing?.gateway?.url ?? gateway?.url);
-    results.set(id, result);
+    if (!existing && profile.scheme !== 'direct') {
+      temporary = tor ? await startProfileTor(profile) : await openProxy(profile);
+    }
+    const gateway = existing?.gateway ?? temporary;
+    const result = tor ? await gateway.check() : await checkIp(gateway?.url);
+    await recordResult(id, result, gateway?.url);
     return result;
   } catch (error) {
     results.set(id, {error: error.message});
     throw error;
   } finally {
-    await gateway?.close();
+    await temporary?.close();
   }
+}
+
+async function startProfileTor({id, torExit}) {
+  const installation = await ensureTor();
+  const root = path.join(app.getPath('userData'), 'tor-profiles', id);
+  return startTor(installation, root, torExit ?? 'any', () => {
+    results.set(id, {error:'Tor stopped. Close the browser and reopen the profile.'});
+    broadcast();
+  }, progress => {
+    results.set(id, {progress});
+    broadcast();
+  });
 }
 
 async function openTorProfile(profile, browser = profile.torBrowser ?? 'tor') {
   if (!['tor', 'chrome'].includes(browser)) throw Error('Choose Tor Browser or Chrome.');
   const {id} = profile;
-  const installation = await findTorBrowser();
-  if (!installation) throw Error('Tor Browser not found. Install it on the Desktop (Windows) or in Applications (Mac), then retry.');
   const chrome = browser === 'chrome' && await findChrome();
   if (browser === 'chrome' && !chrome) throw Error('Install Google Chrome Stable first.');
   const root = path.join(app.getPath('userData'), 'tor-profiles', id);
   let session;
   try {
-    session = await startTor(installation, root, profile.torExit ?? 'any', () => {
-      results.set(id, {error:'Tor stopped. Close the browser and reopen the profile.'});
-      broadcast();
-    }, progress => {
-      results.set(id, {progress});
-      broadcast();
-    });
-    results.set(id, await session.check());
+    session = await startProfileTor(profile);
+    void recordResult(id, await session.check(), session.url);
     let launch = session.browserOptions;
     if (chrome) {
       const directory = path.join(root, 'chrome');
@@ -178,7 +200,7 @@ async function rotateTor(id) {
   try {
     const result = await current.gateway.rotate();
     if (active.get(id) !== current) throw Error('The browser closed during rotation.');
-    results.set(id, result);
+    void recordResult(id, result, current.gateway.url);
     return {...result, previous};
   } catch (error) {
     if (active.get(id) === current) results.set(id, {error:error.message});
@@ -199,7 +221,7 @@ async function openProfile(id, phoneSize = false, browser) {
   try {
     if (gateway) {
       try {
-        results.set(id, await checkIp(gateway.url));
+        void recordResult(id, await checkIp(gateway.url), gateway.url);
       } catch (error) {
         results.set(id, {error: error.message});
         throw error;
@@ -238,7 +260,7 @@ async function diagnoseProfile(id) {
       chrome ? probeBrowser(chrome, app.getPath('temp'), profile, gateway, dnsProbe)
         .catch(error => ({error: error.message})) : {error:'Google Chrome Stable was not found.'}
     ]);
-    if (route.ipv4.ip) results.set(id, route.ipv4);
+    if (route.ipv4.ip) await recordResult(id, route.ipv4, gateway?.url);
     return {route, browser};
   } finally {
     await gateway?.close();
@@ -311,10 +333,15 @@ if (!app.requestSingleInstanceLock()) {
     };
     store = new ProfileStore(app.getPath('userData'), cryptoAdapter);
     sshStore = new SshStore(app.getPath('userData'), cryptoAdapter);
+    ensureTor = createTorSetup({
+      platform:process.platform, home:app.getPath('home'), find:findTorBrowser,
+      update:state => { torSetup = state; broadcast(); }
+    });
 
     register('workspace:read', async () => ({
       chrome: Boolean(await findChrome()),
       tor: Boolean(await findTorBrowser()),
+      torSetup,
       hostOs: {darwin: 'macOS', win32: 'Windows', linux: 'Linux'}[process.platform] ?? process.platform,
       profiles: (await store.list()).map(profile => ({
         ...profile,
@@ -328,6 +355,13 @@ if (!app.requestSingleInstanceLock()) {
       if (input?.id && (androidOpening === input.id || androidViewer?.id === input.id)) throw Error('Stop Android before editing this profile.');
       const profile = await store.save(input);
       results.delete(profile.id);
+      if (profile.scheme === 'tor' && process.platform === 'darwin') {
+        // The saved profile remains available if setup needs a retry.
+        void ensureTor().catch(error => {
+          torSetup = {running:false, message:error.message};
+          broadcast();
+        });
+      }
       return profile;
     }));
     register('profile:remove', id => exclusive(id, async () => {
@@ -384,7 +418,7 @@ if (!app.requestSingleInstanceLock()) {
         if (connection.scheme !== 'direct' && input.url) throw Error('Clear the local QA URL or use a Direct profile.');
         if (connection.scheme !== 'direct') gateway = await openProxy(connection);
         const proxy = gateway ? await checkIp(gateway.url) : null;
-        if (proxy) results.set(profile.id, proxy);
+        if (proxy) void recordResult(profile.id, proxy, gateway.url);
         const device = await android.open(tools, input.avd, input.url, {proxyUrl:gateway?.url});
         androidViewer = {id:profile.id, tools, device, gateway, proxyIp:proxy?.ip, stopping:false};
         return describeAndroidViewer(androidViewer);
@@ -464,7 +498,7 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin' && !active.size && !busy.size && androidSetup.status !== 'running' && !androidOpening) app.quit();
   });
   app.on('before-quit', event => {
-    if (!active.size && !busy.size && androidSetup.status !== 'running' && !androidOpening) {
+    if (!active.size && !busy.size && !torSetup?.running && androidSetup.status !== 'running' && !androidOpening) {
       sshManager.closeAll();
       if (!androidViewer?.device.startedHere) return;
       event.preventDefault();
@@ -480,7 +514,7 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (!window) createWindow();
     window.show();
-    window.webContents.send('workspace:quit-blocked', androidSetup.status === 'running' || androidOpening
+    window.webContents.send('workspace:quit-blocked', torSetup?.running ? 'Wait for Tor Browser installation to finish.' : androidSetup.status === 'running' || androidOpening
       ? 'Android is starting or being installed. Wait before quitting.'
       : 'Close the active browser windows before quitting Profile Desk.');
   });

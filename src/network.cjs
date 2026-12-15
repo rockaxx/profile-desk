@@ -62,9 +62,12 @@ async function checkIpService(proxyUrl, endpoint) {
     const {statusCode, body} = await checkContext.run(context, () =>
       request(endpoint, {dispatcher, signal: AbortSignal.timeout(10000)}));
     if (statusCode < 200 || statusCode >= 300) throw Error('The IP check service returned HTTP ' + statusCode + '.');
-    const {ip} = await body.json();
+    const data = await body.json();
+    const {ip} = data;
     if (!isIP(ip)) throw Error('The IP check service did not return a valid address.');
-    return {ip, duration: Math.round(performance.now() - start), checkedAt: new Date().toISOString()};
+    const location = parseLocation(data, ip);
+    return {ip, duration: Math.round(performance.now() - start), checkedAt: new Date().toISOString(),
+      ...(location ? {location} : {})};
   } catch (error) {
     if (error.name === 'TimeoutError' || error.code === 'UND_ERR_CONNECT_TIMEOUT') {
       throw Error('The IP check timed out. Check the proxy address and upstream connection.');
@@ -93,6 +96,53 @@ async function checkIpService(proxyUrl, endpoint) {
   }
 }
 
+function parseLocation(data, ip) {
+  if (!isIP(ip) || (data?.ip ?? data?.ipAddress) !== ip) return null;
+  const field = value => typeof value === 'string' ? value.trim().slice(0, 100) : '';
+  const code = field(data.countryCode ?? data.country).toUpperCase();
+  const location = {
+    country:/^[A-Z]{2}$/.test(code) ? code : '',
+    city:field(data.cityName ?? data.city),
+    state:field(data.regionName ?? data.region),
+    zip:field(data.zipCode ?? data.postal)
+  };
+  return Object.values(location).some(Boolean) ? location : null;
+}
+
+// Use the measured address explicitly. A rotating proxy may use a different
+// exit for the location request, even through the same local gateway.
+async function lookupLocation(ip, proxyUrl, endpoints, initial = null) {
+  if (!isIP(ip)) return null;
+  const count = location => Object.values(location ?? {}).filter(Boolean).length;
+  if (count(initial) === 4) return initial;
+  const providers = endpoints ?? [
+    ...(initial ? [] : ['https://ipinfo.io/' + ip + '/json']),
+    'https://free.freeipapi.com/api/v1/json/' + ip
+  ];
+  const dispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : new Agent();
+  let best = initial;
+  try {
+    for (const endpoint of providers) {
+      try {
+        const {statusCode, body} = await request(endpoint, {dispatcher, signal:AbortSignal.timeout(4000)});
+        if (statusCode !== 200) {
+          await body.dump();
+          continue;
+        }
+        const location = parseLocation(await body.json(), ip);
+        // Providers can disagree about a city. Keep a single record intact.
+        if (count(location) > count(best)) best = location;
+        if (count(best) === 4) break;
+      } catch {
+        // Location data is optional and cannot invalidate a successful IP check.
+      }
+    }
+    return best;
+  } finally {
+    await dispatcher.destroy();
+  }
+}
+
 async function inspectRoute(profile, proxyUrl) {
   if (profile.scheme !== 'direct' && !proxyUrl) throw Error('The diagnostic proxy is unavailable.');
   const sample = async (url, family) => {
@@ -114,4 +164,4 @@ async function inspectRoute(profile, proxyUrl) {
   return {ipv4, ipv6, authentication};
 }
 
-module.exports = {openProxy, checkIp, inspectRoute, IP_CHECK_URL};
+module.exports = {openProxy, checkIp, lookupLocation, inspectRoute, IP_CHECK_URL};

@@ -2,7 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
-const {openProxy, checkIp} = require('../src/network.cjs');
+const {openProxy, checkIp, lookupLocation} = require('../src/network.cjs');
 
 async function serve(server) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -19,6 +19,41 @@ async function serve(server) {
     })
   };
 }
+
+test('IPinfo fields stay with the sampled IP and preserve postal codes', async t => {
+  const record = {ip:'192.0.2.1', country:'us', city:' Boston ', region:'Massachusetts', postal:'02108'};
+  const origin = await serve(http.createServer((_req, res) => res.end(JSON.stringify(record))));
+  t.after(origin.close);
+  const url = 'http://127.0.0.1:' + origin.port;
+  const result = await checkIp(undefined, url);
+  assert.deepEqual(result.location, {country:'US', city:'Boston', state:'Massachusetts', zip:'02108'});
+  assert.equal(await lookupLocation('192.0.2.2', undefined, [url]), null);
+  assert.equal(await lookupLocation('invalid', undefined, [url]), null);
+  record.city = null;
+  delete record.postal;
+  assert.deepEqual(await lookupLocation(record.ip, undefined, [url]), {country:'US', city:'', state:'Massachusetts', zip:''});
+});
+
+test('location fallback uses the profile gateway and tolerates provider errors', async t => {
+  const observed = [];
+  const gateway = http.createServer();
+  gateway.on('connect', (req, socket) => {
+    observed.push(req.url);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    const body = req.url === 'backup.invalid:80'
+      ? JSON.stringify({ipAddress:'192.0.2.3',countryCode:'CA',cityName:'Toronto',regionName:'Ontario',zipCode:'M5V 2T6'})
+      : 'not JSON';
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body));
+  });
+  const server = await serve(gateway);
+  t.after(server.close);
+  const url = 'http://127.0.0.1:' + server.port;
+  const endpoints = ['http://first.invalid/', 'http://backup.invalid/'];
+  assert.deepEqual(await lookupLocation('192.0.2.3', url, endpoints),
+    {country:'CA', city:'Toronto', state:'Ontario', zip:'M5V 2T6'});
+  assert.deepEqual(observed, ['first.invalid:80','backup.invalid:80']);
+  assert.equal(await lookupLocation('192.0.2.3', url, [endpoints[0]]), null);
+});
 
 test('checks exit IP through authenticated HTTP upstream and fails when that upstream drops', async t => {
   const origin = await serve(http.createServer((_request, response) => response.end('{"ip":"192.0.2.7"}')));

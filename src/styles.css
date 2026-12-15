@@ -85,6 +85,10 @@ body:has(#proxy-import[open]) { overflow: hidden; }
 .profile-note { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .avatar-mark { width: 33px; height: 33px; font-size: 12px; font-weight: 720; }
 .meta { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.ip-location { display: grid; grid-template-columns: repeat(2, minmax(0, auto)); width: fit-content; min-width: 190px; max-width: 320px; gap: 2px 14px; margin-top: 5px; font-size: 11px; line-height: 1.4; }
+.ip-field { overflow-wrap: anywhere; font-weight: 580; }
+.ip-label { display: inline-block; margin-right: 5px; color: var(--muted); font-weight: 430; }
+.ip-location > .meta { grid-column: 1 / -1; }
 .running { color: #236448; font-weight: 670; }
 .failed { color: #a43f35; }
 .actions { justify-content: flex-end; white-space: nowrap; gap: 5px; }
@@ -112,6 +116,8 @@ dialog::backdrop { background: #10251d73; }
 .form-error { color: #a43f35; font-size: 12px; }
 #tor-info { padding: 13px; border: 1px solid #dcd4ed; border-radius: 9px; background: #f7f5fc; font-size: 13px; }
 #tor-status { color: #654591; }
+.tor-setup { margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; background: #eee8f9; color: #654591; font-size: 13px; }
+.tor-setup.failed { background: #f9ecea; color: #90352a; }
 #tor-info .form-select { margin: 5px 0; font-size: 13px; }
 .tor-choice { width: auto; font-size: 12px; }
 .rotate-button { color: #654591; background: #f7f5fc; border: 1px solid #dcd4ed; }
@@ -119,6 +125,8 @@ dialog::backdrop { background: #10251d73; }
 #tor-info p { margin: 5px 0 12px; color: var(--muted); line-height: 1.5; }
 #tor-notes { margin-top: 5px; resize: vertical; }
 .tor-row .avatar-mark { color: #654591; background: #eee8f9; }
+.tor-row td:nth-child(2) .meta { white-space: nowrap; }
+.tor-row .ip-location { min-width: 220px; }
 .advanced { margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; background: #f7f9f5; }
 .advanced summary { cursor: pointer; padding: 9px 11px; font-size: 13px; font-weight: 650; }
 .advanced summary .ti { margin: 0 4px; }

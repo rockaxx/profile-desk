@@ -50,6 +50,8 @@ jobs:
         run: test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
       - run: npm ci
       - run: npm test
+        env:
+          PROFILE_DESK_TEST_MAC_TOR: '1'
       - name: Package Electron app
         run: npm run package -- --platform=${{ matrix.platform }} --arch=${{ matrix.arch }}
       - name: Verify and archive Windows app
