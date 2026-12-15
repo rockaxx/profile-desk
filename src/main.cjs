@@ -4,7 +4,8 @@ const {once} = require('node:events');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
-const {ProfileStore, buildChromeArgs, chromeCandidates, applyChromePreferences} = require('./core.cjs');
+const {ProfileStore, buildChromeArgs, applyChromePreferences} = require('./core.cjs');
+const {createBrowserManager, launchCommand} = require('./browsers.cjs');
 const {torCandidates, findTor, requireChromeProfile} = require('./tor.cjs');
 const {startTor} = require('./tor-session.cjs');
 const {createTorSetup} = require('./tor-macos.cjs');
@@ -29,12 +30,8 @@ let sshStore;
 let torSetup = null;
 let ensureTor;
 
-async function findChrome() {
-  for (const candidate of chromeCandidates(process.platform, process.env, app.getPath('home'))) {
-    if (await fs.access(candidate).then(() => true, () => false)) return candidate;
-  }
-  return null;
-}
+let browsers;
+const browserSetup = {};
 
 function findTorBrowser() {
   return findTor(process.platform, torCandidates(process.platform, process.env, app.getPath('home'), app.getPath('desktop')));
@@ -167,25 +164,23 @@ async function startProfileTor({id, torExit}) {
   });
 }
 
-async function openTorProfile(profile, browser = profile.torBrowser ?? 'tor') {
-  if (!['tor', 'chrome'].includes(browser)) throw Error('Choose Tor Browser or Chrome.');
+async function openTorProfile(profile, browser = profile.torBrowser ?? 'tor', install = false) {
   const {id} = profile;
-  const chrome = browser === 'chrome' && await findChrome();
-  if (browser === 'chrome' && !chrome) throw Error('Install Google Chrome Stable first.');
+  const executable = browser === 'tor' ? null : await browsers.ensure(browser, install);
   const root = path.join(app.getPath('userData'), 'tor-profiles', id);
   let session;
   try {
     session = await startProfileTor(profile);
     void recordResult(id, await session.check(), session.url);
     let launch = session.browserOptions;
-    if (chrome) {
-      const directory = path.join(root, 'chrome');
+    if (executable) {
+      const directory = path.join(root, browser);
       await fs.mkdir(directory, {recursive:true});
       await applyChromePreferences(directory, {...profile, webRtcPolicy:'disable_non_proxied_udp', locationPermission:'block'});
-      launch = [chrome, buildChromeArgs(directory, session.url, profile), {stdio:'ignore'}];
+      launch = launchCommand(executable, buildChromeArgs(directory, session.url, profile));
     }
     session.ensureRunning();
-    return await trackBrowser(id, spawn(...launch), session, browser);
+    return await trackBrowser(id, spawn(...launch), session, browser, true);
   } catch (error) {
     await session?.close();
     results.set(id, {error:error.message});
@@ -195,7 +190,7 @@ async function openTorProfile(profile, browser = profile.torBrowser ?? 'tor') {
 
 async function rotateTor(id) {
   const current = active.get(id);
-  if (!current?.torBrowser) throw Error('Open a Tor profile before rotating its IP.');
+  if (!current?.tor) throw Error('Open a Tor profile before rotating its IP.');
   const previous = results.get(id)?.ip;
   try {
     const result = await current.gateway.rotate();
@@ -208,15 +203,14 @@ async function rotateTor(id) {
   }
 }
 
-async function openProfile(id, phoneSize = false, browser) {
+async function openProfile(id, {phoneSize = false, browser, install = false} = {}) {
   if (active.has(id)) throw Error('This profile is already open.');
   const profile = await store.get(id);
   if (phoneSize) requireChromeProfile(profile);
-  if (profile.scheme === 'tor') return openTorProfile(profile, browser);
-  if (browser !== undefined) throw Error('Select a Tor profile.');
-  const chrome = await findChrome();
-  if (!chrome) throw Error('Install Google Chrome Stable in its standard location and try again.');
-  const directory = path.join(app.getPath('userData'), 'chrome-profiles', profile.id);
+  if (profile.scheme === 'tor') return openTorProfile(profile, browser, install);
+  browser ??= 'chrome';
+  const executable = await browsers.ensure(browser, install);
+  const directory = path.join(app.getPath('userData'), browser + '-profiles', profile.id);
   const gateway = profile.scheme !== 'direct' ? await openProxy(profile) : null;
   try {
     if (gateway) {
@@ -230,19 +224,20 @@ async function openProfile(id, phoneSize = false, browser) {
     await fs.mkdir(directory, {recursive: true});
     await applyChromePreferences(directory, profile);
     const settings = phoneSize ? {...profile, windowPreset:'mobile'} : profile;
-    const child = spawn(chrome, buildChromeArgs(directory, gateway?.url, settings), {stdio: 'ignore', windowsHide: false});
-    return await trackBrowser(id, child, gateway);
+    const child = spawn(...launchCommand(executable, buildChromeArgs(directory, gateway?.url, settings)));
+    return await trackBrowser(id, child, gateway, browser);
   } catch (error) {
     await gateway?.close();
     throw error;
   }
 }
 
-async function trackBrowser(id, child, gateway, torBrowser) {
+async function trackBrowser(id, child, gateway, browser, tor = false) {
   await once(child, 'spawn');
-  active.set(id, {gateway, torBrowser});
-  child.once('exit', () => {
+  active.set(id, {gateway, browser, tor});
+  child.once('exit', code => {
     active.delete(id);
+    if (code) results.set(id, {error:'Browser exited with code ' + code + '. Check the installation and system permissions.'});
     gateway?.close().catch(() => {});
     broadcast();
   });
@@ -251,14 +246,15 @@ async function trackBrowser(id, child, gateway, torBrowser) {
 
 async function diagnoseProfile(id) {
   const profile = requireChromeProfile(await store.get(id));
-  const chrome = await findChrome();
+  const preferred = active.get(id)?.browser ?? 'chrome';
+  const chrome = await browsers.find(preferred) || await browsers.find(preferred === 'chrome' ? 'brave' : 'chrome');
   const dnsProbe = profile.scheme === 'direct' ? undefined : createDnsProbe();
   const gateway = dnsProbe ? await openProxy(profile, dnsProbe) : null;
   try {
     const [route, browser] = await Promise.all([
       inspectRoute(profile, gateway?.url),
       chrome ? probeBrowser(chrome, app.getPath('temp'), profile, gateway, dnsProbe)
-        .catch(error => ({error: error.message})) : {error:'Google Chrome Stable was not found.'}
+        .catch(error => ({error: error.message})) : {error:'Choose Open to install Chrome or Brave.'}
     ]);
     if (route.ipv4.ip) await recordResult(id, route.ipv4, gateway?.url);
     return {route, browser};
@@ -333,20 +329,26 @@ if (!app.requestSingleInstanceLock()) {
     };
     store = new ProfileStore(app.getPath('userData'), cryptoAdapter);
     sshStore = new SshStore(app.getPath('userData'), cryptoAdapter);
+    browsers = createBrowserManager({
+      platform:process.platform, env:process.env, home:app.getPath('home'),
+      update:(key, message) => { browserSetup[key] = message; broadcast(); }
+    });
     ensureTor = createTorSetup({
       platform:process.platform, home:app.getPath('home'), find:findTorBrowser,
       update:state => { torSetup = state; broadcast(); }
     });
 
     register('workspace:read', async () => ({
-      chrome: Boolean(await findChrome()),
+      chrome: Boolean(await browsers.find('chrome')),
+      brave: Boolean(await browsers.find('brave')),
+      browserSetup,
       tor: Boolean(await findTorBrowser()),
       torSetup,
       hostOs: {darwin: 'macOS', win32: 'Windows', linux: 'Linux'}[process.platform] ?? process.platform,
       profiles: (await store.list()).map(profile => ({
         ...profile,
         running: active.has(profile.id),
-        activeTorBrowser: active.get(profile.id)?.torBrowser,
+        activeBrowser: active.get(profile.id)?.browser,
         result: results.get(profile.id) ?? null
       }))
     }));
@@ -372,12 +374,10 @@ if (!app.requestSingleInstanceLock()) {
       results.delete(id);
       return true;
     }));
-    register('profile:open', id => exclusive(id, () => openProfile(id)));
-    register('tor:open', ({id, browser}) => exclusive(id, () => openProfile(id, false, browser)));
+    register('profile:open', input => exclusive(input.id, () => openProfile(input.id, input)));
     register('tor:rotate', id => exclusive(id, () => rotateTor(id)));
     register('proxy:preview', input => store.previewProxies(input));
     register('proxy:import', input => exclusive('proxy-import', () => store.importProxies(input)));
-    register('profile:open-phone-size', id => exclusive(id, () => openProfile(id, true)));
     register('profile:test', id => exclusive(id, () => testRoute(id)));
     register('profile:diagnose', id => exclusive(id, () => diagnoseProfile(id)));
     register('android:devices', async id => {

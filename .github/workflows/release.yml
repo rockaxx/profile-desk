@@ -52,6 +52,7 @@ jobs:
       - run: npm test
         env:
           PROFILE_DESK_TEST_MAC_TOR: '1'
+          PROFILE_DESK_TEST_MAC_BROWSERS: '1'
       - name: Package Electron app
         run: npm run package -- --platform=${{ matrix.platform }} --arch=${{ matrix.arch }}
       - name: Verify and archive Windows app

@@ -190,7 +190,7 @@ function validateProfile(input) {
   const scheme = input.scheme;
   if (scheme === 'tor') {
     const {torBrowser = 'tor', torExit = 'any'} = input;
-    if (!['tor', 'chrome'].includes(torBrowser)) throw Error('Choose Tor Browser or Chrome.');
+    if (!['tor', 'chrome', 'brave'].includes(torBrowser)) throw Error('Choose Tor Browser, Brave or Chrome.');
     if (!['any', 'us'].includes(torExit)) throw Error('Choose a valid Tor exit region.');
     return {name, scheme, torBrowser, torExit, host:'', port:null, username:'', password:'', changeIpUrl:'',
       ...validateAdvanced({notes:input.notes, webRtcPolicy:'disable_non_proxied_udp', locationPermission:'block'})};

@@ -1,10 +1,10 @@
 # Profile Desk
 
-Desktop pilot for manual browsing in separate Google Chrome profiles, with optional per-profile proxy routing. It uses installed Chrome Stable for browsing and Electron for the workspace UI.
+Desktop pilot for manual browsing in isolated Brave, Google Chrome and Tor Browser profiles. The workspace uses Electron.
 
 ## Install a release
 
-Download a package from [GitHub Releases](https://github.com/rockaxx/profile-desk/releases). Install Google Chrome Stable before opening Profile Desk.
+Download a package from [GitHub Releases](https://github.com/rockaxx/profile-desk/releases).
 
 - **Windows x64** — extract the entire ZIP and open **Profile Desk.exe**.
 - **Mac with Apple Silicon** — open the **macos-arm64.dmg** and drag **Profile Desk** to **Applications**.
@@ -14,26 +14,28 @@ Release packages include Electron. Windows builds have no publisher signature. M
 
 ## Run from source
 
-Install Node.js 22.12 or newer and Google Chrome Stable. On macOS, place Chrome in Applications.
+Install Node.js 22.12 or newer.
 
     npm ci
     npm start
 
-Create a profile, select Direct, HTTP, HTTPS or SOCKS5, and save it. Use **Test connection** to see the observed exit IP and round-trip check time. **Open** launches the actual Chrome window. Close that window to edit the profile or change its route. Profile Desk keeps the local proxy running while Chrome is open.
+Create a profile, select Direct, HTTP, HTTPS or SOCKS5, and save it. Use **Test connection** to see the observed exit IP and round-trip check time. Click **Open** and choose **Brave** or **Google Chrome**. Either browser works independently. Profile Desk keeps the gateway running until that browser instance quits. On Mac, use **Command-Q** to quit the instance before editing the profile.
 
-Proxy credentials are encrypted via Electron safeStorage (Windows DPAPI or macOS Keychain). Chrome data and workspace metadata are local to the device. Removing a profile from the workspace leaves its Chrome data on disk.
+**Install & Open** installs only the selected browser and opens the requested profile. Downloads use the regular internet connection. On macOS, Profile Desk looks in /Applications and ~/Applications, downloads the publisher's universal DMG if needed, verifies its Developer ID and Gatekeeper approval, and installs in ~/Applications. Windows uses WinGet from Microsoft App Installer. Approve Windows prompts if required. When setup fails, install the browser manually and retry Open.
+
+Proxy credentials are encrypted via Electron safeStorage (Windows DPAPI or macOS Keychain). Brave and Chrome have separate data folders for each profile. Existing Chrome profiles retain their cookies. Removing a profile leaves its browser data on disk.
 
 **Advanced** stores startup tabs, a note, window size, device scale, preferred web languages, WebRTC IP handling, default location permissions and graphics privacy settings per profile. Browser language preferences affect web languages. Chrome's UI language follows the platform. Graphics privacy can block WebGL, Canvas pixel readback or both.
 
-Use the shield button to run **Network & Privacy Diagnostics**. IPv4 is checked through ipify with ipinfo as a backup. IPv6 is checked separately through ipify. Browser values come from an isolated local Chrome sample. A private DevTools pipe applies the optional QA User-Agent, time zone and simulated location to the local sample page. The DNS check compares a reserved test hostname against Chrome NetLog and the local proxy gateway. The WebRTC check samples ICE candidates without a STUN server. These checks describe the sample and do not rule out other resolver or WebRTC paths.
+Use the shield button to run **Network & Privacy Diagnostics**. IPv4 is checked through ipify with ipinfo as a backup. IPv6 is checked separately through ipify. Browser values come from an isolated local browser sample. A private DevTools pipe applies the optional QA User-Agent, time zone and simulated location to the local sample page. The DNS check compares a reserved test hostname against Chrome NetLog and the local proxy gateway. The WebRTC check samples ICE candidates without a STUN server. These checks describe the sample and do not rule out other resolver or WebRTC paths.
 
 The **Last check** column shows the country, state or region, city and ZIP or postal code for the measured IP. Profile Desk uses location fields from IPinfo when available. Otherwise it looks up the measured IP through the same profile connection using [IPinfo](https://ipinfo.io/) with [FreeIPAPI](https://freeipapi.com/docs/api-reference/api-introduction) as a backup. IP locations are approximate. Missing fields appear as a dash. Lookup failures do not block opening a browser or rotating a Tor circuit.
 
 ## Tor profiles
 
-Choose **Profiles → New profile → Connection → Tor**. Select **Tor Browser** or **Chrome via Tor**, choose an exit region and save. The selector beside **Open** switches browsers while the profile is closed. Edit the profile to change its saved default.
+Choose **Profiles → New profile → Connection → Tor**. Pick a preferred browser and exit region, then save. **Open** lists **Tor Browser**, **Brave via Tor** and **Google Chrome via Tor** with your preferred browser first.
 
-Both modes use the network client and GeoIP files from [Tor Browser](https://www.torproject.org/download/). Chrome mode also requires Chrome Stable. Missing prerequisites or a failed IP check block launch. There is no direct fallback.
+All three modes use the network client and GeoIP files from [Tor Browser](https://www.torproject.org/download/). Missing prerequisites or a failed IP check block launch. There is no direct fallback.
 
 On macOS, Profile Desk looks in **/Applications** and **~/Applications**. If Tor Browser is missing, saving a Tor profile automatically downloads the stable universal DMG from Tor Project over your regular internet connection. **Test connection** and **Open** also start or retry setup. Profile Desk checks SHA-256, the Tor Project Developer ID signature and Gatekeeper approval before installing in **~/Applications**. Setup keeps existing installations intact. On Windows, install Tor Browser on the Desktop or in **%LOCALAPPDATA%/Programs/Profile Desk/Tor Browser**.
 
@@ -41,11 +43,11 @@ On macOS, Profile Desk looks in **/Applications** and **~/Applications**. If Tor
 
 New profiles default to **United States only**. This restricts exit selection to US relays according to Tor GeoIP and checks the sampled IP before launch. Sites may use different location databases. **Any country** leaves selection to Tor and is the default for older entries. Restricting exits can reduce anonymity and availability.
 
-**Rotate IP** requests fresh circuits for the open profile, waits for Tor to apply the request and checks the exit again. Tor can delay rotation or choose the same IP. The displayed sample can differ from a site's IP, especially with Tor Browser's site isolation. Existing Chrome gateway connections close, which can interrupt transfers. Reload tabs after rotation. Existing Tor Browser connections can remain active. Use **New Circuit for this Site** there if needed. Rotation keeps cookies and signed-in sessions.
+**Rotate IP** requests fresh circuits for the open profile, waits for Tor to apply the request and checks the exit again. Tor can delay rotation or choose the same IP. The displayed sample can differ from a site's IP, especially with Tor Browser's site isolation. Existing Brave or Chrome gateway connections close, which can interrupt transfers. Reload tabs after rotation. Existing Tor Browser connections can remain active. Use **New Circuit for this Site** there if needed. Rotation keeps cookies and signed-in sessions.
 
 Each Tor profile has its own Tor process and separate browser data under the workspace's tor-profiles folder. The installed browser's existing profile and bridge settings are separate. Closing the browser stops its managed Tor client. Removing the profile leaves local data intact. Android and SSH tools remain available on regular profiles only.
 
-**Privacy warning** — [Tor Project recommends Tor Browser](https://support.torproject.org/tor-browser/security/using-tor-with-other-browsers/). Chrome routes web requests over Tor through a local proxy with remote DNS and restrictions on WebRTC UDP. Chrome retains cookies and can still expose identifying information. This does not provide system-wide routing.
+**Privacy warning** — [Tor Project recommends Tor Browser](https://support.torproject.org/tor-browser/security/using-tor-with-other-browsers/). Brave and Chrome route web requests over Tor through a local proxy with remote DNS and restrictions on WebRTC UDP. Both retain cookies and can still expose identifying information. This does not provide system-wide routing.
 
 ## Proxy list import
 
@@ -67,7 +69,7 @@ New emulator sessions open in the Profile Desk viewer. Click or drag the image t
 
 Android Chrome stores its browsing data in the selected AVD. Proxied profiles set an Android system HTTP proxy through an ADB tunnel to the profile's HTTP, HTTPS or SOCKS5 gateway. Chrome starts with a fresh IP check. Compare its result with the gateway IP shown above the viewer. This routes Chrome's web requests. Other Android apps may use their own network settings. **Stop Android** clears the managed proxy. Local QA URLs are available in Direct profiles. For isolated mobile sessions, use a different AVD for each session. Profile Desk looks for the SDK in its default location or via **ANDROID_HOME** and **ANDROID_SDK_ROOT**.
 
-Use **Screen zoom** and **Expand viewer** to enlarge Android. **Phone-size Chrome** opens desktop Chrome in a small window with the profile's existing connection and browser data. It starts without an Android SDK or emulator.
+Use **Screen zoom** and **Expand viewer** to enlarge Android. **Phone-size browser** opens Brave or Chrome in a small window with the profile's existing connection and browser data. It starts without an Android SDK or emulator.
 
 The connection check contacts [ipify](https://www.ipify.org/) through the same local proxy gateway Chrome uses. If that check fails, it tries [ipinfo](https://ipinfo.io/) through the same gateway. Each service has a ten-second request limit. Authentication rejection stops the check immediately. A backup result identifies its service and retains the first failure in a tooltip and diagnostics. Proxy tunnel errors include available SOCKS destination error codes. Proxied profiles block launch if both checks fail, and are launched with a fixed gateway and no direct fallback for proxied web requests. This setting applies to browser web requests and does not serve as an operating-system VPN or firewall.
 

@@ -6,8 +6,8 @@ let editing;
 let noticeTimeout;
 let refreshId = 0;
 const pending = new Map();
-const torChoices = new Map();
-const chromeWarning = 'Chrome via Tor can reveal identifying information and stores cookies. For anonymity, use Tor Browser.';
+const browserNames = {brave:'Brave', chrome:'Google Chrome', tor:'Tor Browser'};
+const torWarning = 'Brave and Chrome via Tor can reveal identifying information and store cookies. For anonymity, use Tor Browser.';
 
 function element(tag, className, content) {
   const node = document.createElement(tag);
@@ -88,10 +88,48 @@ function ipLocation(result) {
   return box;
 }
 
+function chooseBrowser(profile, phoneSize = false) {
+  const dialog = $('browser-picker');
+  const tor = profile.scheme === 'tor';
+  const keys = tor ? ['tor', 'brave', 'chrome'] : ['brave', 'chrome'];
+  const preferred = tor ? profile.torBrowser ?? 'tor' : workspace.brave ? 'brave' : 'chrome';
+  keys.sort((a,b) => Number(b === preferred) - Number(a === preferred));
+  $('browser-profile').textContent = profile.name + ' · ' + (tor ? 'Tor' : profile.scheme.toUpperCase());
+  $('browser-privacy').textContent = tor ? torWarning : 'Brave and Chrome keep separate cookies and browsing data for this profile.';
+  const note = $('browser-install-note');
+  note.hidden = keys.every(key => workspace[key]);
+  note.textContent = workspace.hostOs === 'macOS'
+    ? 'Install & Open downloads the selected browser over your regular connection and installs it in ~/Applications.'
+    : 'Install & Open uses WinGet over your regular connection. Selecting it accepts the browser and source agreements. Windows may ask for approval.';
+  const options = $('browser-options');
+  options.replaceChildren();
+  for (const key of keys) {
+    const installed = Boolean(workspace[key]);
+    const manual = !installed && key === 'tor' && workspace.hostOs !== 'macOS';
+    const button = element('button', 'browser-option');
+    button.type = 'button';
+    button.dataset.browser = key;
+    const label = element('span');
+    label.append(element('strong', '', browserNames[key] + (tor && key !== 'tor' ? ' via Tor' : '')),
+      element('span', 'meta', installed ? 'Installed' : manual ? 'Install on the Desktop first' : 'Not installed'));
+    button.append(icon({brave:'shield-check', chrome:'brand-chrome', tor:'brand-firefox'}[key]), label,
+      element('b', '', installed || manual ? 'Open' : 'Install & Open'));
+    button.addEventListener('click', () => {
+      dialog.close();
+      if (phoneSize) $('android').close();
+      run(profile, id => api.open(id, key, !installed && !manual, phoneSize));
+    });
+    options.append(button);
+  }
+  dialog.showModal();
+  (options.querySelector('[data-browser="' + keys.find(key => workspace[key]) + '"]') ?? $('browser-cancel')).focus();
+}
+
+$('browser-cancel').addEventListener('click', () => $('browser-picker').close());
+
 function profileRow(profile) {
   const tor = profile.scheme === 'tor';
-  const choice = profile.activeTorBrowser ?? torChoices.get(profile.id) ?? profile.torBrowser ?? 'tor';
-  const browser = tor && choice === 'tor' ? 'Tor Browser' : 'Chrome';
+  const browser = browserNames[profile.activeBrowser] ?? 'Browser';
   const busy = pending.has(profile.id);
   const testing = pending.get(profile.id) === api.test;
   const row = element('tr', tor ? 'tor-row' : '');
@@ -159,23 +197,11 @@ function profileRow(profile) {
     }), busy || !profile.running, true);
     rotate.className = 'btn btn-sm rotate-button';
     rotate.title = profile.running ? 'Request new circuits. Active transfers may stop. Reload tabs afterward.' : 'Open the profile first';
-    const select = element('select', 'form-select form-select-sm tor-choice');
-    select.setAttribute('aria-label', 'Open ' + profile.name + ' with');
-    select.add(new Option('Tor Browser', 'tor'));
-    select.add(new Option('Chrome via Tor', 'chrome'));
-    select.value = choice;
-    select.disabled = busy || profile.running;
-    select.addEventListener('change', () => {
-      torChoices.set(profile.id, select.value);
-      if (select.value === 'chrome') notify(chromeWarning, true);
-      render();
-    });
-    buttons.append(rotate, select);
+    buttons.append(rotate);
   }
   if (view === 'profiles') {
-    const launch = tor ? id => api.openTor(id, choice) : api.open;
-    const label = profile.running ? 'Running' : tor && busy && !testing ? 'Opening…' : 'Open';
-    buttons.append(action(label, profile.running ? 'check' : 'external-link', () => run(profile, launch), busy || profile.running || (browser === 'Chrome' && !workspace.chrome), true));
+    const label = profile.running ? 'Running' : busy && !testing ? 'Opening…' : 'Open';
+    buttons.append(action(label, profile.running ? 'check' : 'external-link', () => chooseBrowser(profile), busy || profile.running, true));
   }
   controls.append(buttons);
   row.append(title, connection, checked, controls);
@@ -194,21 +220,25 @@ function render() {
   const query = $('search').value.trim().toLowerCase();
   const shown = list.filter(profile => [profile.name, profile.notes, profile.host, profile.scheme, profile.result?.ip].some(value => value?.toLowerCase().includes(query)));
 
-  $('chrome-state').classList.toggle('missing', !workspace.chrome);
-  $('chrome-label').textContent = workspace.chrome ? 'Chrome detected' : 'Chrome not installed';
+  const setupMessages = Object.values(workspace.browserSetup ?? {}).filter(Boolean);
+  $('browser-setup').hidden = !setupMessages.length;
+  $('browser-setup').textContent = setupMessages.join(' · ');
+  const detected = [workspace.brave && 'Brave', workspace.chrome && 'Chrome'].filter(Boolean);
+  $('chrome-state').classList.toggle('missing', !detected.length);
+  $('chrome-label').textContent = detected.length ? detected.join(' & ') + ' detected' : 'Open to install a browser';
   $('count-profiles').textContent = profiles.length;
   $('count-running').textContent = profiles.filter(profile => profile.running).length;
   $('count-proxies').textContent = proxied.length;
   $('crumb-view').textContent = connections ? 'Connections' : 'Profiles';
   $('heading').textContent = connections ? 'Proxy connections' : 'Browser profiles';
-  $('description').textContent = connections ? 'Check routing and exit IP for each proxy profile.' : 'Manage Chrome profiles and Tor Browser.';
+  $('description').textContent = connections ? 'Check routing and exit IP for each proxy profile.' : 'Manage Brave, Chrome and Tor Browser profiles.';
   $('table-heading').textContent = connections ? 'Configured proxies' : 'All profiles';
   $('rows').replaceChildren(...shown.map(profileRow));
   $('table-wrap').hidden = !shown.length;
   $('empty').hidden = Boolean(shown.length);
   $('empty-create').hidden = Boolean(list.length);
   $('empty-title').textContent = list.length ? 'No matches' : connections ? 'No proxy profiles yet' : 'Create your first profile';
-  $('empty-description').textContent = list.length ? 'Try a different search.' : connections ? 'Add a profile with an HTTP, HTTPS or SOCKS5 proxy.' : 'Choose Chrome or Tor Browser to get started.';
+  $('empty-description').textContent = list.length ? 'Try a different search.' : connections ? 'Add a profile with an HTTP, HTTPS or SOCKS5 proxy.' : 'Choose a connection to get started.';
 }
 
 function updateFields() {
@@ -217,9 +247,9 @@ function updateFields() {
   const hasProxy = !tor && form.scheme.value !== 'direct';
   $('tor-info').hidden = !tor;
   $('tor-status').textContent = workspace.tor ? 'Tor Browser detected' : workspace.hostOs === 'macOS'
-    ? 'Saving installs Tor Browser in ~/Applications. The download uses your regular connection. Both modes use Tor.'
-    : 'Both modes require Tor Browser on the Desktop (Windows).';
-  $('tor-help').textContent = $('tor-browser').value === 'chrome' ? chromeWarning : 'Tor Browser isolates sites. Chrome uses a separate data folder.';
+    ? 'Saving installs Tor Browser in ~/Applications. The download uses your regular connection.'
+    : 'All Tor modes require Tor Browser on the Desktop (Windows).';
+  $('tor-help').textContent = $('tor-browser').value !== 'tor' ? torWarning : 'Tor Browser isolates sites. Each browser uses a separate data folder.';
   $('advanced').hidden = tor;
   for (const field of $('advanced').querySelectorAll('input, textarea, select')) field.disabled = tor;
   if (!tor) updateWindowFields();
@@ -398,7 +428,7 @@ async function refreshAndroidDevices() {
   $('android-launch').hidden = true;
   $('android-launch').disabled = true;
   hideAndroidViewer();
-  $('android-phone-size').hidden = !workspace.chrome || androidProfile.running;
+  $('android-phone-size').hidden = androidProfile.running;
   $('android-phone-size').disabled = false;
   status.classList.remove('failed');
   status.textContent = 'Finding Android virtual devices…';
@@ -526,19 +556,7 @@ function setAndroidExpanded(expanded) {
 $('android-expand').addEventListener('click', () => {
   setAndroidExpanded(!$('android').classList.contains('is-expanded'));
 });
-$('android-phone-size').addEventListener('click', async () => {
-  const button = $('android-phone-size');
-  const sequence = androidSequence;
-  button.disabled = true;
-  try {
-    await api.openPhoneSize(androidProfile.id);
-    if (sequence === androidSequence) $('android').close();
-  } catch (error) {
-    if (sequence === androidSequence) $('android-status').textContent = error.message;
-  } finally {
-    if (sequence === androidSequence) button.disabled = false;
-  }
-});
+$('android-phone-size').addEventListener('click', () => chooseBrowser(androidProfile, true));
 
 async function sendAndroidInput(action) {
   if (!androidViewer || androidInputPending || $('android-viewer').inert) return false;
@@ -709,11 +727,11 @@ async function showDiagnostics(profile) {
     add('Proxy authentication', route.authentication);
     if (browser.error) {
       status.textContent = 'Network checks complete. Browser diagnostics unavailable.';
-      add('Chrome sample', browser.error);
+      add('Browser sample', browser.error);
       return;
     }
     const {native, qa, dns, warnings} = browser;
-    status.textContent = 'IP and response time measured through the configured connection. Browser values measured in a separate, local headless Chrome session.';
+    status.textContent = 'IP and response time measured through the configured connection. Browser values measured in a separate, local headless session.';
     add('DNS sample', dns);
     add('WebRTC IP sample', native.ice
       ? native.ice.numericAddresses + ' numeric IP candidate(s), ' + native.ice.mdnsAddresses + ' mDNS, ' + native.ice.udpCandidates + ' UDP. ' +
@@ -750,11 +768,10 @@ function updateWindowFields() {
 function askRemove(profile) {
   const dialog = $('remove-dialog');
   $('remove-message').textContent = 'Remove ' + profile.name + ' from Profile Desk? ' +
-    (profile.scheme === 'tor' ? 'Tor and browser data stay on this device.' : 'Chrome browsing data stays on this device.');
+    (profile.scheme === 'tor' ? 'Tor and browser data stay on this device.' : 'Browser data stays on this device.');
   dialog.returnValue = 'cancel';
   dialog.addEventListener('close', () => {
     if (dialog.returnValue === 'remove') run(profile, api.remove, () => {
-      torChoices.delete(profile.id);
       return 'Profile removed';
     });
   }, {once: true});
@@ -771,7 +788,6 @@ $('profile-form').addEventListener('submit', async event => {
     if (data.scheme === 'tor') data.notes = data.torNotes;
     delete data.torNotes;
     await api.save({...data, id: editing?.id});
-    torChoices.delete(editing?.id);
     $('editor').close();
     notify('Profile saved');
     await refresh();

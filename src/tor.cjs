@@ -48,7 +48,7 @@ async function findTor(platform, candidates) {
 }
 
 function requireChromeProfile(profile) {
-  if (profile.scheme === 'tor') throw Error('Use Open to launch Tor Browser or Chrome over Tor.');
+  if (profile.scheme === 'tor') throw Error('Use Open to launch Tor Browser, Brave or Chrome over Tor.');
   return profile;
 }
 

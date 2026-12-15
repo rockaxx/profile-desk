@@ -119,7 +119,16 @@ dialog::backdrop { background: #10251d73; }
 .tor-setup { margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; background: #eee8f9; color: #654591; font-size: 13px; }
 .tor-setup.failed { background: #f9ecea; color: #90352a; }
 #tor-info .form-select { margin: 5px 0; font-size: 13px; }
-.tor-choice { width: auto; font-size: 12px; }
+.browser-setup { margin-bottom: 12px; padding: 10px 14px; background: #e7efe1; color: var(--green); border-radius: 8px; }
+#browser-picker .dialog-head div { min-width: 0; overflow-wrap: anywhere; }
+#browser-picker .dialog-body p { font-size: 12px; color: var(--muted); line-height: 1.5; margin-top: 5px; }
+#browser-options { display: grid; gap: 9px; }
+.browser-option { display: flex; align-items: center; gap: 12px; background: white; color: var(--ink); padding: 13px; border: 1px solid var(--line); border-radius: 10px; text-align: left; }
+.browser-option:hover, .browser-option:focus-visible { background: #f1f7f0; border-color: #80a78c; }
+.browser-option b { margin-left: auto; font-size: 12px; color: var(--green); }
+.browser-option .ti { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; font-size: 21px; background: #eaf1fa; color: #295eab; }
+.browser-option[data-browser="brave"] .ti { background: #fff0e8; color: #c54b18; }
+.browser-option[data-browser="tor"] .ti { background: #eee8f9; color: #654591; }
 .rotate-button { color: #654591; background: #f7f5fc; border: 1px solid #dcd4ed; }
 .rotate-button:hover { background: #eee8f9; color: #523478; }
 #tor-info p { margin: 5px 0 12px; color: var(--muted); line-height: 1.5; }

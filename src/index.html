@@ -26,11 +26,11 @@
   <main>
     <header class="topbar">
       <div class="crumb">Workspace <i class="ti ti-chevron-right" aria-hidden="true"></i> <span id="crumb-view">Profiles</span></div>
-      <div id="chrome-state" class="engine"><span class="dot"></span><span id="chrome-label">Checking Chrome</span></div>
+      <div id="chrome-state" class="engine"><span class="dot"></span><span id="chrome-label">Checking browsers</span></div>
     </header>
     <div class="content">
       <div class="page-heading">
-        <div><h1 id="heading">Browser profiles</h1><p id="description">Manage Chrome profiles and Tor Browser.</p></div>
+        <div><h1 id="heading">Browser profiles</h1><p id="description">Manage Brave, Chrome and Tor Browser profiles.</p></div>
         <div class="heading-actions">
           <button type="button" class="btn new-button" id="import-proxies"><i class="ti ti-list-details" aria-hidden="true"></i> Import proxies</button>
           <button type="button" class="btn btn-primary new-button" id="new-profile"><i class="ti ti-plus" aria-hidden="true"></i> New profile</button>
@@ -42,6 +42,7 @@
         <div class="summary"><div class="summary-icon blue"><i class="ti ti-route" aria-hidden="true"></i></div><div><span>Proxy profiles</span><strong id="count-proxies">0</strong></div></div>
       </section>
       <p class="tor-setup" id="tor-setup" role="status" hidden></p>
+      <p class="browser-setup" id="browser-setup" role="status" hidden></p>
       <section class="card profile-card" aria-labelledby="table-heading">
         <div class="card-header toolbar">
           <h2 id="table-heading">All profiles</h2>
@@ -56,13 +57,24 @@
         <div class="empty" id="empty">
           <div class="empty-icon"><i class="ti ti-folders" aria-hidden="true"></i></div>
           <h3 id="empty-title">Create your first profile</h3>
-          <p id="empty-description">Choose Chrome or Tor Browser to get started.</p>
+          <p id="empty-description">Choose a connection to get started.</p>
           <button type="button" class="btn btn-outline-primary" id="empty-create"><i class="ti ti-plus" aria-hidden="true"></i> Add profile</button>
         </div>
       </section>
       <p class="footnote"><i class="ti ti-info-circle" aria-hidden="true"></i> IP checks use ipify or IPinfo. Locations from IPinfo or FreeIPAPI are approximate. A dash means unavailable.</p>
     </div>
   </main>
+  <dialog id="browser-picker" aria-labelledby="browser-title">
+    <div class="dialog-head">
+      <div><h2 id="browser-title">Open with</h2><p id="browser-profile"></p></div>
+      <button class="icon-button" id="browser-cancel" type="button" aria-label="Cancel"><i class="ti ti-x"></i></button>
+    </div>
+    <div class="dialog-body">
+      <div id="browser-options"></div>
+      <p id="browser-privacy"></p>
+      <p id="browser-install-note"></p>
+    </div>
+  </dialog>
   <dialog id="editor" aria-labelledby="editor-title">
     <form id="profile-form">
       <div class="dialog-head"><div><h2 id="editor-title">New profile</h2><p>Choose how this profile opens.</p></div><button type="button" class="icon-button" id="dismiss" aria-label="Close"><i class="ti ti-x" aria-hidden="true"></i></button></div>
@@ -83,6 +95,7 @@
             <label class="form-label">Open with
               <select class="form-select" name="torBrowser" id="tor-browser">
                 <option value="tor">Tor Browser</option>
+                <option value="brave">Brave via Tor</option>
                 <option value="chrome">Chrome via Tor</option>
               </select>
             </label>
@@ -121,9 +134,9 @@
             <label class="form-label" for="startup-urls">Startup tabs</label>
             <textarea class="form-control" id="startup-urls" name="startupUrls" rows="2" maxlength="20500" placeholder="https://example.com/" aria-describedby="startup-help"></textarea>
             <small id="startup-help" class="meta">One HTTP or HTTPS address per line, up to 10.</small>
-            <label class="form-label" for="window-preset">Chrome window size</label>
+            <label class="form-label" for="window-preset">Browser window size</label>
             <select class="form-select" id="window-preset" name="windowPreset" aria-describedby="window-help">
-              <option value="default">Chrome default</option>
+              <option value="default">Browser default</option>
               <option value="desktop">Desktop · 1280 × 800</option>
               <option value="tablet">Tablet layout · 820 × 980</option>
               <option value="mobile">Phone layout · 430 × 900</option>
@@ -135,27 +148,27 @@
               <label class="form-label">Height<input class="form-control" name="windowHeight" type="number" min="360" max="4320" placeholder="800"></label>
             </div>
             <label class="form-label" for="scale-factor">Device scale factor</label>
-            <input class="form-control" id="scale-factor" name="scaleFactor" type="number" min="0.5" max="4" step="any" placeholder="Chrome default">
+            <input class="form-control" id="scale-factor" name="scaleFactor" type="number" min="0.5" max="4" step="any" placeholder="Browser default">
             <label class="form-label" for="browser-language">Primary web language</label>
             <input class="form-control" id="browser-language" name="browserLanguage" maxlength="80" placeholder="e.g. sk-SK">
             <label class="form-label" for="preferred-languages">Preferred web languages</label>
             <input class="form-control" id="preferred-languages" name="preferredLanguages" maxlength="500" placeholder="e.g. sk, en-US">
             <label class="form-label" for="webrtc-policy">WebRTC IP handling</label>
             <select class="form-select" id="webrtc-policy" name="webRtcPolicy">
-              <option value="chrome-default">Chrome profile default</option>
+              <option value="chrome-default">Browser default</option>
               <option value="default_public_interface_only">Default public interface only</option>
               <option value="disable_non_proxied_udp">Disable non-proxied UDP</option>
             </select>
             <label class="form-label" for="location-permission">Default location permission</label>
             <select class="form-select" id="location-permission" name="locationPermission">
-              <option value="chrome-default">Chrome profile default</option>
+              <option value="chrome-default">Browser default</option>
               <option value="ask">Ask</option>
               <option value="block">Block</option>
             </select>
             <small class="meta">Site-specific permissions may take precedence.</small>
             <label class="form-label" for="graphics-privacy">Graphics privacy</label>
             <select class="form-select" id="graphics-privacy" name="graphicsPrivacy">
-              <option value="chrome-default">Chrome default</option>
+              <option value="chrome-default">Browser default</option>
               <option value="block-webgl">Block WebGL</option>
               <option value="block-canvas-readback">Block Canvas readback</option>
               <option value="block-both">Block WebGL and Canvas readback</option>
@@ -165,7 +178,7 @@
               <legend>Local QA overrides</legend>
               <p class="meta">Applied only to the local test page opened by Diagnostics.</p>
               <label class="form-label" for="qa-user-agent">Test User-Agent</label>
-              <input class="form-control" id="qa-user-agent" name="qaUserAgent" maxlength="512" placeholder="Chrome default">
+              <input class="form-control" id="qa-user-agent" name="qaUserAgent" maxlength="512" placeholder="Browser default">
               <label class="form-label" for="qa-time-zone">Test time zone</label>
               <input class="form-control" id="qa-time-zone" name="qaTimezone" maxlength="80" placeholder="System time zone · e.g. Europe/Bratislava">
               <div class="field-grid credentials">
@@ -304,7 +317,7 @@
         </div>
       </div>
       <footer class="android-launch-actions">
-        <button type="button" class="btn" id="android-phone-size" title="Quick desktop Chrome preview with this profile's connection" hidden><i class="ti ti-device-mobile" aria-hidden="true"></i> Phone-size Chrome</button>
+        <button type="button" class="btn" id="android-phone-size" title="Open a phone-size desktop browser" hidden><i class="ti ti-device-mobile" aria-hidden="true"></i> Phone-size browser</button>
         <div class="android-launch-primary">
           <button type="button" class="icon-button" id="android-refresh" aria-label="Refresh devices" title="Refresh devices" hidden><i class="ti ti-refresh" aria-hidden="true"></i></button>
           <button type="button" class="btn btn-primary" id="android-setup" hidden><i class="ti ti-download" aria-hidden="true"></i> Install Android tools</button>
