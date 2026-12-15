@@ -27,6 +27,20 @@ Proxy credentials are encrypted via Electron safeStorage (Windows DPAPI or macOS
 
 Use the shield button to run **Network & Privacy Diagnostics**. IPv4 is checked through ipify with ipinfo as a backup. IPv6 is checked separately through ipify. Browser values come from an isolated local Chrome sample. A private DevTools pipe applies the optional QA User-Agent, time zone and simulated location to the local sample page. The DNS check compares a reserved test hostname against Chrome NetLog and the local proxy gateway. The WebRTC check samples ICE candidates without a STUN server. These checks describe the sample and do not rule out other resolver or WebRTC paths.
 
+## Tor profiles
+
+Choose **Profiles → New profile → Connection → Tor**. Select **Tor Browser** or **Chrome via Tor**, choose an exit region and save. The selector beside **Open** switches browsers while the profile is closed. Edit the profile to change its saved default.
+
+Both modes use the network client and GeoIP files from an installed [Tor Browser](https://www.torproject.org/download/). On Windows, install it in the Desktop's **Tor Browser** folder. Profile Desk checks **%LOCALAPPDATA%/Programs/Profile Desk/Tor Browser** first. On macOS, use **Applications/Tor Browser.app**. Chrome mode also requires Chrome Stable. Missing prerequisites or a failed IP check block launch. There is no direct fallback.
+
+New profiles default to **United States only**. This restricts exit selection to US relays according to Tor GeoIP and checks the sampled IP before launch. Sites may use different location databases. **Any country** leaves selection to Tor and is the default for older entries. Restricting exits can reduce anonymity and availability.
+
+**Rotate IP** requests fresh circuits for the open profile, waits for Tor to apply the request and checks the exit again. Tor can delay rotation or choose the same IP. The displayed sample can differ from a site's IP, especially with Tor Browser's site isolation. Existing Chrome gateway connections close, which can interrupt transfers. Reload tabs after rotation. Existing Tor Browser connections can remain active. Use **New Circuit for this Site** there if needed. Rotation keeps cookies and signed-in sessions.
+
+Each Tor profile has its own Tor process and separate browser data under the workspace's tor-profiles folder. The installed browser's existing profile and bridge settings are separate. Closing the browser stops its managed Tor client. Removing the profile leaves local data intact. Android and SSH tools remain available on regular profiles only.
+
+**Privacy warning** — [Tor Project recommends Tor Browser](https://support.torproject.org/tor-browser/security/using-tor-with-other-browsers/). Chrome routes web requests over Tor through a local proxy with remote DNS and restrictions on WebRTC UDP. Chrome retains cookies and can still expose identifying information. This does not provide system-wide routing.
+
 ## Proxy list import
 
 Click **Import proxies** on Profiles or Connections. Paste one proxy per line, up to 500, and select the default type for entries without a scheme. HTTP, HTTPS and SOCKS5 are supported. The preview masks passwords, lists parsing errors and checks duplicates against the saved profiles and the current batch. Duplicate checks include the type, normalized host, port, username and password. Turn off **Skip duplicates** to keep repeated entries.

@@ -27,7 +27,7 @@ async function openProxy(profile, probe) {
     }
   });
   await server.listen();
-  return {url: 'http://127.0.0.1:' + server.port, close: () => server.close(true)};
+  return {url: 'http://127.0.0.1:' + server.port, reset: () => server.closeConnections(), close: () => server.close(true)};
 }
 
 async function checkIp(proxyUrl, endpoints = [IP_CHECK_URL, IP_CHECK_FALLBACK_URL]) {

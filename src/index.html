@@ -30,7 +30,7 @@
     </header>
     <div class="content">
       <div class="page-heading">
-        <div><h1 id="heading">Browser profiles</h1><p id="description">Separate Chrome sessions for each client and project.</p></div>
+        <div><h1 id="heading">Browser profiles</h1><p id="description">Manage Chrome profiles and Tor Browser.</p></div>
         <div class="heading-actions">
           <button type="button" class="btn new-button" id="import-proxies"><i class="ti ti-list-details" aria-hidden="true"></i> Import proxies</button>
           <button type="button" class="btn btn-primary new-button" id="new-profile"><i class="ti ti-plus" aria-hidden="true"></i> New profile</button>
@@ -55,7 +55,7 @@
         <div class="empty" id="empty">
           <div class="empty-icon"><i class="ti ti-folders" aria-hidden="true"></i></div>
           <h3 id="empty-title">Create your first profile</h3>
-          <p id="empty-description">Give a client or project its own Chrome session.</p>
+          <p id="empty-description">Choose Chrome or Tor Browser to get started.</p>
           <button type="button" class="btn btn-outline-primary" id="empty-create"><i class="ti ti-plus" aria-hidden="true"></i> Add profile</button>
         </div>
       </section>
@@ -64,7 +64,7 @@
   </main>
   <dialog id="editor" aria-labelledby="editor-title">
     <form id="profile-form">
-      <div class="dialog-head"><div><h2 id="editor-title">New profile</h2><p>Configure a separate Chrome session.</p></div><button type="button" class="icon-button" id="dismiss" aria-label="Close"><i class="ti ti-x" aria-hidden="true"></i></button></div>
+      <div class="dialog-head"><div><h2 id="editor-title">New profile</h2><p>Choose how this profile opens.</p></div><button type="button" class="icon-button" id="dismiss" aria-label="Close"><i class="ti ti-x" aria-hidden="true"></i></button></div>
       <div class="dialog-body">
         <label class="form-label" for="name">Profile name</label>
         <input class="form-control" id="name" name="name" maxlength="100" placeholder="e.g. Studio North" required>
@@ -74,7 +74,29 @@
           <option value="http">HTTP proxy</option>
           <option value="https">HTTPS proxy</option>
           <option value="socks5">SOCKS5 proxy</option>
+          <option value="tor">Tor</option>
         </select>
+        <div id="tor-info" hidden>
+          <strong id="tor-status"></strong>
+          <div class="field-grid credentials">
+            <label class="form-label">Open with
+              <select class="form-select" name="torBrowser" id="tor-browser">
+                <option value="tor">Tor Browser</option>
+                <option value="chrome">Chrome via Tor</option>
+              </select>
+            </label>
+            <label class="form-label">Exit nodes
+              <select class="form-select" name="torExit" id="tor-exit">
+                <option value="us">United States only</option>
+                <option value="any">Any country</option>
+              </select>
+            </label>
+          </div>
+          <p id="tor-help"></p>
+          <p>Restricting exits can reduce anonymity. Sites may see different IPs. Rotate IP requests new circuits and can interrupt downloads.</p>
+          <label class="form-label" for="tor-notes">Profile note</label>
+          <textarea class="form-control" id="tor-notes" name="torNotes" rows="2" maxlength="2000" placeholder="Optional"></textarea>
+        </div>
         <div id="proxy-fields" hidden>
           <div class="field-grid">
             <label class="form-label">Host<input class="form-control" name="host" placeholder="proxy.example.com"></label>

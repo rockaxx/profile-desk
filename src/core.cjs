@@ -23,12 +23,18 @@ const windowPresets = {
 };
 
 function buildChromeArgs(directory, proxy, profile = {}) {
+  if (profile.scheme === 'tor' && !proxy) throw Error('Tor requires a local gateway.');
   const {startupUrls, windowPreset, windowWidth, windowHeight, scaleFactor, graphicsPrivacy} = validateAdvanced(profile);
   const size = windowPreset === 'custom' ? [windowWidth, windowHeight] : windowPresets[windowPreset];
   return [
     '--user-data-dir=' + directory,
     '--no-first-run',
     '--disable-background-mode',
+    ...(profile.scheme === 'tor' ? [
+      '--disable-quic',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'
+    ] : []),
     ...(proxy ? [
       '--proxy-server=' + proxy,
       '--proxy-bypass-list=<-loopback>'
@@ -182,6 +188,13 @@ function validateProfile(input) {
   const name = typeof input?.name === 'string' ? input.name.trim() : '';
   if (!name || name.length > 100) throw Error('Enter a profile name between 1 and 100 characters.');
   const scheme = input.scheme;
+  if (scheme === 'tor') {
+    const {torBrowser = 'tor', torExit = 'any'} = input;
+    if (!['tor', 'chrome'].includes(torBrowser)) throw Error('Choose Tor Browser or Chrome.');
+    if (!['any', 'us'].includes(torExit)) throw Error('Choose a valid Tor exit region.');
+    return {name, scheme, torBrowser, torExit, host:'', port:null, username:'', password:'', changeIpUrl:'',
+      ...validateAdvanced({notes:input.notes, webRtcPolicy:'disable_non_proxied_udp', locationPermission:'block'})};
+  }
   const advanced = validateAdvanced(input);
   if (scheme === 'direct') return {name, scheme, host: '', port: null, username: '', password: '', changeIpUrl:'', ...advanced};
   if (!['http', 'https', 'socks5'].includes(scheme)) throw Error('Choose a proxy protocol.');
@@ -224,6 +237,7 @@ function parseProxyList(text, defaultScheme = 'socks5') {
       }
       const type = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value);
       const scheme = type ? type[1].toLowerCase().replace(/^socks5h$/, 'socks5') : defaultScheme;
+      if (!['http','https','socks5'].includes(scheme)) throw Error('Choose a proxy protocol.');
       if (type) value = value.slice(type[0].length);
       if (value.endsWith('/')) value = value.slice(0,-1);
       let username = '';
@@ -306,6 +320,9 @@ class ProfileStore {
       const index = input.id ? rows.findIndex(row => row.id === input.id) : -1;
       if (input.id && index === -1) throw Error('Profile not found.');
       const previous = rows[index];
+      if (previous && (previous.scheme === 'tor') !== (data.scheme === 'tor')) {
+        throw Error('Create a separate profile to switch between Tor and a regular connection.');
+      }
       const sameProxy = previous && ['scheme', 'host', 'port', 'username'].every(key => previous[key] === data[key]);
       const secret = password ? (await this.crypto.encrypt(password)).toString('base64') :
         (sameProxy && !input.clearPassword ? previous.secret : undefined);

@@ -6,6 +6,8 @@ let editing;
 let noticeTimeout;
 let refreshId = 0;
 const pending = new Set();
+const torChoices = new Map();
+const chromeWarning = 'Chrome via Tor can reveal identifying information and stores cookies. For anonymity, use Tor Browser.';
 
 function element(tag, className, content) {
   const node = document.createElement(tag);
@@ -68,12 +70,16 @@ async function run(profile, fn, message) {
 }
 
 function profileRow(profile) {
-  const row = element('tr');
+  const tor = profile.scheme === 'tor';
+  const choice = profile.activeTorBrowser ?? torChoices.get(profile.id) ?? profile.torBrowser ?? 'tor';
+  const browser = tor && choice === 'tor' ? 'Tor Browser' : 'Chrome';
+  const busy = pending.has(profile.id);
+  const row = element('tr', tor ? 'tor-row' : '');
   const title = element('td');
   const name = element('div', 'profile-label');
   name.append(element('span', 'avatar-mark', Array.from(profile.name).slice(0, 2).join('').toUpperCase()));
   const labels = element('div');
-  labels.append(element('strong', '', profile.name), element('span', profile.running ? 'meta running' : 'meta', profile.running ? 'Chrome open' : 'Closed'));
+  labels.append(element('strong', '', profile.name), element('span', profile.running ? 'meta running' : 'meta', profile.running ? browser + ' open' : 'Closed'));
   if (profile.notes) {
     const note = element('span', 'meta profile-note', profile.notes);
     note.title = profile.notes;
@@ -83,13 +89,20 @@ function profileRow(profile) {
   title.append(name);
 
   const connection = element('td');
-  connection.append(element('strong', '', profile.scheme === 'direct' ? 'Direct' : profile.scheme.toUpperCase()));
+  connection.append(element('strong', '', tor ? 'Tor' : profile.scheme === 'direct' ? 'Direct' : profile.scheme.toUpperCase()));
+  if (tor) connection.append(element('span', 'meta', profile.torExit === 'us' ? 'US exits only' : 'Any country'));
   if (profile.host) connection.append(element('span', 'meta', profile.host + ':' + profile.port));
 
   const checked = element('td');
-  if (profile.result?.ip) {
+  if (tor && profile.result?.progress) {
+    const progress = profile.result.progress;
+    checked.append(element('span', 'meta', progress === '100%' ? 'Checking exit IP…' : 'Connecting to Tor · ' + progress));
+  } else if (tor && busy) {
+    checked.append(element('span', 'meta', profile.running ? 'Requesting a new circuit…' : 'Connecting to Tor…'));
+  } else if (profile.result?.ip) {
     const details = element('span', 'meta', profile.result.duration + ' ms · ' + new Date(profile.result.checkedAt).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}));
     checked.append(element('strong', '', profile.result.ip), details);
+    if (tor) checked.append(element('span', 'meta', 'Tor sample · ' + (profile.result.country || 'Unknown region')));
     if (profile.result.warning) {
       const source = element('span', 'meta', 'Verified via ' + new URL(profile.result.source).hostname);
       source.title = profile.result.warning;
@@ -97,32 +110,54 @@ function profileRow(profile) {
     }
   } else if (profile.result?.error) {
     checked.append(element('span', 'meta failed', profile.result.error));
+  } else if (tor) {
+    checked.append(element('span', 'meta', workspace.tor ? 'Checked on open' : 'Tor Browser not found'));
   } else {
     checked.append(element('span', 'meta', 'Not checked'));
   }
 
   const controls = element('td');
   const buttons = element('div', 'actions');
-  const busy = pending.has(profile.id);
-  buttons.append(
+  if (!tor) buttons.append(
     action('Test connection', 'activity', () => run(profile, api.test, result => 'Connection verified · ' + result.ip), busy),
-    action('Network and privacy diagnostics', 'shield-check', () => showDiagnostics(profile), busy),
+    action('Network and privacy diagnostics', 'shield-check', () => showDiagnostics(profile), busy)
+  );
+  buttons.append(
     action('Edit profile', 'pencil', () => showEditor(profile), busy || profile.running),
     action('Remove profile', 'trash', () => askRemove(profile), busy || profile.running)
   );
-  if (view === 'profiles') {
-    buttons.append(action('Open in Android', 'device-mobile', () => showAndroid(profile), busy));
+  if (!tor) {
+    if (view === 'profiles') {
+      buttons.append(action('Open in Android', 'device-mobile', () => showAndroid(profile), busy));
+    }
+    const toolsButton = action('SSH Tools', 'tool', () => showTools(profile), busy);
+    toolsButton.className = 'btn btn-sm tools-button';
+    toolsButton.append(document.createTextNode('Tools'));
+    buttons.append(toolsButton);
+  } else {
+    const rotate = action('Rotate IP', 'refresh', () => run(profile, api.rotateTor, result => {
+      const label = !result.previous ? 'Tor sample' : result.ip === result.previous ? 'Same sampled IP' : 'New sampled IP';
+      return label + ' · ' + result.ip + ' · Reload open tabs';
+    }), busy || !profile.running, true);
+    rotate.className = 'btn btn-sm rotate-button';
+    rotate.title = profile.running ? 'Request new circuits. Active transfers may stop. Reload tabs afterward.' : 'Open the profile first';
+    const select = element('select', 'form-select form-select-sm tor-choice');
+    select.setAttribute('aria-label', 'Open ' + profile.name + ' with');
+    select.add(new Option('Tor Browser', 'tor'));
+    select.add(new Option('Chrome via Tor', 'chrome'));
+    select.value = choice;
+    select.disabled = busy || profile.running;
+    select.addEventListener('change', () => {
+      torChoices.set(profile.id, select.value);
+      if (select.value === 'chrome') notify(chromeWarning, true);
+      render();
+    });
+    buttons.append(rotate, select);
   }
-  const toolsButton = element('button', 'btn btn-sm tools-button');
-  toolsButton.type = 'button';
-  toolsButton.title = 'SSH Tools';
-  toolsButton.setAttribute('aria-label', 'SSH Tools');
-  toolsButton.disabled = busy;
-  toolsButton.append(icon('tool'), document.createTextNode('Tools'));
-  toolsButton.addEventListener('click', () => showTools(profile));
-  buttons.append(toolsButton);
   if (view === 'profiles') {
-    buttons.append(action(profile.running ? 'Open now' : 'Open', 'external-link', () => run(profile, api.open), busy || profile.running || !workspace.chrome, true));
+    const launch = tor ? id => api.openTor(id, choice) : api.open;
+    const label = profile.running ? 'Running' : tor && busy ? 'Opening…' : 'Open';
+    buttons.append(action(label, profile.running ? 'check' : 'external-link', () => run(profile, launch), busy || profile.running || (browser === 'Chrome' && !workspace.chrome), true));
   }
   controls.append(buttons);
   row.append(title, connection, checked, controls);
@@ -131,7 +166,7 @@ function profileRow(profile) {
 
 function render() {
   const profiles = workspace.profiles;
-  const proxied = profiles.filter(profile => profile.scheme !== 'direct');
+  const proxied = profiles.filter(profile => profile.scheme !== 'direct' && profile.scheme !== 'tor');
   const connections = view === 'connections';
   const list = connections ? proxied : profiles;
   const query = $('search').value.trim().toLowerCase();
@@ -144,19 +179,26 @@ function render() {
   $('count-proxies').textContent = proxied.length;
   $('crumb-view').textContent = connections ? 'Connections' : 'Profiles';
   $('heading').textContent = connections ? 'Proxy connections' : 'Browser profiles';
-  $('description').textContent = connections ? 'Check routing and exit IP for each proxy profile.' : 'Separate Chrome sessions for each client and project.';
+  $('description').textContent = connections ? 'Check routing and exit IP for each proxy profile.' : 'Manage Chrome profiles and Tor Browser.';
   $('table-heading').textContent = connections ? 'Configured proxies' : 'All profiles';
   $('rows').replaceChildren(...shown.map(profileRow));
   $('table-wrap').hidden = !shown.length;
   $('empty').hidden = Boolean(shown.length);
   $('empty-create').hidden = Boolean(list.length);
   $('empty-title').textContent = list.length ? 'No matches' : connections ? 'No proxy profiles yet' : 'Create your first profile';
-  $('empty-description').textContent = list.length ? 'Try a different search.' : connections ? 'Add a profile with an HTTP, HTTPS or SOCKS5 proxy.' : 'Give a client or project its own Chrome session.';
+  $('empty-description').textContent = list.length ? 'Try a different search.' : connections ? 'Add a profile with an HTTP, HTTPS or SOCKS5 proxy.' : 'Choose Chrome or Tor Browser to get started.';
 }
 
 function updateFields() {
   const form = $('profile-form');
-  const hasProxy = form.scheme.value !== 'direct';
+  const tor = form.scheme.value === 'tor';
+  const hasProxy = !tor && form.scheme.value !== 'direct';
+  $('tor-info').hidden = !tor;
+  $('tor-status').textContent = workspace.tor ? 'Tor Browser detected' : 'Both modes require Tor Browser on the Desktop (Windows) or in Applications (Mac).';
+  $('tor-help').textContent = $('tor-browser').value === 'chrome' ? chromeWarning : 'Tor Browser isolates sites. Chrome uses a separate data folder.';
+  $('advanced').hidden = tor;
+  for (const field of $('advanced').querySelectorAll('input, textarea, select')) field.disabled = tor;
+  if (!tor) updateWindowFields();
   $('proxy-fields').hidden = !hasProxy;
   form.host.required = hasProxy;
   form.port.required = hasProxy;
@@ -169,6 +211,13 @@ function showEditor(profile) {
   const form = $('profile-form');
   form.reset();
   editing = profile;
+  const isTor = profile?.scheme === 'tor';
+  for (const option of form.scheme.options) {
+    option.disabled = option.value === 'tor' ? !isTor && (Boolean(profile) || view === 'connections') : isTor;
+  }
+  $('tor-browser').value = profile?.torBrowser ?? 'tor';
+  $('tor-exit').value = isTor ? profile.torExit ?? 'any' : 'us';
+  $('tor-notes').value = isTor ? profile.notes : '';
   $('editor-title').textContent = profile ? 'Edit profile' : 'New profile';
   $('form-error').hidden = true;
   $('clear-wrap').hidden = !profile?.hasPassword;
@@ -192,7 +241,6 @@ function showEditor(profile) {
     form.scheme.value = 'http';
   }
   updateFields();
-  updateWindowFields();
   $('editor').showModal();
   form.elements.name.focus();
 }
@@ -677,10 +725,14 @@ function updateWindowFields() {
 
 function askRemove(profile) {
   const dialog = $('remove-dialog');
-  $('remove-message').textContent = 'Remove ' + profile.name + ' from Profile Desk? Chrome browsing data stays on this device.';
+  $('remove-message').textContent = 'Remove ' + profile.name + ' from Profile Desk? ' +
+    (profile.scheme === 'tor' ? 'Tor and browser data stay on this device.' : 'Chrome browsing data stays on this device.');
   dialog.returnValue = 'cancel';
   dialog.addEventListener('close', () => {
-    if (dialog.returnValue === 'remove') run(profile, api.remove, () => 'Profile removed');
+    if (dialog.returnValue === 'remove') run(profile, api.remove, () => {
+      torChoices.delete(profile.id);
+      return 'Profile removed';
+    });
   }, {once: true});
   dialog.showModal();
 }
@@ -692,7 +744,10 @@ $('profile-form').addEventListener('submit', async event => {
   $('form-error').hidden = true;
   try {
     const data = Object.fromEntries(new FormData(event.currentTarget));
+    if (data.scheme === 'tor') data.notes = data.torNotes;
+    delete data.torNotes;
     await api.save({...data, id: editing?.id});
+    torChoices.delete(editing?.id);
     $('editor').close();
     notify('Profile saved');
     await refresh();
@@ -705,6 +760,7 @@ $('profile-form').addEventListener('submit', async event => {
   }
 });
 $('scheme').addEventListener('change', updateFields);
+$('tor-browser').addEventListener('change', updateFields);
 $('window-preset').addEventListener('change', updateWindowFields);
 $('diagnostics-close').addEventListener('click', () => $('diagnostics').close());
 for (const id of ['new-profile', 'empty-create']) $(id).addEventListener('click', () => showEditor());

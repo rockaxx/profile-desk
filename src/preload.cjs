@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('desk', {
   importProxies: options => invoke('proxy:import', options),
   remove: id => invoke('profile:remove', id),
   open: id => invoke('profile:open', id),
+  openTor: (id, browser) => invoke('tor:open', {id, browser}),
+  rotateTor: id => invoke('tor:rotate', id),
   openPhoneSize: id => invoke('profile:open-phone-size', id),
   test: id => invoke('profile:test', id),
   diagnose: id => invoke('profile:diagnose', id),

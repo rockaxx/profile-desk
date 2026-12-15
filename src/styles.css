@@ -110,6 +110,15 @@ dialog::backdrop { background: #10251d73; }
 .field-grid input { margin-top: 5px; }
 .form-check { margin-top: 10px; font-size: 12px; }
 .form-error { color: #a43f35; font-size: 12px; }
+#tor-info { padding: 13px; border: 1px solid #dcd4ed; border-radius: 9px; background: #f7f5fc; font-size: 13px; }
+#tor-status { color: #654591; }
+#tor-info .form-select { margin: 5px 0; font-size: 13px; }
+.tor-choice { width: auto; font-size: 12px; }
+.rotate-button { color: #654591; background: #f7f5fc; border: 1px solid #dcd4ed; }
+.rotate-button:hover { background: #eee8f9; color: #523478; }
+#tor-info p { margin: 5px 0 12px; color: var(--muted); line-height: 1.5; }
+#tor-notes { margin-top: 5px; resize: vertical; }
+.tor-row .avatar-mark { color: #654591; background: #eee8f9; }
 .advanced { margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; background: #f7f9f5; }
 .advanced summary { cursor: pointer; padding: 9px 11px; font-size: 13px; font-weight: 650; }
 .advanced summary .ti { margin: 0 4px; }

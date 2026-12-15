@@ -5,6 +5,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {ProfileStore, buildChromeArgs, chromeCandidates, applyChromePreferences} = require('./core.cjs');
+const {torCandidates, findTor, requireChromeProfile} = require('./tor.cjs');
+const {startTor} = require('./tor-session.cjs');
 const {openProxy, checkIp, inspectRoute} = require('./network.cjs');
 const {createDnsProbe, probeBrowser} = require('./diagnostics.cjs');
 const {findAndroidTools, defaultAndroidUrl, createAndroidLauncher, androidSetupSpec, launchAndroidSetup} = require('./android.cjs');
@@ -29,6 +31,10 @@ async function findChrome() {
     if (await fs.access(candidate).then(() => true, () => false)) return candidate;
   }
   return null;
+}
+
+function findTorBrowser() {
+  return findTor(process.platform, torCandidates(process.platform, process.env, app.getPath('home'), app.getPath('desktop')));
 }
 
 function androidTools() {
@@ -78,12 +84,6 @@ async function startAndroidSetup(options) {
   return true;
 }
 
-async function androidProfile(id) {
-  const profile = (await store.list()).find(item => item.id === id);
-  if (!profile) throw Error('Profile not found.');
-  return profile;
-}
-
 function viewerFor(id) {
   if (!androidViewer || androidViewer.id !== id) throw Error('Open Android for this profile first.');
   return androidViewer;
@@ -122,7 +122,7 @@ async function exclusive(id, action) {
 }
 
 async function testRoute(id) {
-  const profile = await store.get(id);
+  const profile = requireChromeProfile(await store.get(id));
   const existing = active.get(id);
   const gateway = !existing && profile.scheme !== 'direct' ? await openProxy(profile) : null;
   try {
@@ -137,11 +137,63 @@ async function testRoute(id) {
   }
 }
 
-async function openProfile(id, phoneSize = false) {
+async function openTorProfile(profile, browser = profile.torBrowser ?? 'tor') {
+  if (!['tor', 'chrome'].includes(browser)) throw Error('Choose Tor Browser or Chrome.');
+  const {id} = profile;
+  const installation = await findTorBrowser();
+  if (!installation) throw Error('Tor Browser not found. Install it on the Desktop (Windows) or in Applications (Mac), then retry.');
+  const chrome = browser === 'chrome' && await findChrome();
+  if (browser === 'chrome' && !chrome) throw Error('Install Google Chrome Stable first.');
+  const root = path.join(app.getPath('userData'), 'tor-profiles', id);
+  let session;
+  try {
+    session = await startTor(installation, root, profile.torExit ?? 'any', () => {
+      results.set(id, {error:'Tor stopped. Close the browser and reopen the profile.'});
+      broadcast();
+    }, progress => {
+      results.set(id, {progress});
+      broadcast();
+    });
+    results.set(id, await session.check());
+    let launch = session.browserOptions;
+    if (chrome) {
+      const directory = path.join(root, 'chrome');
+      await fs.mkdir(directory, {recursive:true});
+      await applyChromePreferences(directory, {...profile, webRtcPolicy:'disable_non_proxied_udp', locationPermission:'block'});
+      launch = [chrome, buildChromeArgs(directory, session.url, profile), {stdio:'ignore'}];
+    }
+    session.ensureRunning();
+    return await trackBrowser(id, spawn(...launch), session, browser);
+  } catch (error) {
+    await session?.close();
+    results.set(id, {error:error.message});
+    throw error;
+  }
+}
+
+async function rotateTor(id) {
+  const current = active.get(id);
+  if (!current?.torBrowser) throw Error('Open a Tor profile before rotating its IP.');
+  const previous = results.get(id)?.ip;
+  try {
+    const result = await current.gateway.rotate();
+    if (active.get(id) !== current) throw Error('The browser closed during rotation.');
+    results.set(id, result);
+    return {...result, previous};
+  } catch (error) {
+    if (active.get(id) === current) results.set(id, {error:error.message});
+    throw error;
+  }
+}
+
+async function openProfile(id, phoneSize = false, browser) {
   if (active.has(id)) throw Error('This profile is already open.');
+  const profile = await store.get(id);
+  if (phoneSize) requireChromeProfile(profile);
+  if (profile.scheme === 'tor') return openTorProfile(profile, browser);
+  if (browser !== undefined) throw Error('Select a Tor profile.');
   const chrome = await findChrome();
   if (!chrome) throw Error('Install Google Chrome Stable in its standard location and try again.');
-  const profile = await store.get(id);
   const directory = path.join(app.getPath('userData'), 'chrome-profiles', profile.id);
   const gateway = profile.scheme !== 'direct' ? await openProxy(profile) : null;
   try {
@@ -157,22 +209,26 @@ async function openProfile(id, phoneSize = false) {
     await applyChromePreferences(directory, profile);
     const settings = phoneSize ? {...profile, windowPreset:'mobile'} : profile;
     const child = spawn(chrome, buildChromeArgs(directory, gateway?.url, settings), {stdio: 'ignore', windowsHide: false});
-    await once(child, 'spawn');
-    active.set(id, {gateway});
-    child.once('exit', () => {
-      active.delete(id);
-      gateway?.close().catch(() => {});
-      broadcast();
-    });
-    return true;
+    return await trackBrowser(id, child, gateway);
   } catch (error) {
     await gateway?.close();
     throw error;
   }
 }
 
+async function trackBrowser(id, child, gateway, torBrowser) {
+  await once(child, 'spawn');
+  active.set(id, {gateway, torBrowser});
+  child.once('exit', () => {
+    active.delete(id);
+    gateway?.close().catch(() => {});
+    broadcast();
+  });
+  return true;
+}
+
 async function diagnoseProfile(id) {
-  const profile = await store.get(id);
+  const profile = requireChromeProfile(await store.get(id));
   const chrome = await findChrome();
   const dnsProbe = profile.scheme === 'direct' ? undefined : createDnsProbe();
   const gateway = dnsProbe ? await openProxy(profile, dnsProbe) : null;
@@ -209,7 +265,7 @@ function sendToWindow(channel, payload) {
 async function findProfile(id) {
   const profile = (await store.list()).find(item => item.id === id);
   if (!profile) throw Error('Profile not found.');
-  return profile;
+  return requireChromeProfile(profile);
 }
 
 function createWindow() {
@@ -258,22 +314,24 @@ if (!app.requestSingleInstanceLock()) {
 
     register('workspace:read', async () => ({
       chrome: Boolean(await findChrome()),
+      tor: Boolean(await findTorBrowser()),
       hostOs: {darwin: 'macOS', win32: 'Windows', linux: 'Linux'}[process.platform] ?? process.platform,
       profiles: (await store.list()).map(profile => ({
         ...profile,
         running: active.has(profile.id),
+        activeTorBrowser: active.get(profile.id)?.torBrowser,
         result: results.get(profile.id) ?? null
       }))
     }));
     register('profile:save', input => exclusive(input?.id ?? 'new', async () => {
-      if (active.has(input?.id)) throw Error('Close the Chrome window before editing its profile.');
+      if (active.has(input?.id)) throw Error('Close the browser window before editing its profile.');
       if (input?.id && (androidOpening === input.id || androidViewer?.id === input.id)) throw Error('Stop Android before editing this profile.');
       const profile = await store.save(input);
       results.delete(profile.id);
       return profile;
     }));
     register('profile:remove', id => exclusive(id, async () => {
-      if (active.has(id)) throw Error('Close the Chrome window before removing its profile.');
+      if (active.has(id)) throw Error('Close the browser window before removing its profile.');
       if (androidOpening === id || androidViewer?.id === id) throw Error('Stop Android before removing this profile.');
       await store.remove(id);
       await sshStore.removeConfig(id);
@@ -281,13 +339,15 @@ if (!app.requestSingleInstanceLock()) {
       return true;
     }));
     register('profile:open', id => exclusive(id, () => openProfile(id)));
+    register('tor:open', ({id, browser}) => exclusive(id, () => openProfile(id, false, browser)));
+    register('tor:rotate', id => exclusive(id, () => rotateTor(id)));
     register('proxy:preview', input => store.previewProxies(input));
     register('proxy:import', input => exclusive('proxy-import', () => store.importProxies(input)));
     register('profile:open-phone-size', id => exclusive(id, () => openProfile(id, true)));
     register('profile:test', id => exclusive(id, () => testRoute(id)));
     register('profile:diagnose', id => exclusive(id, () => diagnoseProfile(id)));
     register('android:devices', async id => {
-      const profile = await androidProfile(id);
+      const profile = await findProfile(id);
       const tools = await androidTools();
       const setup = {...androidSetup};
       if (tools && setup.status !== 'running' && setup.restartRequired && await android.accelerationReady(tools)) {
@@ -306,7 +366,7 @@ if (!app.requestSingleInstanceLock()) {
       };
     });
     register('android:open', async input => {
-      const profile = await androidProfile(input?.id);
+      const profile = await findProfile(input?.id);
       if (androidSetup.status === 'running') throw Error('Wait for Android setup to finish.');
       if (androidOpening) throw Error('An Android device is already starting.');
       if (androidViewer) {
@@ -422,6 +482,6 @@ if (!app.requestSingleInstanceLock()) {
     window.show();
     window.webContents.send('workspace:quit-blocked', androidSetup.status === 'running' || androidOpening
       ? 'Android is starting or being installed. Wait before quitting.'
-      : 'Close the active Chrome windows before quitting Profile Desk.');
+      : 'Close the active browser windows before quitting Profile Desk.');
   });
 }
