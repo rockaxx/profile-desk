@@ -16,7 +16,7 @@ const {
   findNextRunnableConfig,
   AutomationStore
 } = require('../src/automation.cjs');
-const { CamoufoxManager, buildCamoufoxProxy, resolveConfigRoute } = require('../src/camoufox.cjs');
+const { CamoufoxManager, buildCamoufoxProxy, prepareMacCamoucat, resolveConfigRoute } = require('../src/camoufox.cjs');
 
 const fakeCrypto = {
   encrypt: async text => Buffer.from('enc:' + text, 'utf8'),
@@ -685,6 +685,38 @@ test('extractBaseOriginUrl strips register/login subpaths down to base website o
   assert.equal(extractBaseOriginUrl('https://tweakers.net/my.tnet/register/'), 'https://tweakers.net/');
   assert.equal(extractBaseOriginUrl('http://forum.example:8080/signup/step1?x=1#top'), 'http://forum.example:8080/');
   assert.throws(() => extractBaseOriginUrl('not-a-url'), /HTTP or HTTPS/);
+});
+
+test('prepareMacCamoucat installs, strips quarantine, and ad-hoc signs unsigned Camoucat.app bundles on macOS', async () => {
+  // No-op on Windows
+  const winRes = await prepareMacCamoucat({}, { platform: 'win32' });
+  assert.equal(winRes.prepared, false);
+
+  // On macOS: ensures installed, strips quarantine, checks codesign, and signs if invalid
+  let ensured = false;
+  const commands = [];
+  const fakeMod = {
+    installedVerStr: () => '',
+    ensureCamoucatInstalled: async () => { ensured = true; },
+    camoucatPath: () => '/Users/alex/Library/Caches/camoucat'
+  };
+  const macRes = await prepareMacCamoucat(fakeMod, {
+    platform: 'darwin',
+    readdir: async () => ['Camoucat.app', 'version.json'],
+    run: async (bin, args) => {
+      commands.push({ bin, args });
+      if (bin === '/usr/bin/codesign' && args[0] === '--verify') {
+        throw Error('code object is not signed at all');
+      }
+      return { stdout: '', stderr: '' };
+    }
+  });
+
+  assert.equal(ensured, true);
+  assert.equal(macRes.prepared, true);
+  assert.equal(macRes.signedBundles.length, 1);
+  assert.ok(commands.some(c => c.bin === '/usr/bin/xattr' && c.args.includes('com.apple.quarantine')));
+  assert.ok(commands.some(c => c.bin === '/usr/bin/codesign' && c.args.includes('--sign')));
 });
 
 test('camoucat package loads cleanly and exports Camoufox launcher', async () => {

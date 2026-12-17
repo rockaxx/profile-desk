@@ -22,8 +22,17 @@ const {
   parseBulkAccountsText,
   fetchPageViewSource
 } = require('./automation.cjs');
-const {CamoufoxManager, buildCamoufoxProxy, resolveConfigRoute} = require('./camoufox.cjs');
+const {CamoufoxManager, buildCamoufoxProxy, prepareMacCamoucat, resolveConfigRoute} = require('./camoufox.cjs');
 const {exportWorkspace, importWorkspace} = require('./backup.cjs');
+
+if (process.platform === 'darwin') {
+  const extraPaths = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  const current = String(process.env.PATH || '').split(':').filter(Boolean);
+  for (const dir of extraPaths) {
+    if (!current.includes(dir)) current.push(dir);
+  }
+  process.env.PATH = current.join(':');
+}
 const {
   AiSettingsStore,
   testAiConnection,
@@ -310,6 +319,7 @@ async function openManualBrowser({ configId, browser, profileId }) {
     const mod = await import('camoucat');
     const launchFn = mod.Camoufox ?? mod.Camoucat;
     if (typeof launchFn !== 'function') throw Error('Camoucat package is missing the Camoufox launcher.');
+    await prepareMacCamoucat(mod);
 
     let proxy;
     let cleanup = null;

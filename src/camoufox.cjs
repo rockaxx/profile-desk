@@ -1,5 +1,66 @@
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const { isIP } = require('node:net');
+const { promisify } = require('node:util');
+const execFile = promisify(require('node:child_process').execFile);
 const { findNextRunnableConfig } = require('./automation.cjs');
+
+async function prepareMacCamoucat(mod, { platform = process.platform, run = execFile, readdir = fs.readdir, onProgress } = {}) {
+  if (platform !== 'darwin' || !mod) return { prepared: false, signedBundles: [] };
+
+  let installed = '';
+  try {
+    if (typeof mod.installedVerStr === 'function') {
+      installed = mod.installedVerStr() || '';
+    }
+  } catch {
+    installed = '';
+  }
+
+  if (!installed && typeof mod.ensureCamoucatInstalled === 'function') {
+    onProgress?.('Downloading Camoucat browser for macOS…');
+    await mod.ensureCamoucatInstalled();
+  }
+
+  let cacheDir = '';
+  try {
+    const resolver = mod.camoucatPath ?? mod.camoufoxPath;
+    if (typeof resolver === 'function') {
+      cacheDir = String(resolver() || '');
+    }
+  } catch {
+    cacheDir = '';
+  }
+  if (!cacheDir) return { prepared: true, signedBundles: [] };
+
+  let entries = [];
+  try {
+    entries = await readdir(cacheDir);
+  } catch {
+    return { prepared: true, signedBundles: [] };
+  }
+
+  const bundles = entries.filter(name => /\.app$/i.test(name)).map(name => path.join(cacheDir, name));
+  const signedBundles = [];
+  for (const bundle of bundles) {
+    // Remove Gatekeeper quarantine attribute if present (best-effort)
+    await run('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', bundle]).catch(() => {});
+    // Verify Mach-O code signature; on Apple Silicon an unsigned/broken zip extract gets SIGKILLed
+    let validSig = false;
+    try {
+      await run('/usr/bin/codesign', ['--verify', '--deep', bundle]);
+      validSig = true;
+    } catch {
+      validSig = false;
+    }
+    if (!validSig) {
+      onProgress?.('Preparing macOS signature for Camoucat…');
+      await run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', bundle]).catch(() => {});
+      signedBundles.push(bundle);
+    }
+  }
+  return { prepared: true, signedBundles };
+}
 
 function hasSecondaryCredentials(config) {
   if (!config || typeof config !== 'object') return false;
@@ -964,6 +1025,15 @@ class CamoufoxManager {
       if (route.proxy) launchArgs.proxy = route.proxy;
       if (config.timezone) launchArgs.config = { timezone: config.timezone };
 
+      await prepareMacCamoucat(mod, {
+        onProgress: note => {
+          this.setState({
+            status: 'installing',
+            message: `${label}: ${note}`
+          });
+        }
+      });
+
       const browser = await launchFn(launchArgs);
       if (this.stopRequested || token !== this.runToken) {
         await browser.close?.().catch(() => {});
@@ -1332,5 +1402,6 @@ module.exports = {
   buildCamoufoxProxy,
   formatRouteTag,
   hasSecondaryCredentials,
+  prepareMacCamoucat,
   resolveConfigRoute
 };
