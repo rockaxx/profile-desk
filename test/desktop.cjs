@@ -166,6 +166,35 @@ if (process.versions.electron) {
       await click('#tools-dismiss');
       await server.close();
       console.log('PASS preset create, run, edit, failure, reload, cancellation and removal');
+      await click('[data-view=automation]');
+      await wait("!document.querySelector('#automation-section').hidden");
+      await click('#add-automation-config');
+      await click('#add-automation-config');
+      await wait("document.querySelectorAll('.automation-item.is-draft').length===2");
+      await read(`(() => {
+        const card = document.querySelectorAll('.automation-item.is-draft')[0];
+        const set = (field, val) => {
+          const el = card.querySelector('[data-auto-field="' + field + '"]');
+          el.value = val;
+          el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', {bubbles: true}));
+        };
+        set('name', 'Demo Signup');
+        set('primaryEmail', 'demo@example.com');
+        set('secondaryEmail', 'backup@example.com');
+        set('username', 'demo_user');
+        set('password', 'SuperSecret123');
+        set('targetUrl', 'https://example.com/register');
+        set('dobDay', '14');
+        set('dobMonth', '6');
+        set('dobYear', '1997');
+        set('location', 'Bratislava, SK');
+        set('timezone', 'Europe/Bratislava');
+        set('rawHtml', '<form><input id="e" type="email" name="email" required><input name="username"><input type="password" name="password"><button type="submit">Register</button></form>');
+      })()`);
+      await wait("document.querySelector('.automation-parsed-table tbody') && document.querySelectorAll('.automation-parsed-table tbody tr').length===4");
+      await read("document.querySelectorAll('.automation-item.is-draft')[0].querySelector('[data-auto-save]').click()");
+      await wait("document.querySelector('#count-auto-configs').textContent==='1' && document.querySelectorAll('.automation-item.is-draft').length===1");
+      console.log('PASS Automation view: multiple drafts, HTML field parsing, priority defaults and config save');
       if (process.platform==='darwin' && process.env.PROFILE_DESK_TEST_LAUNCH==='1') await launchInstalled();
     }
     page.once('did-finish-load',()=>check().then(()=>app.exit(0),error=>{console.error(error);app.exit(1)}));

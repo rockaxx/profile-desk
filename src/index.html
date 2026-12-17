@@ -20,6 +20,8 @@
     <nav aria-label="Workspace">
       <button type="button" class="nav-item selected" data-view="profiles" aria-current="page"><i class="ti ti-browser" aria-hidden="true"></i> Profiles</button>
       <button type="button" class="nav-item" data-view="connections"><i class="ti ti-route" aria-hidden="true"></i> Connections</button>
+      <button type="button" class="nav-item" data-view="automation"><i class="ti ti-robot" aria-hidden="true"></i> Automation</button>
+      <button type="button" class="nav-item" data-view="settings"><i class="ti ti-settings" aria-hidden="true"></i> Settings</button>
     </nav>
     <div class="sidebar-footer"><i class="ti ti-device-desktop" aria-hidden="true"></i><div>Local workspace<small>Profiles stored on this device</small></div></div>
   </aside>
@@ -34,16 +36,35 @@
         <div class="heading-actions">
           <button type="button" class="btn new-button" id="import-proxies"><i class="ti ti-list-details" aria-hidden="true"></i> Import proxies</button>
           <button type="button" class="btn btn-primary new-button" id="new-profile"><i class="ti ti-plus" aria-hidden="true"></i> New profile</button>
+          <button type="button" class="btn new-button automation-start-button" id="automation-start" hidden><i class="ti ti-player-play" aria-hidden="true"></i> START</button>
+          <button type="button" class="btn new-button" id="import-automation-accounts" hidden><i class="ti ti-list-details" aria-hidden="true"></i> Import accounts</button>
+          <button type="button" class="btn btn-primary new-button" id="add-automation-config" hidden><i class="ti ti-plus" aria-hidden="true"></i> Add config</button>
         </div>
       </div>
-      <section class="overview" aria-label="Workspace overview">
+      <section class="overview" id="profiles-overview" aria-label="Workspace overview">
         <div class="summary"><div class="summary-icon moss"><i class="ti ti-browser" aria-hidden="true"></i></div><div><span>Profiles</span><strong id="count-profiles">0</strong></div></div>
         <div class="summary"><div class="summary-icon amber"><i class="ti ti-player-play" aria-hidden="true"></i></div><div><span>Open sessions</span><strong id="count-running">0</strong></div></div>
         <div class="summary"><div class="summary-icon blue"><i class="ti ti-route" aria-hidden="true"></i></div><div><span>Proxy profiles</span><strong id="count-proxies">0</strong></div></div>
       </section>
+      <section class="overview" id="automation-overview" aria-label="Automation overview" hidden>
+        <div class="summary"><div class="summary-icon moss"><i class="ti ti-robot" aria-hidden="true"></i></div><div><span>Saved configs</span><strong id="count-auto-configs">0</strong></div></div>
+        <div class="summary"><div class="summary-icon amber"><i class="ti ti-code" aria-hidden="true"></i></div><div><span>Parsed HTML</span><strong id="count-auto-parsed">0</strong></div></div>
+        <div class="summary"><div class="summary-icon blue"><i class="ti ti-route" aria-hidden="true"></i></div><div><span>Priority routes</span><strong id="count-auto-routes">0</strong></div></div>
+      </section>
       <p class="tor-setup" id="tor-setup" role="status" hidden></p>
       <p class="browser-setup" id="browser-setup" role="status" hidden></p>
-      <section class="card profile-card" aria-labelledby="table-heading">
+      <div class="automation-status-banner" id="automation-camoufox-banner" role="status" hidden>
+        <i class="ti ti-browser" aria-hidden="true"></i>
+        <span id="automation-camoufox-message"></span>
+        <div class="automation-banner-actions">
+          <button type="button" class="btn btn-sm" id="automation-camoufox-pause" title="Pause or resume where automation left off" hidden><i class="ti ti-player-pause" aria-hidden="true"></i> Pause</button>
+          <button type="button" class="btn btn-sm" id="automation-camoufox-fill" title="Interrupt current step, refill form inputs and continue" hidden><i class="ti ti-sparkles" aria-hidden="true"></i> Refill</button>
+          <button type="button" class="btn btn-sm" id="automation-camoufox-submit" title="Interrupt current step, check inputs, click Register and read response" hidden><i class="ti ti-send" aria-hidden="true"></i> Check &amp; Submit</button>
+          <button type="button" class="btn btn-sm" id="automation-camoufox-eval" title="Interrupt current step and evaluate status of the currently open page" hidden><i class="ti ti-search" aria-hidden="true"></i> Evaluate Page</button>
+          <button type="button" class="btn btn-sm tools-danger-btn" id="automation-camoufox-stop" hidden><i class="ti ti-player-stop" aria-hidden="true"></i> Stop</button>
+        </div>
+      </div>
+      <section class="card profile-card" id="profiles-card" aria-labelledby="table-heading">
         <div class="card-header toolbar">
           <h2 id="table-heading">All profiles</h2>
           <label class="search"><i class="ti ti-search" aria-hidden="true"></i><input type="search" placeholder="Search profiles" id="search" aria-label="Search profiles"></label>
@@ -61,7 +82,126 @@
           <button type="button" class="btn btn-outline-primary" id="empty-create"><i class="ti ti-plus" aria-hidden="true"></i> Add profile</button>
         </div>
       </section>
-      <p class="footnote"><i class="ti ti-info-circle" aria-hidden="true"></i> IP checks use ipify or IPinfo. Locations from IPinfo or FreeIPAPI are approximate. A dash means unavailable.</p>
+      <section class="card profile-card automation-card" id="automation-section" aria-labelledby="automation-heading" hidden>
+        <div class="card-header toolbar">
+          <div class="automation-toolbar-title">
+            <h2 id="automation-heading">Automation configs</h2>
+            <span class="automation-draft-pill" id="automation-draft-count" hidden></span>
+          </div>
+          <div class="automation-toolbar-controls">
+            <label class="search"><i class="ti ti-search" aria-hidden="true"></i><input type="search" placeholder="Search configs" id="automation-search" aria-label="Search automation configs"></label>
+            <button type="button" class="btn btn-sm" id="automation-toolbar-import"><i class="ti ti-list-details" aria-hidden="true"></i> Import accounts</button>
+            <button type="button" class="btn btn-sm btn-primary" id="automation-toolbar-add"><i class="ti ti-plus" aria-hidden="true"></i> Add config</button>
+          </div>
+        </div>
+        <div class="automation-list" id="automation-list"></div>
+        <div class="empty" id="automation-empty">
+          <div class="empty-icon"><i class="ti ti-robot" aria-hidden="true"></i></div>
+          <h3 id="automation-empty-title">Create your first automation config</h3>
+          <p id="automation-empty-description">Add registration credentials, paste target page HTML to parse all fields, and set connection priority.</p>
+          <button type="button" class="btn btn-outline-primary" id="automation-empty-add"><i class="ti ti-plus" aria-hidden="true"></i> Add config</button>
+        </div>
+      </section>
+      <datalist id="automation-timezones">
+        <option value="UTC"></option>
+        <option value="Europe/Bratislava"></option>
+        <option value="Europe/Prague"></option>
+        <option value="Europe/Vienna"></option>
+        <option value="Europe/Berlin"></option>
+        <option value="Europe/Warsaw"></option>
+        <option value="Europe/London"></option>
+        <option value="Europe/Paris"></option>
+        <option value="Europe/Amsterdam"></option>
+        <option value="Europe/Madrid"></option>
+        <option value="Europe/Rome"></option>
+        <option value="Europe/Zurich"></option>
+        <option value="America/New_York"></option>
+        <option value="America/Chicago"></option>
+        <option value="America/Denver"></option>
+        <option value="America/Los_Angeles"></option>
+        <option value="America/Toronto"></option>
+        <option value="Asia/Tokyo"></option>
+        <option value="Asia/Singapore"></option>
+        <option value="Asia/Dubai"></option>
+        <option value="Australia/Sydney"></option>
+      </datalist>
+      <section class="card profile-card settings-card" id="settings-section" aria-labelledby="settings-heading" hidden>
+        <div class="card-header toolbar">
+          <div class="automation-toolbar-title">
+            <h2 id="settings-heading">Gemini API (Automation AI)</h2>
+            <span class="automation-status-pill" id="settings-gemini-badge">Not configured</span>
+          </div>
+        </div>
+        <form id="settings-ai-form" class="settings-form">
+          <label class="form-check">
+            <input class="form-check-input" id="settings-ai-enabled" type="checkbox" checked>
+            <span class="form-check-label">Use Google Gemini API to fill unknown profile &amp; registration fields automatically on START</span>
+          </label>
+          <div class="automation-grid-2">
+            <div class="automation-field">
+              <label class="form-label" for="settings-gemini-key">Gemini API Key</label>
+              <div class="automation-pass-wrap">
+                <input class="form-control" id="settings-gemini-key" type="password" maxlength="2048" autocomplete="new-password" placeholder="AIza…">
+                <button type="button" class="icon-button automation-pass-toggle" id="settings-gemini-toggle" aria-label="Show API key" title="Show API key"><i class="ti ti-eye" aria-hidden="true"></i></button>
+              </div>
+              <label class="form-check" id="settings-gemini-clear-wrap" hidden>
+                <input class="form-check-input" id="settings-gemini-clear" type="checkbox">
+                <span class="form-check-label">Remove saved Gemini API key</span>
+              </label>
+            </div>
+            <div class="automation-field">
+              <label class="form-label" for="settings-gemini-model">Gemini Model</label>
+              <input class="form-control" id="settings-gemini-model" list="gemini-model-options" maxlength="128" value="gemini-2.5-flash" placeholder="gemini-2.5-flash" autocomplete="off">
+              <datalist id="gemini-model-options">
+                <option value="gemini-2.5-flash"></option>
+                <option value="gemini-2.5-flash-lite"></option>
+                <option value="gemini-2.5-pro"></option>
+              </datalist>
+            </div>
+          </div>
+          <small class="meta">Your Gemini API key is stored encrypted on this device. Config passwords are never sent to Gemini, and CAPTCHA / anti-bot verification fields are always skipped for manual completion.</small>
+          <p class="ssh-config-feedback" id="settings-ai-feedback" role="status" hidden></p>
+          <div class="settings-form-actions">
+            <button type="button" class="btn" id="settings-ai-test"><i class="ti ti-sparkles" aria-hidden="true"></i> Test Gemini API</button>
+            <button type="submit" class="btn btn-primary" id="settings-ai-save"><i class="ti ti-check" aria-hidden="true"></i> Save settings</button>
+          </div>
+        </form>
+      </section>
+      <section class="card profile-card settings-card" id="settings-backup-section" aria-labelledby="settings-backup-heading" style="margin-top: 16px;" hidden>
+        <div class="card-header toolbar">
+          <div class="automation-toolbar-title">
+            <h2 id="settings-backup-heading">Workspace Backup &amp; Transfer (Another PC)</h2>
+            <span class="automation-status-pill saved" id="settings-backup-summary">0 profiles · 0 configs</span>
+          </div>
+        </div>
+        <div class="settings-form">
+          <p class="meta" style="margin: 0;">Export everything into one portable file — all browser/proxy profiles, proxy passwords, automation configs, statuses, account passwords, SSH configs/presets, and Gemini API key — then import it on another PC to continue exactly where you left off.</p>
+          <div class="automation-grid-2">
+            <div class="automation-field">
+              <label class="form-label" for="settings-backup-passphrase">Backup passphrase (optional)</label>
+              <div class="automation-pass-wrap">
+                <input class="form-control" id="settings-backup-passphrase" type="password" maxlength="256" autocomplete="new-password" placeholder="Leave blank for plain JSON, or set password to encrypt">
+                <button type="button" class="icon-button automation-pass-toggle" id="settings-backup-pass-toggle" aria-label="Show passphrase" title="Show passphrase"><i class="ti ti-eye" aria-hidden="true"></i></button>
+              </div>
+            </div>
+            <div class="automation-field">
+              <label class="form-label" for="settings-backup-mode">When importing on this PC</label>
+              <select class="form-select" id="settings-backup-mode">
+                <option value="replace" selected>Replace current workspace (exact clone)</option>
+                <option value="merge">Merge with existing data</option>
+              </select>
+            </div>
+          </div>
+          <small class="meta">Secrets are decrypted from this device on export and automatically re-encrypted for the new PC on import. If you set a passphrase, keep it safe — AES-256-GCM encryption requires the exact same passphrase on import.</small>
+          <p class="ssh-config-feedback" id="settings-backup-feedback" role="status" hidden></p>
+          <div class="settings-form-actions">
+            <button type="button" class="btn" id="settings-backup-import"><i class="ti ti-upload" aria-hidden="true"></i> Import workspace</button>
+            <button type="button" class="btn btn-primary" id="settings-backup-export"><i class="ti ti-download" aria-hidden="true"></i> Export workspace</button>
+          </div>
+        </div>
+      </section>
+      <p class="footnote" id="profiles-footnote"><i class="ti ti-info-circle" aria-hidden="true"></i> IP checks use ipify or IPinfo. Locations from IPinfo or FreeIPAPI are approximate. A dash means unavailable.</p>
+      <p class="footnote" id="automation-footnote" hidden><i class="ti ti-lock" aria-hidden="true"></i> Passwords are stored encrypted on this device. Connection priority allows up to 5 profiles per config.</p>
     </div>
   </main>
   <dialog id="browser-picker" aria-labelledby="browser-title">
@@ -236,6 +376,66 @@
       <footer class="dialog-footer">
         <button class="btn" type="button" id="proxy-import-cancel">Cancel</button>
         <button class="btn btn-primary" type="submit" id="proxy-import-save" disabled><i class="ti ti-plus" aria-hidden="true"></i> Import proxies</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="account-import" aria-labelledby="account-import-title">
+    <form id="account-import-form">
+      <div class="dialog-head">
+        <div><h2 id="account-import-title">Import accounts</h2><p>Paste account rows to create configs with random US bio (age 30–59).</p></div>
+        <button class="icon-button" type="button" id="account-import-dismiss" aria-label="Close account import"><i class="ti ti-x" aria-hidden="true"></i></button>
+      </div>
+      <div class="dialog-body import-body">
+        <div class="import-options">
+          <label class="form-check"><input class="form-check-input" type="checkbox" id="account-import-duplicates" checked><span class="form-check-label">Skip duplicates</span></label>
+        </div>
+        <label class="form-label" for="account-import-text">Accounts list</label>
+        <textarea class="form-control import-text" id="account-import-text" rows="7" maxlength="1000000" spellcheck="false" autocomplete="off" placeholder="| 44 | Forum Name | `example.com` | notes | primary@mail.com:pass username: user1 secondary@mail.com:pass2 secusername: user2"></textarea>
+        <small class="meta">Extracts URL/domain, primary email:password, username, secondary email:password, and secusername. Automatically assigns random US location, matching US timezone, and DOB (age 30–59) instantly from local preset list (no HTML source needed).</small>
+        <p id="account-import-status" class="meta" role="status">Paste accounts to preview them.</p>
+        <p id="account-import-error" class="form-error" role="alert" hidden></p>
+        <div id="account-import-preview" class="import-preview" hidden>
+          <table class="table table-vcenter">
+            <thead><tr><th>Line</th><th>Site / URL</th><th>Primary</th><th>Username</th><th>Secondary</th><th>Status</th></tr></thead>
+            <tbody id="account-import-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <footer class="dialog-footer">
+        <button class="btn" type="button" id="account-import-cancel">Close</button>
+        <button class="btn btn-primary" type="submit" id="account-import-save" disabled><i class="ti ti-plus" aria-hidden="true"></i> Import accounts</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="manual-launch-dialog" aria-labelledby="manual-launch-title">
+    <form id="manual-launch-form">
+      <div class="dialog-head">
+        <div>
+          <h2 id="manual-launch-title">Open site manually</h2>
+          <p id="manual-launch-url">https://example.com/</p>
+        </div>
+        <button class="icon-button" type="button" id="manual-launch-dismiss" aria-label="Close manual launch"><i class="ti ti-x" aria-hidden="true"></i></button>
+      </div>
+      <div class="dialog-body" style="display: grid; gap: 14px;">
+        <div class="automation-field">
+          <label class="form-label" for="manual-launch-browser">Browser</label>
+          <select class="form-select" id="manual-launch-browser">
+            <option value="camoucat">Camoucat / Camoufox (Manual · no automation)</option>
+            <option value="chrome">Google Chrome</option>
+            <option value="brave">Brave</option>
+            <option value="tor">Tor Browser</option>
+          </select>
+        </div>
+        <div class="automation-field" id="manual-launch-route-wrap">
+          <label class="form-label" for="manual-launch-profile">Connection / Proxy</label>
+          <select class="form-select" id="manual-launch-profile"></select>
+        </div>
+        <small class="meta" id="manual-launch-note">Opens only the base website (no /register or /login path) with zero automation for manual browsing.</small>
+        <p class="form-error" id="manual-launch-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button class="btn" type="button" id="manual-launch-cancel">Cancel</button>
+        <button class="btn btn-primary" type="submit" id="manual-launch-submit"><i class="ti ti-player-play" aria-hidden="true"></i> Open browser</button>
       </footer>
     </form>
   </dialog>

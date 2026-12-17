@@ -1,0 +1,1336 @@
+const { isIP } = require('node:net');
+const { findNextRunnableConfig } = require('./automation.cjs');
+
+function hasSecondaryCredentials(config) {
+  if (!config || typeof config !== 'object') return false;
+  return Boolean(
+    (typeof config.secondaryEmail === 'string' && config.secondaryEmail.trim()) ||
+    (typeof config.secondaryUsername === 'string' && config.secondaryUsername.trim()) ||
+    config.hasSecondaryPassword ||
+    (typeof config.secondaryPassword === 'string' && config.secondaryPassword.length > 0)
+  );
+}
+
+function buildCamoufoxProxy(profile) {
+  if (!profile || profile.scheme === 'direct') return undefined;
+  const host = isIP(profile.host) === 6 ? `[${profile.host}]` : profile.host;
+  const server = `${profile.scheme}://${host}:${profile.port}`;
+  const proxy = { server };
+  if (profile.username) {
+    proxy.username = profile.username;
+    proxy.password = profile.password || '';
+  }
+  return proxy;
+}
+
+function formatRouteTag(route) {
+  if (!route) return 'Direct';
+  const scheme = route.scheme === 'direct' ? 'Direct' : route.scheme === 'tor' ? 'Tor' : String(route.scheme || '').toUpperCase();
+  const detail = route.ip ? `${scheme} · ${route.ip}` : scheme;
+  return `${route.name} (${detail})`;
+}
+
+async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, directOnly = false } = {}) {
+  const priority = Array.isArray(config?.connectionPriority) ? config.connectionPriority : [];
+
+  if (directOnly) {
+    for (let i = 0; i < priority.length; i++) {
+      const entry = priority[i];
+      try {
+        const profile = await deps.getProfile(entry.profileId);
+        if (profile?.scheme === 'direct') {
+          onProgress?.(`Using ${profile.name} (Direct) with secondary credentials…`);
+          return {
+            profileId: profile.id,
+            name: profile.name,
+            scheme: 'direct',
+            proxy: undefined,
+            ip: '',
+            priorityIndex: i,
+            cleanup: null
+          };
+        }
+      } catch {
+        // Ignore unavailable profiles while locating a Direct profile
+      }
+    }
+    onProgress?.('Using Direct connection with secondary credentials…');
+    return {
+      profileId: null,
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: -1,
+      cleanup: null
+    };
+  }
+
+  if (!priority.length) {
+    if (startIndex > 0) {
+      throw Error('No more configured connection routes to try.');
+    }
+    return {
+      profileId: null,
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: 0,
+      cleanup: null
+    };
+  }
+
+  if (startIndex >= priority.length) {
+    throw Error('No more configured connection routes to try.');
+  }
+
+  const failures = [];
+  for (let i = Math.max(0, startIndex); i < priority.length; i++) {
+    const entry = priority[i];
+    const rank = i + 1;
+    let profile;
+    try {
+      profile = await deps.getProfile(entry.profileId);
+    } catch (error) {
+      const label = entry.profileName || entry.profileId;
+      failures.push(`#${rank} ${label}: ${error.message}`);
+      onProgress?.(`#${rank} ${label} unavailable, trying next route…`);
+      continue;
+    }
+
+    if (profile.scheme === 'direct') {
+      onProgress?.(`Using #${rank} ${profile.name} (Direct)…`);
+      return {
+        profileId: profile.id,
+        name: profile.name,
+        scheme: 'direct',
+        proxy: undefined,
+        ip: '',
+        priorityIndex: i,
+        cleanup: null
+      };
+    }
+
+    if (profile.scheme === 'tor') {
+      let session;
+      try {
+        onProgress?.(`Connecting #${rank} ${profile.name} (Tor)…`);
+        session = await deps.startTor(profile);
+        const checked = await session.check();
+        return {
+          profileId: profile.id,
+          name: profile.name,
+          scheme: 'tor',
+          proxy: { server: session.url },
+          ip: checked?.ip || '',
+          priorityIndex: i,
+          cleanup: () => session.close()
+        };
+      } catch (error) {
+        await session?.close?.().catch(() => {});
+        failures.push(`#${rank} ${profile.name}: ${error.message}`);
+        onProgress?.(`#${rank} ${profile.name} failed, trying next route…`);
+        continue;
+      }
+    }
+
+    // HTTP / HTTPS / SOCKS5 proxy profile: verify connectivity before launching Camoufox
+    let tempGateway;
+    try {
+      onProgress?.(`Checking #${rank} ${profile.name} (${profile.scheme.toUpperCase()})…`);
+      tempGateway = await deps.openProxy(profile);
+      const checked = await deps.checkIp(tempGateway.url);
+      return {
+        profileId: profile.id,
+        name: profile.name,
+        scheme: profile.scheme,
+        proxy: buildCamoufoxProxy(profile),
+        ip: checked?.ip || '',
+        priorityIndex: i,
+        cleanup: null
+      };
+    } catch (error) {
+      failures.push(`#${rank} ${profile.name}: ${error.message}`);
+      onProgress?.(`#${rank} ${profile.name} failed (${error.message}), trying next route…`);
+    } finally {
+      await tempGateway?.close?.().catch(() => {});
+    }
+  }
+
+  throw Error('All configured connection routes failed: ' + failures.join(' | '));
+}
+
+class CamoufoxManager {
+  constructor({ loadModule, resolveRoute, fillPage, submitAndClassify, classifyPage, onOutcome, onState } = {}) {
+    this.loadModule = loadModule ?? (() => import('camoucat'));
+    this.resolveRoute = resolveRoute ?? (async () => ({
+      profileId: null,
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: 0,
+      cleanup: null
+    }));
+    this.fillPage = fillPage ?? null;
+    this.submitAndClassify = submitAndClassify ?? null;
+    this.classifyPage = classifyPage ?? null;
+    this.onOutcome = onOutcome ?? null;
+    this.onState = onState ?? (() => {});
+    this.browser = null;
+    this.page = null;
+    this.routeCleanup = null;
+    this.activeConfig = null;
+    this.activeRouteTag = 'Direct';
+    this.activeRouteIndex = 0;
+    this.activeCredentialMode = 'primary';
+    this.blockedAttempts = [];
+    this.dialogs = [];
+    this.waitingForManualSubmit = false;
+    this.autoSubmitAttempted = false;
+    this.needsAttentionRetries = 0;
+    this.filling = false;
+    this.paused = false;
+    this.pausedPhase = '';
+    this.phase = 'idle';
+    this.actionToken = 0;
+    this.activeAbortController = null;
+    this.sequenceActive = false;
+    this.stopRequested = false;
+    this.runToken = 0;
+    this.transition = Promise.resolve();
+    this.state = {
+      status: 'idle',
+      message: '',
+      version: '',
+      activeConfigId: null,
+      activeSequenceNumber: null,
+      activeConfigName: '',
+      activeUrl: '',
+      activeRouteName: '',
+      activeRouteScheme: '',
+      activeRouteIp: '',
+      activeCredentialMode: 'primary',
+      activeRouteIndex: 0,
+      needsAttention: false,
+      paused: false,
+      phase: 'idle'
+    };
+  }
+
+  getState() {
+    return { ...this.state };
+  }
+
+  setState(next) {
+    this.state = { ...this.state, ...next };
+    this.onState(this.getState());
+  }
+
+  isRunning() {
+    return Boolean(this.browser && this.browser.isConnected?.() !== false);
+  }
+
+  isActive() {
+    return this.sequenceActive || this.isRunning();
+  }
+
+  abortActiveAction() {
+    this.actionToken++;
+    if (this.activeAbortController) {
+      try {
+        this.activeAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this.activeAbortController = null;
+    }
+    this.filling = false;
+  }
+
+  beginAction(phase) {
+    this.abortActiveAction();
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+    this.phase = phase;
+    return { token: this.actionToken, signal: controller.signal };
+  }
+
+  isActionAlive(token, browser, configId) {
+    return (
+      !this.stopRequested &&
+      !this.paused &&
+      token === this.actionToken &&
+      this.browser === browser &&
+      this.state.activeConfigId === configId
+    );
+  }
+
+  getNextBlockedFallback(config, currentRouteIndex, currentCredentialMode) {
+    const priority = Array.isArray(config?.connectionPriority) ? config.connectionPriority : [];
+    if (currentCredentialMode !== 'secondary') {
+      const nextStartIndex = Math.max(0, Number.isInteger(currentRouteIndex) ? currentRouteIndex + 1 : 1);
+      if (priority.length > 0 && nextStartIndex < priority.length) {
+        return {
+          startIndex: nextStartIndex,
+          directOnly: false,
+          credentialMode: 'primary'
+        };
+      }
+      if (hasSecondaryCredentials(config)) {
+        return {
+          startIndex: 0,
+          directOnly: true,
+          credentialMode: 'secondary'
+        };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  formatFinalBlockedReason(lastOutcome, extraNote = '') {
+    const base = String(lastOutcome?.reason || '').trim() || 'Registration blocked on all routes.';
+    if (this.blockedAttempts.length <= 1 && !extraNote) return base;
+    const tried = this.blockedAttempts
+      .map(a => a.credentialMode === 'secondary' ? `${a.routeTag} [Secondary]` : a.routeTag)
+      .join(' → ');
+    const parts = [base];
+    if (tried) parts.push(`Tried: ${tried}`);
+    if (extraNote) parts.push(extraNote);
+    return parts.join(' · ').slice(0, 320);
+  }
+
+  async finalizeBlocked(config, lastOutcome, routeTag, extraNote = '') {
+    const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    const reason = this.formatFinalBlockedReason(lastOutcome, extraNote);
+    this.setState({
+      status: 'running',
+      message: `${label} → BLOCKED: ${reason}`
+    });
+    if (this.onOutcome) {
+      await this.onOutcome(config.id, 'blocked', {
+        status: 'blocked',
+        reason,
+        source: lastOutcome?.source || '',
+        route: routeTag || this.activeRouteTag,
+        credentialMode: this.activeCredentialMode,
+        attempts: this.blockedAttempts.map(a => ({ ...a })),
+        at: new Date().toISOString()
+      });
+    }
+  }
+
+  async closeBrowserOnly() {
+    this.abortActiveAction();
+    const browser = this.browser;
+    const cleanup = this.routeCleanup;
+    this.browser = null;
+    this.page = null;
+    this.routeCleanup = null;
+    this.activeConfig = null;
+    this.dialogs = [];
+    this.waitingForManualSubmit = false;
+    this.autoSubmitAttempted = false;
+    this.needsAttentionRetries = 0;
+    this.paused = false;
+    this.pausedPhase = '';
+    this.phase = 'idle';
+    this.filling = false;
+    if (browser) {
+      await browser.close?.().catch(() => {});
+    }
+    if (cleanup) {
+      await cleanup().catch(() => {});
+    }
+  }
+
+  async applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition = false, actionToken = null } = {}) {
+    if (!outcome || this.paused || this.stopRequested || this.browser !== browser || this.state.activeConfigId !== config.id) {
+      return { handled: false };
+    }
+    if (actionToken !== null && actionToken !== this.actionToken) {
+      return { handled: false };
+    }
+
+    if (outcome.status === 'blocked') {
+      const credMode = this.activeCredentialMode;
+      this.blockedAttempts.push({
+        routeTag,
+        credentialMode: credMode,
+        reason: outcome.reason || 'Blocked'
+      });
+
+      const nextFallback = this.getNextBlockedFallback(config, this.activeRouteIndex, credMode);
+      if (nextFallback) {
+        const rotationMsg = nextFallback.credentialMode === 'secondary'
+          ? `${label} blocked on ${routeTag} — all routes blocked, retrying on Direct with secondary credentials…`
+          : `${label} blocked on ${routeTag} — rotating to next route (#${nextFallback.startIndex + 1})…`;
+        this.setState({
+          status: 'starting',
+          message: rotationMsg
+        });
+        if (inTransition) {
+          return { handled: true, nextFallback, lastBlockedOutcome: outcome };
+        }
+        const expectedToken = this.runToken;
+        void this.enqueue(async () => {
+          if (this.stopRequested || this.runToken !== expectedToken || !this.sequenceActive || this.state.activeConfigId !== config.id) {
+            return this.getState();
+          }
+          return this.launchForConfig(this.activeConfig || config, {
+            ...nextFallback,
+            isRotation: true,
+            lastBlockedOutcome: outcome
+          });
+        }).catch(() => {});
+        return { handled: true, rotating: true };
+      }
+
+      await this.finalizeBlocked(config, outcome, routeTag);
+      return { handled: true, finalized: true };
+    }
+
+    const successStatuses = ['finished', 'waiting_for_verification', 'to_be_approved'];
+    if (successStatuses.includes(outcome.status)) {
+      const statusTitle = outcome.status.toUpperCase().replace(/_/g, ' ');
+      const suffix = this.activeCredentialMode === 'secondary' ? ' (Direct · Secondary credentials)' : '';
+      const reason = outcome.reason || '';
+      this.setState({
+        status: 'running',
+        message: `${label} → ${statusTitle}: ${reason}${suffix}`
+      });
+      if (this.onOutcome) {
+        await this.onOutcome(config.id, outcome.status, {
+          status: outcome.status,
+          reason: suffix ? `${reason || statusTitle}${suffix}` : reason,
+          source: outcome.source || '',
+          route: routeTag,
+          credentialMode: this.activeCredentialMode,
+          attempts: this.blockedAttempts.length ? this.blockedAttempts.map(a => ({ ...a })) : undefined,
+          at: new Date().toISOString()
+        });
+      }
+      return { handled: true, finalized: true };
+    }
+
+    if (outcome.reason) {
+      const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+      this.setState({
+        status: 'running',
+        message: `Running ${label} via ${routeTag}${credTag} — Needs attention: ${outcome.reason}`
+      });
+    }
+    return { handled: false };
+  }
+
+  async runAutofill(page, config, browser, label, routeTag, navNotice = '', { inTransition = false, forceSubmit = false, interrupt = false, skipInitialWait = false } = {}) {
+    if (!this.fillPage || !page) return null;
+    if (!interrupt && (this.filling || this.paused)) return null;
+    if (this.browser !== browser || this.state.activeConfigId !== config.id) return null;
+
+    const { token, signal } = this.beginAction('fill');
+    this.filling = true;
+    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const MAX_AUTO_RETRIES = 2;
+
+    try {
+      let attemptRound = 0;
+      while (true) {
+        if (!this.isActionAlive(token, browser, config.id)) {
+          return { filled: null, aborted: true };
+        }
+
+        const retryLabel = attemptRound > 0 ? ` (auto-retry ${attemptRound}/${MAX_AUTO_RETRIES})` : '';
+        this.phase = 'fill';
+        this.setState({
+          status: 'running',
+          paused: false,
+          phase: 'fill',
+          needsAttention: false,
+          message: `Filling form fields for ${label} via ${routeTag}${credTag}${retryLabel}…`
+        });
+
+        let fillSummary = '';
+        let filled = null;
+        try {
+          filled = await this.fillPage(page, config, {
+            credentialMode: this.activeCredentialMode,
+            signal,
+            skipInitialWait: skipInitialWait || attemptRound > 0
+          });
+          if (!this.isActionAlive(token, browser, config.id) || filled?.aborted) {
+            return { filled, aborted: true };
+          }
+          if (filled && filled.filledCount > 0) {
+            const parts = [];
+            if (filled.configCount) parts.push(`${filled.configCount} config`);
+            if (filled.aiCount) parts.push(`${filled.aiCount} AI`);
+            fillSummary = `Filled ${filled.filledCount} field${filled.filledCount === 1 ? '' : 's'} (${parts.join(' + ')})`;
+            if (filled.aiWarning) fillSummary += ` · ${filled.aiWarning}`;
+          } else if (forceSubmit || attemptRound > 0) {
+            fillSummary = 'All fields filled';
+          } else {
+            fillSummary = 'Waiting for registration form (auto-fills on next step, or click Refill)';
+          }
+        } catch (fillError) {
+          if (!this.isActionAlive(token, browser, config.id)) return { filled, aborted: true };
+          fillSummary = `Autofill notice: ${fillError.message}`;
+        }
+
+        if (!this.isActionAlive(token, browser, config.id)) {
+          return { filled, aborted: true };
+        }
+
+        const shouldSubmit = Boolean(
+          this.submitAndClassify &&
+          (forceSubmit || attemptRound > 0 || (filled && filled.filledCount > 0 && !this.autoSubmitAttempted))
+        );
+
+        if (shouldSubmit) {
+          this.autoSubmitAttempted = true;
+          this.phase = 'submit';
+          this.setState({
+            status: 'running',
+            paused: false,
+            phase: 'submit',
+            needsAttention: false,
+            message: `Running ${label} via ${routeTag}${credTag} — ${fillSummary} · Checking & submitting${retryLabel}…`
+          });
+          try {
+            const initialUrl = typeof page.url === 'function' ? String(page.url() || '') : config.targetUrl;
+            const submitResult = await this.submitAndClassify(page, config, {
+              dialogs: this.dialogs,
+              initialUrl,
+              credentialMode: this.activeCredentialMode,
+              signal
+            });
+            if (!this.isActionAlive(token, browser, config.id)) {
+              return { filled, aborted: true };
+            }
+            if (submitResult?.pausedForAntiBot) {
+              this.waitingForManualSubmit = true;
+              this.phase = 'waiting_manual';
+              this.setState({
+                status: 'running',
+                paused: false,
+                phase: 'waiting_manual',
+                needsAttention: true,
+                message: `Running ${label} via ${routeTag}${credTag} — ${fillSummary} · ${submitResult.reason || 'Complete verification & click Continue or Register'} (AI will read result)`
+              });
+              return { filled };
+            }
+            if (submitResult?.clicked === false) {
+              if (forceSubmit && this.classifyPage) {
+                this.phase = 'evaluate';
+                const outcome = await this.classifyPage(page, config, {
+                  dialogs: this.dialogs,
+                  initialUrl: config.targetUrl,
+                  signal
+                });
+                if (!this.isActionAlive(token, browser, config.id)) return { filled, aborted: true };
+                const outcomeRes = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition, actionToken: token });
+                if (outcomeRes.handled) return { filled, ...outcomeRes };
+              }
+              this.waitingForManualSubmit = true;
+              this.phase = 'waiting_manual';
+              this.setState({
+                status: 'running',
+                paused: false,
+                phase: 'waiting_manual',
+                needsAttention: true,
+                message: `Running ${label} via ${routeTag}${credTag} — ${fillSummary} · Register button not found — click Register or Evaluate Page`
+              });
+              return { filled };
+            }
+            if (submitResult?.outcome) {
+              const outcomeRes = await this.applyClassifiedOutcome(submitResult.outcome, config, browser, label, routeTag, { inTransition, actionToken: token });
+              if (outcomeRes.handled) return { filled, ...outcomeRes };
+
+              if (submitResult.outcome.status === 'needs_attention') {
+                if (this.needsAttentionRetries < MAX_AUTO_RETRIES) {
+                  this.needsAttentionRetries++;
+                  attemptRound = this.needsAttentionRetries;
+                  if (typeof page.waitForTimeout === 'function') {
+                    await page.waitForTimeout(350).catch(() => {});
+                  }
+                  continue;
+                }
+                // After 2 failed automatic retries, restore passwords & pause cleanly for manual fix + Continue
+                await this.fillPage(page, config, { passwordsOnly: true, credentialMode: this.activeCredentialMode, signal, skipInitialWait: true }).catch(() => {});
+                if (!this.isActionAlive(token, browser, config.id)) return { filled, aborted: true };
+                this.waitingForManualSubmit = true;
+                this.phase = 'waiting_manual';
+                this.setState({
+                  status: 'running',
+                  paused: false,
+                  phase: 'waiting_manual',
+                  needsAttention: true,
+                  message: `Running ${label} via ${routeTag}${credTag} — Needs attention (manual work needed after ${MAX_AUTO_RETRIES} auto-retries): ${submitResult.outcome.reason || 'Check form'} — Fix & click Continue`
+                });
+                return { filled };
+              }
+              return { filled };
+            }
+          } catch (submitError) {
+            if (!this.isActionAlive(token, browser, config.id)) return { filled, aborted: true };
+            fillSummary += ` · Submit notice: ${submitError.message}`;
+            this.waitingForManualSubmit = true;
+          }
+        }
+
+        if (this.isActionAlive(token, browser, config.id)) {
+          const suffix = [fillSummary, navNotice ? `page load notice: ${navNotice}` : ''].filter(Boolean).join(' · ');
+          this.phase = 'waiting_manual';
+          this.setState({
+            status: 'running',
+            paused: false,
+            phase: 'waiting_manual',
+            message: `Running ${label} via ${routeTag}${credTag} — ${suffix}`
+          });
+        }
+        return { filled };
+      }
+    } finally {
+      if (this.actionToken === token) {
+        this.filling = false;
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  async runSubmitOnly(page, config, browser, label, routeTag, { inTransition = false } = {}) {
+    if (!this.submitAndClassify || !page) {
+      throw Error('Registration submit handler is not available.');
+    }
+    const { token, signal } = this.beginAction('submit');
+    this.filling = true;
+    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+
+    try {
+      this.autoSubmitAttempted = true;
+      this.setState({
+        status: 'running',
+        paused: false,
+        phase: 'submit',
+        needsAttention: false,
+        message: `Checking fields & submitting ${label} via ${routeTag}${credTag}…`
+      });
+
+      const initialUrl = typeof page.url === 'function' ? String(page.url() || '') : config.targetUrl;
+      const submitResult = await this.submitAndClassify(page, config, {
+        dialogs: this.dialogs,
+        initialUrl,
+        credentialMode: this.activeCredentialMode,
+        signal
+      });
+      if (!this.isActionAlive(token, browser, config.id)) return { aborted: true };
+
+      if (submitResult?.pausedForAntiBot) {
+        this.waitingForManualSubmit = true;
+        this.phase = 'waiting_manual';
+        this.setState({
+          status: 'running',
+          paused: false,
+          phase: 'waiting_manual',
+          needsAttention: true,
+          message: `Running ${label} via ${routeTag}${credTag} — ${submitResult.reason || 'Complete verification & click Continue or Register'}`
+        });
+        return { pausedForAntiBot: true };
+      }
+      if (submitResult?.clicked === false) {
+        if (this.classifyPage) {
+          this.phase = 'evaluate';
+          const outcome = await this.classifyPage(page, config, {
+            dialogs: this.dialogs,
+            initialUrl: config.targetUrl,
+            signal
+          });
+          if (!this.isActionAlive(token, browser, config.id)) return { aborted: true };
+          const outcomeRes = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition, actionToken: token });
+          if (outcomeRes.handled) return outcomeRes;
+        }
+        this.waitingForManualSubmit = true;
+        this.phase = 'waiting_manual';
+        this.setState({
+          status: 'running',
+          paused: false,
+          phase: 'waiting_manual',
+          needsAttention: true,
+          message: `Running ${label} via ${routeTag}${credTag} — Register button not found on page`
+        });
+        return { clicked: false };
+      }
+      if (submitResult?.outcome) {
+        const outcomeRes = await this.applyClassifiedOutcome(submitResult.outcome, config, browser, label, routeTag, { inTransition, actionToken: token });
+        if (outcomeRes.handled) return outcomeRes;
+        if (submitResult.outcome.status === 'needs_attention') {
+          this.waitingForManualSubmit = true;
+          this.phase = 'waiting_manual';
+          this.setState({
+            status: 'running',
+            paused: false,
+            phase: 'waiting_manual',
+            needsAttention: true,
+            message: `Running ${label} via ${routeTag}${credTag} — Needs attention: ${submitResult.outcome.reason || 'Check form'}`
+          });
+        }
+      }
+      return { ok: true };
+    } finally {
+      if (this.actionToken === token) {
+        this.filling = false;
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  async pause() {
+    if (!this.isRunning() || !this.page || !this.activeConfig) {
+      throw Error('Start a Camoufox task first.');
+    }
+    const config = this.activeConfig;
+    const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const checkpoint = (this.phase && !['idle', 'paused'].includes(this.phase))
+      ? this.phase
+      : (this.waitingForManualSubmit ? 'waiting_manual' : 'fill');
+
+    this.paused = true;
+    this.pausedPhase = checkpoint;
+    this.abortActiveAction();
+    this.phase = 'paused';
+    this.setState({
+      status: 'running',
+      paused: true,
+      phase: 'paused',
+      message: `Paused ${label} via ${this.activeRouteTag}${credTag} — Click Continue to resume or choose an action`
+    });
+    return this.getState();
+  }
+
+  async resume() {
+    if (!this.isRunning() || !this.page || !this.activeConfig) {
+      throw Error('Start a Camoufox task first.');
+    }
+    const checkpoint = this.paused ? (this.pausedPhase || 'fill') : 'fill';
+    this.paused = false;
+    this.pausedPhase = '';
+    if (checkpoint === 'evaluate' && this.classifyPage) {
+      return this.evaluateCurrentPage();
+    }
+    if (checkpoint === 'submit' && this.submitAndClassify) {
+      return this.checkAndSubmitNow();
+    }
+    return this.continueRun();
+  }
+
+  async fillNow() {
+    if (!this.isRunning() || !this.page || !this.activeConfig) {
+      throw Error('Start a Camoufox task first.');
+    }
+    const config = this.activeConfig;
+    const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    this.paused = false;
+    this.pausedPhase = '';
+    this.autoSubmitAttempted = false;
+    this.needsAttentionRetries = 0;
+    this.waitingForManualSubmit = false;
+    await this.runAutofill(this.page, config, this.browser, label, this.activeRouteTag, '', {
+      inTransition: false,
+      forceSubmit: true,
+      interrupt: true,
+      skipInitialWait: true
+    });
+    return this.getState();
+  }
+
+  async continueRun() {
+    return this.fillNow();
+  }
+
+  async checkAndSubmitNow() {
+    if (!this.isRunning() || !this.page || !this.activeConfig) {
+      throw Error('Start a Camoufox task first.');
+    }
+    const config = this.activeConfig;
+    const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    this.paused = false;
+    this.pausedPhase = '';
+    this.needsAttentionRetries = 0;
+    this.waitingForManualSubmit = false;
+    await this.runSubmitOnly(this.page, config, this.browser, label, this.activeRouteTag, {
+      inTransition: false
+    });
+    return this.getState();
+  }
+
+  async evaluateCurrentPage() {
+    if (!this.isRunning() || !this.page || !this.activeConfig) {
+      throw Error('Start a Camoufox task first.');
+    }
+    if (!this.classifyPage) {
+      throw Error('Page evaluation is not configured.');
+    }
+    const config = this.activeConfig;
+    const browser = this.browser;
+    const page = this.page;
+    const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    const routeTag = this.activeRouteTag;
+    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+
+    this.paused = false;
+    this.pausedPhase = '';
+    const { token, signal } = this.beginAction('evaluate');
+    this.filling = true;
+
+    try {
+      this.setState({
+        status: 'running',
+        paused: false,
+        phase: 'evaluate',
+        needsAttention: false,
+        message: `Evaluating current page for ${label} via ${routeTag}${credTag}…`
+      });
+      const outcome = await this.classifyPage(page, config, {
+        dialogs: this.dialogs,
+        initialUrl: config.targetUrl,
+        signal
+      });
+      if (!this.isActionAlive(token, browser, config.id)) return this.getState();
+      const res = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, {
+        inTransition: false,
+        actionToken: token
+      });
+      if (!res.handled && this.isActionAlive(token, browser, config.id)) {
+        this.waitingForManualSubmit = true;
+        this.phase = 'waiting_manual';
+        this.setState({
+          status: 'running',
+          paused: false,
+          phase: 'waiting_manual',
+          needsAttention: true,
+          message: `Evaluated ${label} via ${routeTag}${credTag} — ${outcome?.status ? outcome.status.toUpperCase().replace(/_/g, ' ') : 'NEEDS ATTENTION'}: ${outcome?.reason || 'No clear registration outcome on current page'}`
+        });
+      }
+      return this.getState();
+    } finally {
+      if (this.actionToken === token) {
+        this.filling = false;
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  async launchAttempt(config, attempt, token) {
+    // Always close any previous Camoufox browser so each config/route launches
+    // a dedicated browser instance with its own proxy settings and clean cookies.
+    await this.closeBrowserOnly();
+
+    if (!config) {
+      this.sequenceActive = false;
+      this.activeCredentialMode = 'primary';
+      this.activeRouteIndex = 0;
+      this.blockedAttempts = [];
+      this.setState({
+        status: 'idle',
+        message: 'All tasks processed — no more NOT STARTED configs.',
+        activeConfigId: null,
+        activeSequenceNumber: null,
+        activeConfigName: '',
+        activeUrl: '',
+        activeRouteName: '',
+        activeRouteScheme: '',
+        activeRouteIp: '',
+        activeCredentialMode: 'primary',
+        activeRouteIndex: 0,
+        needsAttention: false,
+        paused: false,
+        phase: 'idle'
+      });
+      return { finalized: true };
+    }
+
+    const seq = config.sequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    const startIndex = attempt?.startIndex ?? 0;
+    const directOnly = Boolean(attempt?.directOnly);
+    const credentialMode = attempt?.credentialMode === 'secondary' ? 'secondary' : 'primary';
+    const isRotation = Boolean(attempt?.isRotation);
+    const credTag = credentialMode === 'secondary' ? ' [Secondary]' : '';
+
+    let route = null;
+    try {
+      const mod = await this.loadModule();
+      const launchFn = mod.Camoufox ?? mod.Camoucat;
+      if (typeof launchFn !== 'function') {
+        throw Error('Camoucat package is missing the Camoufox launcher.');
+      }
+
+      this.activeCredentialMode = credentialMode;
+      this.setState({
+        status: 'starting',
+        activeConfigId: config.id,
+        activeSequenceNumber: seq,
+        activeConfigName: config.name || '',
+        activeUrl: config.targetUrl || '',
+        activeRouteName: '',
+        activeRouteScheme: '',
+        activeRouteIp: '',
+        activeCredentialMode: credentialMode,
+        activeRouteIndex: startIndex,
+        message: credentialMode === 'secondary'
+          ? `Switching ${label} to Direct with secondary credentials…`
+          : isRotation
+            ? `Rotating ${label} to connection route #${startIndex + 1}…`
+            : `Selecting connection route for ${label}…`
+      });
+
+      try {
+        route = await this.resolveRoute(config, note => {
+          this.setState({
+            status: 'starting',
+            message: `${label}: ${note}`
+          });
+        }, { startIndex, directOnly });
+      } catch (routeError) {
+        if (isRotation) {
+          if (credentialMode !== 'secondary' && hasSecondaryCredentials(config)) {
+            this.blockedAttempts.push({
+              routeTag: `Remaining routes (#${startIndex + 1}+)`,
+              credentialMode: 'primary',
+              reason: routeError.message
+            });
+            return {
+              nextFallback: { startIndex: 0, directOnly: true, credentialMode: 'secondary' },
+              lastBlockedOutcome: attempt?.lastBlockedOutcome ?? { status: 'blocked', reason: routeError.message }
+            };
+          }
+          await this.finalizeBlocked(config, attempt?.lastBlockedOutcome, this.activeRouteTag, routeError.message);
+          return { finalized: true };
+        }
+        throw routeError;
+      }
+
+      if (this.stopRequested || token !== this.runToken) {
+        if (route?.cleanup) await route.cleanup().catch(() => {});
+        return { aborted: true };
+      }
+
+      const resolvedIndex = Number.isInteger(route?.priorityIndex) ? route.priorityIndex : startIndex;
+      this.activeRouteIndex = resolvedIndex;
+
+      let installedVersion = '';
+      try {
+        if (typeof mod.installedVerStr === 'function') {
+          installedVersion = mod.installedVerStr() || '';
+        }
+      } catch {
+        installedVersion = '';
+      }
+
+      const routeTag = formatRouteTag(route);
+      if (!installedVersion) {
+        this.setState({
+          status: 'installing',
+          message: `Downloading Camoufox browser for ${label} via ${routeTag}${credTag}…`,
+          version: '',
+          activeRouteName: route.name || '',
+          activeRouteScheme: route.scheme || '',
+          activeRouteIp: route.ip || '',
+          activeCredentialMode: credentialMode,
+          activeRouteIndex: resolvedIndex
+        });
+      } else {
+        this.setState({
+          status: 'starting',
+          message: `Starting Camoufox for ${label} via ${routeTag}${credTag}…`,
+          version: installedVersion,
+          activeRouteName: route.name || '',
+          activeRouteScheme: route.scheme || '',
+          activeRouteIp: route.ip || '',
+          activeCredentialMode: credentialMode,
+          activeRouteIndex: resolvedIndex
+        });
+      }
+
+      const launchArgs = { headless: false };
+      if (route.proxy) launchArgs.proxy = route.proxy;
+      if (config.timezone) launchArgs.config = { timezone: config.timezone };
+
+      const browser = await launchFn(launchArgs);
+      if (this.stopRequested || token !== this.runToken) {
+        await browser.close?.().catch(() => {});
+        if (route?.cleanup) await route.cleanup().catch(() => {});
+        return { aborted: true };
+      }
+      this.browser = browser;
+      this.routeCleanup = route.cleanup ?? null;
+      this.page = null;
+
+      let version = installedVersion;
+      try {
+        if (!version && typeof mod.installedVerStr === 'function') {
+          version = mod.installedVerStr() || '';
+        }
+      } catch {
+        // ignore
+      }
+
+      browser.once?.('disconnected', () => {
+        if (this.browser === browser) {
+          const cleanup = this.routeCleanup;
+          this.runToken++;
+          this.browser = null;
+          this.page = null;
+          this.routeCleanup = null;
+          this.sequenceActive = false;
+          this.activeCredentialMode = 'primary';
+          this.activeRouteIndex = 0;
+          this.blockedAttempts = [];
+          if (cleanup) cleanup().catch(() => {});
+          this.setState({
+            status: 'idle',
+            message: '',
+            version,
+            activeConfigId: null,
+            activeSequenceNumber: null,
+            activeConfigName: '',
+            activeUrl: '',
+            activeRouteName: '',
+            activeRouteScheme: '',
+            activeRouteIp: '',
+            activeCredentialMode: 'primary',
+            activeRouteIndex: 0
+          });
+        }
+      });
+
+      let page;
+      try {
+        page = await browser.newPage();
+        this.page = page;
+        page?.once?.('close', () => {
+          if (this.page === page) this.page = null;
+          setTimeout(() => {
+            if (this.browser !== browser) return;
+            const contexts = browser.contexts?.() ?? [];
+            const hasPages = contexts.some(ctx => (ctx.pages?.() ?? []).length > 0);
+            if (!hasPages) {
+              browser.close?.().catch(() => {});
+            }
+          }, 250);
+        });
+      } catch (pageError) {
+        await this.closeBrowserOnly();
+        throw pageError;
+      }
+
+      this.sequenceActive = true;
+      this.activeConfig = config;
+      this.activeRouteTag = routeTag;
+      this.activeCredentialMode = credentialMode;
+      this.dialogs = [];
+      this.waitingForManualSubmit = false;
+      this.autoSubmitAttempted = false;
+      page.on?.('dialog', async dialog => {
+        try {
+          const msg = dialog.message?.();
+          if (msg) this.dialogs.push(String(msg));
+          await dialog.accept?.();
+        } catch {
+          // ignore
+        }
+      });
+      this.setState({
+        status: 'running',
+        version,
+        activeConfigId: config.id,
+        activeSequenceNumber: seq,
+        activeConfigName: config.name || '',
+        activeUrl: config.targetUrl || '',
+        activeRouteName: route.name || '',
+        activeRouteScheme: route.scheme || '',
+        activeRouteIp: route.ip || '',
+        activeCredentialMode: credentialMode,
+        activeRouteIndex: resolvedIndex,
+        message: `Opening ${label} via ${routeTag}${credTag} — ${config.targetUrl}`
+      });
+
+      let navNotice = '';
+      if (config.targetUrl && typeof page.goto === 'function') {
+        try {
+          await page.goto(config.targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        } catch (navError) {
+          navNotice = navError.message;
+        }
+      }
+
+      if (this.fillPage) {
+        let pendingLoadDuringInitialFill = false;
+        let initialFillActive = true;
+        // Watch subsequent page loads (including Cloudflare challenge redirects that complete during or after initial fill):
+        // - If waiting for manual submit (after CAPTCHA), classify the post-submit response!
+        // - Otherwise (e.g. Cloudflare -> form or Step 1 rules -> Step 2 form), auto-fill the newly loaded form!
+        page.on?.('load', () => {
+          if (this.paused || this.stopRequested || this.browser !== browser || this.state.activeConfigId !== config.id) return;
+          if (initialFillActive) {
+            if (!this.autoSubmitAttempted) pendingLoadDuringInitialFill = true;
+            return;
+          }
+          if (this.waitingForManualSubmit && this.classifyPage && !this.filling) {
+            this.waitingForManualSubmit = false;
+            const { token: loadToken, signal: loadSignal } = this.beginAction('evaluate');
+            this.filling = true;
+            void (async () => {
+              let retryAfterManualAttention = false;
+              try {
+                this.setState({
+                  status: 'running',
+                  paused: false,
+                  phase: 'evaluate',
+                  needsAttention: false,
+                  message: `Analyzing registration response for ${label} with Gemini…`
+                });
+                const outcome = await this.classifyPage(page, config, {
+                  dialogs: this.dialogs,
+                  initialUrl: config.targetUrl,
+                  signal: loadSignal
+                });
+                if (!this.isActionAlive(loadToken, browser, config.id)) return;
+                const res = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition: false, actionToken: loadToken });
+                if (!res.handled && outcome?.status === 'needs_attention' && this.isActionAlive(loadToken, browser, config.id)) {
+                  if (this.needsAttentionRetries < 2 && this.fillPage && this.submitAndClassify) {
+                    this.needsAttentionRetries++;
+                    retryAfterManualAttention = true;
+                  } else {
+                    this.waitingForManualSubmit = true;
+                    this.phase = 'waiting_manual';
+                    if (this.fillPage) {
+                      await this.fillPage(page, config, { passwordsOnly: true, credentialMode: this.activeCredentialMode, signal: loadSignal, skipInitialWait: true }).catch(() => {});
+                    }
+                    if (this.isActionAlive(loadToken, browser, config.id)) {
+                      this.setState({
+                        status: 'running',
+                        paused: false,
+                        phase: 'waiting_manual',
+                        needsAttention: true,
+                        message: `Running ${label} via ${routeTag} — Needs attention (manual work needed): ${outcome.reason || 'Check form'} — Fix & click Continue or Register`
+                      });
+                    }
+                  }
+                }
+              } catch {
+                // ignore transient nav error
+              } finally {
+                if (this.actionToken === loadToken) {
+                  this.filling = false;
+                  this.activeAbortController = null;
+                }
+              }
+              if (retryAfterManualAttention && this.isActionAlive(loadToken, browser, config.id)) {
+                void this.runAutofill(page, config, browser, label, routeTag, '', {
+                  inTransition: false,
+                  forceSubmit: true,
+                  interrupt: true,
+                  skipInitialWait: true
+                }).catch(() => {});
+              }
+            })();
+            return;
+          }
+          void this.runAutofill(page, config, browser, label, routeTag, '', { inTransition: false }).catch(() => {});
+        });
+
+        let fillStep = await this.runAutofill(page, config, browser, label, routeTag, navNotice, {
+          inTransition: true
+        });
+        if (pendingLoadDuringInitialFill && (!fillStep?.filled || fillStep.filled.filledCount === 0) && !fillStep?.nextFallback && !fillStep?.finalized) {
+          pendingLoadDuringInitialFill = false;
+          fillStep = await this.runAutofill(page, config, browser, label, routeTag, '', {
+            inTransition: true
+          });
+        }
+        initialFillActive = false;
+        if (fillStep?.nextFallback) {
+          return {
+            nextFallback: fillStep.nextFallback,
+            lastBlockedOutcome: fillStep.lastBlockedOutcome
+          };
+        }
+        if (fillStep?.finalized) {
+          return { finalized: true };
+        }
+      } else if (this.browser === browser && this.state.activeConfigId === config.id) {
+        this.setState({
+          status: 'running',
+          message: navNotice
+            ? `Running ${label} via ${routeTag}${credTag} — page load notice: ${navNotice}`
+            : `Running ${label} via ${routeTag}${credTag} — ${config.targetUrl}`
+        });
+      }
+      return { running: true };
+    } catch (error) {
+      if (route?.cleanup && this.routeCleanup !== route.cleanup) {
+        await route.cleanup().catch(() => {});
+      }
+      await this.closeBrowserOnly();
+      this.sequenceActive = false;
+      this.activeCredentialMode = 'primary';
+      this.activeRouteIndex = 0;
+      this.blockedAttempts = [];
+      const message = error?.message || 'Could not start Camoufox.';
+      this.setState({
+        status: 'error',
+        message,
+        activeConfigId: null,
+        activeSequenceNumber: null,
+        activeConfigName: '',
+        activeUrl: '',
+        activeRouteName: '',
+        activeRouteScheme: '',
+        activeRouteIp: '',
+        activeCredentialMode: 'primary',
+        activeRouteIndex: 0,
+        needsAttention: false,
+        paused: false,
+        phase: 'idle'
+      });
+      throw Error(message);
+    }
+  }
+
+  async launchForConfig(config, initialAttempt = null) {
+    const isRotation = Boolean(initialAttempt?.isRotation);
+    if (!isRotation) {
+      this.stopRequested = false;
+      this.runToken++;
+      this.blockedAttempts = [];
+      this.activeCredentialMode = 'primary';
+      this.activeRouteIndex = 0;
+    }
+    const token = this.runToken;
+    let attempt = initialAttempt ?? {
+      startIndex: 0,
+      directOnly: false,
+      credentialMode: 'primary',
+      isRotation: false,
+      lastBlockedOutcome: null
+    };
+
+    while (true) {
+      if (this.stopRequested || token !== this.runToken) {
+        return this.getState();
+      }
+      const step = await this.launchAttempt(config, attempt, token);
+      if (step?.nextFallback) {
+        attempt = {
+          ...step.nextFallback,
+          isRotation: true,
+          lastBlockedOutcome: step.lastBlockedOutcome ?? attempt.lastBlockedOutcome
+        };
+        continue;
+      }
+      return this.getState();
+    }
+  }
+
+  enqueue(fn) {
+    const task = this.transition.then(fn);
+    this.transition = task.catch(() => {});
+    return task;
+  }
+
+  start(config = null) {
+    if (!config) {
+      return Promise.reject(Error('No config with NOT STARTED status found. Add a config or set one to NOT STARTED.'));
+    }
+    return this.enqueue(async () => {
+      if (this.isRunning() && this.state.activeConfigId === config.id) {
+        return { ...this.getState(), alreadyRunning: true };
+      }
+      return this.launchForConfig(config);
+    });
+  }
+
+  syncSequence(configs = []) {
+    return this.enqueue(async () => {
+      if (!this.isActive()) return this.getState();
+
+      const activeId = this.state.activeConfigId;
+      if (activeId) {
+        const current = configs.find(c => c.id === activeId);
+        if (current && current.status === 'not_started') {
+          this.activeConfig = current;
+          const seq = current.sequenceNumber ?? 1;
+          if (seq !== this.state.activeSequenceNumber || current.name !== this.state.activeConfigName) {
+            const label = `#${seq} · ${current.name || current.targetUrl}`;
+            const routeTag = formatRouteTag({
+              name: this.state.activeRouteName || 'Direct',
+              scheme: this.state.activeRouteScheme || 'direct',
+              ip: this.state.activeRouteIp || ''
+            });
+            const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+            this.setState({
+              activeSequenceNumber: seq,
+              activeConfigName: current.name || '',
+              message: `Running ${label} via ${routeTag}${credTag} — ${current.targetUrl}`
+            });
+          }
+          return this.getState();
+        }
+      }
+
+      // Active config became FINISHED, WAITING FOR VERIFICATION, BLOCKED, or was removed:
+      // close the old Camoufox instance and launch a fresh Camoufox configured for the next NOT STARTED config.
+      const next = findNextRunnableConfig(configs);
+      return this.launchForConfig(next);
+    });
+  }
+
+  stop() {
+    this.stopRequested = true;
+    this.paused = false;
+    this.pausedPhase = '';
+    this.runToken++;
+    this.abortActiveAction();
+    return this.enqueue(async () => {
+      this.sequenceActive = false;
+      this.activeCredentialMode = 'primary';
+      this.activeRouteIndex = 0;
+      this.blockedAttempts = [];
+      await this.closeBrowserOnly();
+      this.setState({
+        status: 'idle',
+        message: '',
+        activeConfigId: null,
+        activeSequenceNumber: null,
+        activeConfigName: '',
+        activeUrl: '',
+        activeRouteName: '',
+        activeRouteScheme: '',
+        activeRouteIp: '',
+        activeCredentialMode: 'primary',
+        activeRouteIndex: 0,
+        needsAttention: false,
+        paused: false,
+        phase: 'idle'
+      });
+      return this.getState();
+    });
+  }
+}
+
+module.exports = {
+  CamoufoxManager,
+  buildCamoufoxProxy,
+  formatRouteTag,
+  hasSecondaryCredentials,
+  resolveConfigRoute
+};

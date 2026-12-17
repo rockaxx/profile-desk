@@ -1,4 +1,4 @@
-const {app, BrowserWindow, ipcMain, safeStorage, shell} = require('electron');
+const {app, BrowserWindow, dialog, ipcMain, safeStorage, shell} = require('electron');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const fs = require('node:fs/promises');
@@ -13,6 +13,28 @@ const {openProxy, checkIp, lookupLocation, inspectRoute} = require('./network.cj
 const {createDnsProbe, probeBrowser} = require('./diagnostics.cjs');
 const {findAndroidTools, defaultAndroidUrl, createAndroidLauncher, androidSetupSpec, launchAndroidSetup} = require('./android.cjs');
 const {SshStore, SshManager} = require('./ssh.cjs');
+const {
+  AutomationStore,
+  parseRegistrationHtml,
+  findNextRunnableConfig,
+  pickRandomUsPersona,
+  extractBaseOriginUrl,
+  parseBulkAccountsText,
+  fetchPageViewSource
+} = require('./automation.cjs');
+const {CamoufoxManager, buildCamoufoxProxy, resolveConfigRoute} = require('./camoufox.cjs');
+const {exportWorkspace, importWorkspace} = require('./backup.cjs');
+const {
+  AiSettingsStore,
+  testAiConnection,
+  generateUsBioWithAi,
+  autofillPage,
+  detectPageAntiBotGate,
+  findUnfilledFormFields,
+  clickRegistrationSubmit,
+  capturePageResponse,
+  classifyRegistrationResponse
+} = require('./ai-filler.cjs');
 
 const page = path.join(__dirname, 'index.html');
 const active = new Map();
@@ -20,6 +42,73 @@ const busy = new Set();
 const results = new Map();
 const android = createAndroidLauncher();
 const sshManager = new SshManager();
+const camoufox = new CamoufoxManager({
+  onState: () => broadcast(),
+  resolveRoute: (config, onProgress, options) => resolveConfigRoute(config, {
+    getProfile: id => store.get(id),
+    openProxy,
+    checkIp,
+    startTor: startProfileTor
+  }, onProgress, options),
+  fillPage: async (page, config, options = {}) => {
+    const fullConfig = await automationStore.get(config.id);
+    const aiSettings = await aiStore.getRuntime();
+    return autofillPage(page, fullConfig, aiSettings, options);
+  },
+  submitAndClassify: async (page, config, { dialogs, initialUrl, credentialMode, signal }) => {
+    if (signal?.aborted) return { aborted: true };
+    const gate = await detectPageAntiBotGate(page);
+    if (signal?.aborted) return { aborted: true };
+    if (gate.detected) {
+      return { pausedForAntiBot: true, reason: gate.reason };
+    }
+    let unfilled = await findUnfilledFormFields(page);
+    if (signal?.aborted) return { aborted: true };
+    if (unfilled.length > 0) {
+      const fullConfig = await automationStore.get(config.id);
+      const aiSettings = await aiStore.getRuntime();
+      await autofillPage(page, fullConfig, aiSettings, { credentialMode, signal, skipInitialWait: true }).catch(() => {});
+      if (signal?.aborted) return { aborted: true };
+      const gateAfter = await detectPageAntiBotGate(page);
+      if (gateAfter.detected) {
+        return { pausedForAntiBot: true, reason: gateAfter.reason };
+      }
+      unfilled = await findUnfilledFormFields(page);
+      if (unfilled.length > 0) {
+        const names = unfilled.slice(0, 4).map(f => f.label || f.name || f.type).join(', ');
+        const more = unfilled.length > 4 ? ` (+${unfilled.length - 4} more)` : '';
+        return {
+          pausedForAntiBot: true,
+          pausedForEmptyFields: true,
+          unfilledFields: unfilled,
+          reason: `Paused before Register — ${unfilled.length} empty field${unfilled.length === 1 ? '' : 's'} left (${names}${more})`
+        };
+      }
+    }
+    const clicked = await clickRegistrationSubmit(page);
+    if (signal?.aborted) return { aborted: true };
+    if (!clicked.clicked) {
+      return { clicked: false };
+    }
+    const snapshot = await capturePageResponse(page, dialogs, initialUrl);
+    if (signal?.aborted) return { aborted: true };
+    const aiSettings = await aiStore.getRuntime();
+    const outcome = await classifyRegistrationResponse(snapshot, aiSettings, { signal });
+    return { clicked: true, outcome };
+  },
+  classifyPage: async (page, _config, { dialogs, initialUrl, signal }) => {
+    const snapshot = await capturePageResponse(page, dialogs, initialUrl);
+    if (signal?.aborted) return null;
+    const aiSettings = await aiStore.getRuntime();
+    return classifyRegistrationResponse(snapshot, aiSettings, { signal });
+  },
+  onOutcome: async (configId, status, result) => {
+    await automationStore.setStatus(configId, status, result);
+    broadcast();
+    // Advance to the next NOT STARTED config in sequence
+    void camoufox.syncSequence(await automationStore.list()).catch(() => {});
+  }
+});
 let androidViewer;
 let androidOpening;
 const androidSetup = {status:'idle', log:'', restartRequired:false};
@@ -27,6 +116,8 @@ let setupUpdate;
 let window;
 let store;
 let sshStore;
+let automationStore;
+let aiStore;
 let torSetup = null;
 let ensureTor;
 
@@ -205,6 +296,121 @@ async function rotateTor(id) {
   }
 }
 
+async function openManualBrowser({ configId, browser, profileId }) {
+  if (!['camoucat', 'chrome', 'brave', 'tor'].includes(browser)) {
+    throw Error('Choose a supported browser (Camoucat, Chrome, Brave, or Tor Browser).');
+  }
+  const config = await automationStore.get(configId);
+  const baseUrl = extractBaseOriginUrl(config.targetUrl);
+  const profile = profileId && profileId !== '__direct__'
+    ? await store.get(profileId)
+    : { id: '__direct__', name: 'Direct', scheme: 'direct' };
+
+  if (browser === 'camoucat') {
+    const mod = await import('camoucat');
+    const launchFn = mod.Camoufox ?? mod.Camoucat;
+    if (typeof launchFn !== 'function') throw Error('Camoucat package is missing the Camoufox launcher.');
+
+    let proxy;
+    let cleanup = null;
+    if (profile.scheme === 'tor') {
+      const session = await startProfileTor({ id: 'manual-' + config.id, torExit: profile.torExit ?? 'any' });
+      try {
+        await session.check();
+      } catch (err) {
+        await session.close().catch(() => {});
+        throw err;
+      }
+      proxy = { server: session.url };
+      cleanup = () => session.close();
+    } else if (profile.scheme !== 'direct') {
+      let tempGateway;
+      try {
+        tempGateway = await openProxy(profile);
+        await checkIp(tempGateway.url);
+      } finally {
+        await tempGateway?.close?.().catch(() => {});
+      }
+      proxy = buildCamoufoxProxy(profile);
+    }
+
+    const launchArgs = { headless: false };
+    if (proxy) launchArgs.proxy = proxy;
+    if (config.timezone) launchArgs.config = { timezone: config.timezone };
+
+    let instance;
+    try {
+      instance = await launchFn(launchArgs);
+      instance.once?.('disconnected', () => {
+        cleanup?.().catch(() => {});
+      });
+      const page = await instance.newPage();
+      page?.once?.('close', () => {
+        setTimeout(() => {
+          const contexts = instance.contexts?.() ?? [];
+          const hasPages = contexts.some(ctx => (ctx.pages?.() ?? []).length > 0);
+          if (!hasPages) instance.close?.().catch(() => {});
+        }, 250);
+      });
+      if (typeof page.goto === 'function') {
+        void page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      }
+      return { browser: 'camoucat', baseUrl, routeName: profile.name, scheme: profile.scheme };
+    } catch (error) {
+      await instance?.close?.().catch(() => {});
+      await cleanup?.().catch(() => {});
+      throw error;
+    }
+  }
+
+  if (browser === 'tor') {
+    const session = await startProfileTor({ id: 'manual-' + config.id, torExit: profile.torExit ?? 'any' });
+    try {
+      await session.check();
+      const [exe, args, opts] = session.browserOptions;
+      session.ensureRunning();
+      const child = spawn(exe, [...args, baseUrl], opts);
+      await once(child, 'spawn');
+      child.once('exit', () => { session.close().catch(() => {}); });
+      return { browser: 'tor', baseUrl, routeName: profile.scheme === 'tor' ? profile.name : 'Tor', scheme: 'tor' };
+    } catch (error) {
+      await session.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  // Chrome / Brave manual isolated launch
+  const executable = await browsers.ensure(browser, false);
+  const directory = path.join(app.getPath('userData'), 'manual-profiles', `${config.id}-${browser}`);
+  await assertProfileClosed(directory);
+
+  let gateway = null;
+  try {
+    if (profile.scheme === 'tor') {
+      gateway = await startProfileTor({ id: 'manual-' + config.id, torExit: profile.torExit ?? 'any' });
+      await gateway.check();
+    } else if (profile.scheme !== 'direct') {
+      gateway = await openProxy(profile);
+      await checkIp(gateway.url);
+    }
+    await fs.mkdir(directory, { recursive: true });
+    await applyChromePreferences(
+      directory,
+      profile.scheme === 'tor'
+        ? { ...profile, webRtcPolicy: 'disable_non_proxied_udp', locationPermission: 'block' }
+        : profile
+    );
+    const launchArgs = buildChromeArgs(directory, gateway?.url, { ...profile, startupUrls: [baseUrl] });
+    const child = spawn(...launchCommand(executable, launchArgs));
+    await once(child, 'spawn');
+    child.once('exit', () => { gateway?.close?.().catch(() => {}); });
+    return { browser, baseUrl, routeName: profile.name, scheme: profile.scheme };
+  } catch (error) {
+    await gateway?.close?.().catch(() => {});
+    throw error;
+  }
+}
+
 async function openProfile(id, {phoneSize = false, browser, install = false} = {}) {
   if (active.has(id)) throw Error('This profile is already open.');
   const profile = await store.get(id);
@@ -314,6 +520,7 @@ function createWindow() {
   window.once('ready-to-show', () => window.show());
   window.on('closed', () => {
     sshManager.closeAll();
+    camoufox.stop().catch(() => {});
     window = null;
   });
   window.loadFile(page);
@@ -336,6 +543,8 @@ if (!app.requestSingleInstanceLock()) {
     };
     store = new ProfileStore(app.getPath('userData'), cryptoAdapter);
     sshStore = new SshStore(app.getPath('userData'), cryptoAdapter);
+    automationStore = new AutomationStore(app.getPath('userData'), cryptoAdapter);
+    aiStore = new AiSettingsStore(app.getPath('userData'), cryptoAdapter);
     browsers = createBrowserManager({
       platform:process.platform, env:process.env, home:app.getPath('home'),
       update:(key, message) => { browserSetup[key] = message; broadcast(); }
@@ -359,7 +568,10 @@ if (!app.requestSingleInstanceLock()) {
         running: active.has(profile.id),
         activeBrowser: active.get(profile.id)?.browser,
         result: results.get(profile.id) ?? null
-      }))
+      })),
+      automationConfigs: await automationStore.list(),
+      camoufox: camoufox.getState(),
+      aiSettings: await aiStore.getPublic()
     }));
     register('profile:save', input => exclusive(input?.id ?? 'new', async () => {
       if (active.has(input?.id)) throw Error('Close the browser window before editing its profile.');
@@ -499,6 +711,123 @@ if (!app.requestSingleInstanceLock()) {
       return { ...started, presetId: preset.id, presetName: preset.name };
     });
     register('ssh:run-cancel', runId => sshManager.cancelRun(runId));
+    register('automation:save', async input => {
+      const saved = await automationStore.save(input, await store.list());
+      broadcast();
+      if (camoufox.isActive()) {
+        await camoufox.syncSequence(await automationStore.list());
+      }
+      return saved;
+    });
+    register('automation:set-status', async input => {
+      const updated = await automationStore.setStatus(input?.id, input?.status);
+      broadcast();
+      if (camoufox.isActive()) {
+        await camoufox.syncSequence(await automationStore.list());
+      }
+      return updated;
+    });
+    register('automation:remove', async id => {
+      await automationStore.remove(id);
+      broadcast();
+      if (camoufox.isActive()) {
+        await camoufox.syncSequence(await automationStore.list());
+      }
+      return true;
+    });
+    register('automation:parse-html', input => {
+      const html = typeof input === 'string' ? input : input?.rawHtml ?? '';
+      return parseRegistrationHtml(html);
+    });
+    register('automation:preview-import', input => {
+      const text = typeof input === 'string' ? input : input?.text ?? '';
+      return parseBulkAccountsText(text);
+    });
+    register('automation:import-accounts', async input => {
+      const text = typeof input === 'string' ? input : input?.text ?? '';
+      const skipDuplicates = input?.skipDuplicates !== false;
+      const fetchSource = input?.fetchSource === true;
+      const report = await automationStore.importBulk(text, await store.list(), { skipDuplicates, fetchSource });
+      broadcast();
+      if (camoufox.isActive()) {
+        await camoufox.syncSequence(await automationStore.list());
+      }
+      return report;
+    });
+    register('automation:fetch-source', async input => {
+      const url = typeof input === 'string' ? input : input?.url ?? '';
+      return fetchPageViewSource(url);
+    });
+    register('automation:start-camoufox', async () => {
+      const configs = await automationStore.list();
+      const next = findNextRunnableConfig(configs);
+      return camoufox.start(next);
+    });
+    register('automation:stop-camoufox', () => camoufox.stop());
+    register('automation:pause', () => camoufox.pause());
+    register('automation:resume', () => camoufox.resume());
+    register('automation:fill-now', () => camoufox.fillNow());
+    register('automation:check-submit', () => camoufox.checkAndSubmitNow());
+    register('automation:evaluate-page', () => camoufox.evaluateCurrentPage());
+    register('automation:continue', () => camoufox.resume());
+    register('automation:fill-bio-ai', async () => ({ ...pickRandomUsPersona(), source: 'us-personas-json' }));
+    register('automation:open-manual', input => exclusive('manual-' + (input?.configId || 'launch'), () => openManualBrowser(input || {})));
+    register('settings:ai-save', async input => {
+      const saved = await aiStore.save(input);
+      broadcast();
+      return saved;
+    });
+    register('settings:ai-test', async input => {
+      const runtime = await aiStore.getRuntime(input?.useOverrides ? input : null);
+      return testAiConnection(runtime);
+    });
+    register('workspace:export-backup', input => exclusive('workspace-backup', async () => {
+      const stamp = new Date().toISOString().slice(0, 10);
+      const picked = await dialog.showSaveDialog(window, {
+        title: 'Export Profile Desk Workspace Backup',
+        defaultPath: path.join(app.getPath('desktop'), `profile-desk-backup-${stamp}.json`),
+        filters: [{ name: 'Profile Desk Backup (JSON)', extensions: ['json'] }]
+      });
+      if (picked.canceled || !picked.filePath) return { canceled: true };
+      const exported = await exportWorkspace({
+        store,
+        automationStore,
+        sshStore,
+        aiStore,
+        passphrase: typeof input?.passphrase === 'string' ? input.passphrase : ''
+      });
+      await fs.writeFile(picked.filePath, exported.text, { mode: 0o600 });
+      return {
+        canceled: false,
+        filePath: picked.filePath,
+        counts: exported.counts,
+        encrypted: exported.encrypted
+      };
+    }));
+    register('workspace:import-backup', input => exclusive('workspace-backup', async () => {
+      if (active.size || androidViewer || androidOpening || camoufox.isActive()) {
+        throw Error('Stop open browser, Android, and Camoufox sessions before importing a workspace backup.');
+      }
+      const picked = await dialog.showOpenDialog(window, {
+        title: 'Import Profile Desk Workspace Backup',
+        properties: ['openFile'],
+        filters: [{ name: 'Profile Desk Backup (JSON)', extensions: ['json'] }]
+      });
+      if (picked.canceled || !picked.filePaths?.length) return { canceled: true };
+      const filePath = picked.filePaths[0];
+      const rawText = await fs.readFile(filePath, 'utf8');
+      const summary = await importWorkspace(rawText, {
+        store,
+        automationStore,
+        sshStore,
+        aiStore,
+        mode: input?.mode === 'merge' ? 'merge' : 'replace',
+        passphrase: typeof input?.passphrase === 'string' ? input.passphrase : ''
+      });
+      results.clear();
+      broadcast();
+      return { canceled: false, filePath, ...summary };
+    }));
     createWindow();
     app.on('activate', () => {if (!window) createWindow();});
   });
@@ -509,6 +838,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', event => {
     if (!active.size && !busy.size && !torSetup?.running && androidSetup.status !== 'running' && !androidOpening) {
       sshManager.closeAll();
+      camoufox.stop().catch(() => {});
       if (!androidViewer?.device.startedHere) return;
       event.preventDefault();
       if (!androidViewer.stopping) {

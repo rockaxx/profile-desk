@@ -1,6 +1,12 @@
 const $ = id => document.getElementById(id);
 const api = window.desk;
-let workspace = {chrome: false, profiles: []};
+let workspace = {
+  chrome: false,
+  profiles: [],
+  automationConfigs: [],
+  camoufox: {status: 'idle', message: '', version: '', activeConfigId: null, activeSequenceNumber: null, activeConfigName: '', activeUrl: '', activeRouteName: '', activeRouteScheme: '', activeRouteIp: '', activeCredentialMode: 'primary', activeRouteIndex: 0, needsAttention: false, paused: false, phase: 'idle'},
+  aiSettings: {enabled: true, provider: 'builtin', baseUrl: '', model: 'gemini-2.5-flash', hasApiKey: false}
+};
 let view = 'profiles';
 let editing;
 let noticeTimeout;
@@ -215,8 +221,11 @@ function render() {
   const profiles = workspace.profiles;
   const proxied = profiles.filter(profile => profile.scheme !== 'direct' && profile.scheme !== 'tor');
   const connections = view === 'connections';
+  const automation = view === 'automation';
+  const settings = view === 'settings';
+  const nonProfiles = automation || settings;
   const setup = $('tor-setup');
-  setup.hidden = !workspace.torSetup || workspace.tor;
+  setup.hidden = nonProfiles || !workspace.torSetup || workspace.tor;
   setup.textContent = workspace.torSetup?.message ?? '';
   setup.classList.toggle('failed', !workspace.torSetup?.running);
   const list = connections ? profiles.filter(profile => profile.scheme !== 'direct') : profiles;
@@ -224,7 +233,7 @@ function render() {
   const shown = list.filter(profile => [profile.name, profile.notes, profile.host, profile.scheme, profile.result?.ip].some(value => value?.toLowerCase().includes(query)));
 
   const setupMessages = Object.values(workspace.browserSetup ?? {}).filter(Boolean);
-  $('browser-setup').hidden = !setupMessages.length;
+  $('browser-setup').hidden = nonProfiles || !setupMessages.length;
   $('browser-setup').textContent = setupMessages.join(' · ');
   const detected = regularBrowsers.filter(key => workspace[key]).map(key => browserNames[key]);
   $('chrome-state').classList.toggle('missing', !detected.length);
@@ -232,9 +241,39 @@ function render() {
   $('count-profiles').textContent = profiles.length;
   $('count-running').textContent = profiles.filter(profile => profile.running).length;
   $('count-proxies').textContent = proxied.length;
-  $('crumb-view').textContent = connections ? 'Connections' : 'Profiles';
-  $('heading').textContent = connections ? 'Connections' : 'Browser profiles';
-  $('description').textContent = connections ? 'Check routing and exit IP for proxy and Tor profiles.' : 'Manage browser profiles and Tor connections.';
+  $('crumb-view').textContent = settings ? 'Settings' : automation ? 'Automation' : connections ? 'Connections' : 'Profiles';
+  $('heading').textContent = settings ? 'Settings' : automation ? 'Automation' : connections ? 'Connections' : 'Browser profiles';
+  $('description').textContent = settings
+    ? 'Configure your Google Gemini API key and model for smart form filling.'
+    : automation
+      ? 'Create registration configs, parse page HTML fields, and set connection fallback order.'
+      : connections ? 'Check routing and exit IP for proxy and Tor profiles.' : 'Manage browser profiles and Tor connections.';
+
+  $('import-proxies').hidden = nonProfiles;
+  $('new-profile').hidden = nonProfiles;
+  $('automation-start').hidden = !automation;
+  $('import-automation-accounts').hidden = !automation;
+  $('add-automation-config').hidden = !automation;
+  $('profiles-overview').hidden = nonProfiles;
+  $('automation-overview').hidden = !automation;
+  $('profiles-card').hidden = nonProfiles;
+  $('automation-section').hidden = !automation;
+  $('settings-section').hidden = !settings;
+  $('settings-backup-section').hidden = !settings;
+  $('profiles-footnote').hidden = nonProfiles;
+  $('automation-footnote').hidden = !automation;
+  if (!automation) $('automation-camoufox-banner').hidden = true;
+
+  if (settings) {
+    renderSettings(false);
+    return;
+  }
+
+  if (automation) {
+    renderAutomation(false);
+    return;
+  }
+
   $('table-heading').textContent = connections ? 'Proxy and Tor profiles' : 'All profiles';
   $('rows').replaceChildren(...shown.map(profileRow));
   $('table-wrap').hidden = !shown.length;
@@ -773,6 +812,8 @@ function updateWindowFields() {
 
 function askRemove(profile) {
   const dialog = $('remove-dialog');
+  $('remove-title').textContent = 'Remove profile?';
+  dialog.querySelector('.btn-danger').textContent = 'Remove profile';
   $('remove-message').textContent = 'Remove ' + profile.name + ' from Profile Desk? ' +
     (profile.scheme === 'tor' ? 'Tor and browser data stay on this device.' : 'Browser data stays on this device.');
   dialog.returnValue = 'cancel';
@@ -818,11 +859,14 @@ for (const button of document.querySelectorAll('[data-view]')) {
   button.addEventListener('click', () => {
     view = button.dataset.view;
     $('search').value = '';
+    $('automation-search').value = '';
     for (const item of document.querySelectorAll('[data-view]')) {
       item.classList.toggle('selected', item === button);
       if (item === button) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     }
+    if (view === 'automation') renderAutomation(true);
+    if (view === 'settings') renderSettings(true);
     render();
   });
 }
@@ -1551,6 +1595,1665 @@ api.onSshRunDone(payload => {
     return;
   }
   handleRunDone(payload);
+});
+
+const AUTOMATION_MAX_PRIORITY = 5;
+const AUTOMATION_STATUS_OPTIONS = [
+  ['not_started', 'NOT STARTED'],
+  ['finished', 'FINISHED'],
+  ['waiting_for_verification', 'WAITING FOR VERIFICATION'],
+  ['to_be_approved', 'TO BE APPROVED'],
+  ['blocked', 'BLOCKED']
+];
+const AUTOMATION_STATUS_LABELS = Object.fromEntries(AUTOMATION_STATUS_OPTIONS);
+const AUTOMATION_MONTHS = [
+  [1, '01 · January'], [2, '02 · February'], [3, '03 · March'], [4, '04 · April'],
+  [5, '05 · May'], [6, '06 · June'], [7, '07 · July'], [8, '08 · August'],
+  [9, '09 · September'], [10, '10 · October'], [11, '11 · November'], [12, '12 · December']
+];
+const AUTOMATION_ROLE_LABELS = {
+  email: 'Email',
+  confirm_email: 'Confirm email',
+  username: 'Username',
+  password: 'Password',
+  confirm_password: 'Confirm password',
+  dob_day: 'DOB day',
+  dob_month: 'DOB month',
+  dob_year: 'DOB year',
+  dob_full: 'Date of birth',
+  location: 'Location',
+  timezone: 'Timezone',
+  phone: 'Phone',
+  first_name: 'First name',
+  last_name: 'Last name',
+  full_name: 'Full name',
+  tos_consent: 'Terms / Consent',
+  marketing_consent: 'Marketing',
+  csrf_token: 'CSRF token',
+  captcha: 'Captcha',
+  submit: 'Submit',
+  hidden: 'Hidden',
+  other: 'Field'
+};
+
+let automationDraftSeq = 0;
+let automationDrafts = [];
+const automationEdits = new Map();
+const automationSaving = new Set();
+const automationParseTimers = new Map();
+const automationParseSeq = new Map();
+
+function defaultAutomationPriority() {
+  const profiles = workspace.profiles ?? [];
+  const chosen = [];
+  const seen = new Set();
+  const pick = predicate => {
+    const match = profiles.find(profile => profile && !seen.has(profile.id) && predicate(profile));
+    if (match && chosen.length < AUTOMATION_MAX_PRIORITY) {
+      seen.add(match.id);
+      chosen.push({profileId: match.id, profileName: match.name});
+    }
+  };
+  pick(p => /\bgateway\b/i.test(p.name || '') || /\bgateway\b/i.test(p.notes || ''));
+  pick(p => /\bvps\b/i.test(p.name || '') || /\bvps\b/i.test(p.notes || ''));
+  pick(p => p.scheme === 'direct' || /\bdirect\b/i.test(p.name || ''));
+  return chosen;
+}
+
+function emptyParsedHtml() {
+  return {
+    formsCount: 0,
+    fields: [],
+    captchaHints: [],
+    summary: {total: 0, visible: 0, hidden: 0, required: 0, roles: []}
+  };
+}
+
+function createAutomationDraft(source = null) {
+  const localId = 'draft-' + (++automationDraftSeq);
+  const priority = source?.connectionPriority
+    ? source.connectionPriority.map(item => ({profileId: item.profileId, profileName: item.profileName}))
+    : defaultAutomationPriority();
+  return {
+    key: localId,
+    id: null,
+    isDraft: true,
+    dirty: true,
+    status: 'not_started',
+    sequenceNumber: null,
+    name: source?.name ? (source.name + ' (copy)').slice(0, 100) : '',
+    primaryEmail: source?.primaryEmail ?? '',
+    secondaryEmail: source?.secondaryEmail ?? '',
+    username: source?.username ?? '',
+    secondaryUsername: source?.secondaryUsername ?? '',
+    password: '',
+    hasPassword: false,
+    clearPassword: false,
+    secondaryPassword: '',
+    hasSecondaryPassword: false,
+    clearSecondaryPassword: false,
+    targetUrl: source?.targetUrl ?? '',
+    rawHtml: source?.rawHtml ?? '',
+    parsedHtml: source?.parsedHtml ? structuredClone(source.parsedHtml) : emptyParsedHtml(),
+    dob: {
+      day: source?.dob?.day ?? '',
+      month: source?.dob?.month ?? '',
+      year: source?.dob?.year ?? ''
+    },
+    location: source?.location ?? '',
+    timezone: source?.timezone ?? '',
+    connectionPriority: priority,
+    error: ''
+  };
+}
+
+function cloneSavedForEdit(config) {
+  return {
+    key: config.id,
+    id: config.id,
+    isDraft: false,
+    dirty: false,
+    status: config.status ?? 'not_started',
+    sequenceNumber: config.sequenceNumber ?? null,
+    name: config.name ?? '',
+    primaryEmail: config.primaryEmail ?? '',
+    secondaryEmail: config.secondaryEmail ?? '',
+    username: config.username ?? '',
+    secondaryUsername: config.secondaryUsername ?? '',
+    password: '',
+    hasPassword: Boolean(config.hasPassword),
+    clearPassword: false,
+    secondaryPassword: '',
+    hasSecondaryPassword: Boolean(config.hasSecondaryPassword),
+    clearSecondaryPassword: false,
+    targetUrl: config.targetUrl ?? '',
+    rawHtml: config.rawHtml ?? '',
+    parsedHtml: config.parsedHtml ? structuredClone(config.parsedHtml) : emptyParsedHtml(),
+    dob: {
+      day: config.dob?.day ?? '',
+      month: config.dob?.month ?? '',
+      year: config.dob?.year ?? ''
+    },
+    location: config.location ?? '',
+    timezone: config.timezone ?? '',
+    connectionPriority: (config.connectionPriority ?? []).map(item => ({
+      profileId: item.profileId,
+      profileName: item.profileName
+    })),
+    error: ''
+  };
+}
+
+function profileSchemeLabel(profile) {
+  if (!profile) return 'Missing';
+  if (profile.scheme === 'tor') return 'Tor';
+  if (profile.scheme === 'direct') return 'Direct';
+  return profile.scheme.toUpperCase();
+}
+
+function resolvePriorityEntry(entry) {
+  const live = (workspace.profiles ?? []).find(p => p.id === entry.profileId);
+  return {
+    profileId: entry.profileId,
+    name: live ? live.name : (entry.profileName || entry.profileId),
+    scheme: live ? profileSchemeLabel(live) : 'Removed',
+    missing: !live
+  };
+}
+
+function formatDobDisplay(dob) {
+  if (!dob || !dob.day || !dob.month || !dob.year) return '';
+  return String(dob.day).padStart(2, '0') + '/' + String(dob.month).padStart(2, '0') + '/' + dob.year;
+}
+
+function deriveDisplayTitle(entry) {
+  if (entry.name?.trim()) return entry.name.trim();
+  const host = (() => {
+    try { return entry.targetUrl ? new URL(entry.targetUrl).hostname : ''; } catch { return ''; }
+  })();
+  if (host && entry.username?.trim()) return host + ' · ' + entry.username.trim();
+  if (host) return host;
+  if (entry.username?.trim()) return entry.username.trim();
+  if (entry.primaryEmail?.trim()) return entry.primaryEmail.trim();
+  return 'New automation config';
+}
+
+function renderPriorityChain(priority) {
+  const wrap = element('div', 'automation-summary-chain');
+  if (!priority?.length) {
+    wrap.append(element('span', 'meta', 'No connection priority selected'));
+    return wrap;
+  }
+  priority.forEach((entry, index) => {
+    const resolved = resolvePriorityEntry(entry);
+    if (index > 0) {
+      const arrow = icon('arrow-right');
+      arrow.classList.add('automation-route-arrow');
+      wrap.append(arrow);
+    }
+    const chip = element('span', resolved.missing ? 'automation-route-chip missing' : 'automation-route-chip');
+    chip.append(
+      element('span', 'automation-route-rank', String(index + 1)),
+      document.createTextNode(resolved.name + ' (' + resolved.scheme + ')')
+    );
+    wrap.append(chip);
+  });
+  return wrap;
+}
+
+function renderParsedHtmlPreview(container, rawHtml, parsedHtml, parsing = false) {
+  container.replaceChildren();
+  const hasHtml = Boolean(rawHtml && rawHtml.trim());
+  if (!hasHtml) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  const parsed = parsedHtml ?? emptyParsedHtml();
+  const summary = parsed.summary ?? {total: 0, visible: 0, hidden: 0, required: 0, roles: []};
+
+  const top = element('div', 'automation-parsed-summary');
+  const statusText = parsing
+    ? 'Parsing registration HTML…'
+    : summary.total
+      ? `${summary.total} field${summary.total === 1 ? '' : 's'} identified · ${summary.visible} visible · ${summary.hidden} hidden · ${summary.required} required` +
+        (parsed.formsCount ? ` · ${parsed.formsCount} form${parsed.formsCount === 1 ? '' : 's'}` : '')
+      : 'No form fields (<input>, <select>, <textarea>, submit button) detected in the pasted HTML.';
+  top.append(element('strong', '', statusText));
+
+  const chips = element('div', 'automation-role-chips');
+  for (const role of (summary.roles ?? [])) {
+    chips.append(element('span', 'automation-role-pill role-' + role, AUTOMATION_ROLE_LABELS[role] ?? role));
+  }
+  for (const hint of (parsed.captchaHints ?? [])) {
+    const badge = element('span', 'automation-role-pill role-captcha');
+    badge.append(icon('alert-triangle'), document.createTextNode(' ' + hint));
+    chips.append(badge);
+  }
+  if (chips.childElementCount) top.append(chips);
+  container.append(top);
+
+  if (!parsed.fields?.length) return;
+
+  const tableWrap = element('div', 'automation-parsed-table-wrap');
+  const table = element('table', 'automation-parsed-table');
+  const thead = element('thead');
+  const headRow = element('tr');
+  for (const heading of ['#', 'Role', 'Label / Placeholder', 'Tag & Type', 'Selector', 'Req']) {
+    headRow.append(element('th', '', heading));
+  }
+  thead.append(headRow);
+  const tbody = element('tbody');
+  for (const field of parsed.fields) {
+    const tr = element('tr');
+    tr.append(element('td', '', String(field.index + 1)));
+
+    const roleTd = element('td');
+    roleTd.append(element('span', 'automation-role-pill role-' + field.role, AUTOMATION_ROLE_LABELS[field.role] ?? field.role));
+    tr.append(roleTd);
+
+    const labelText = field.label || field.placeholder || field.name || field.id || '—';
+    const labelTd = element('td', '', labelText);
+    if (field.label && field.placeholder && field.placeholder !== field.label) {
+      labelTd.append(element('span', 'meta', 'Placeholder: ' + field.placeholder));
+    }
+    tr.append(labelTd);
+
+    const typeLabel = field.tag === 'select'
+      ? `select (${field.optionCount} opt${field.optionCount === 1 ? '' : 's'})`
+      : field.tag === 'input' ? `input[${field.type}]` : field.tag;
+    tr.append(element('td', '', typeLabel));
+
+    const selectorTd = element('td');
+    selectorTd.append(element('code', '', field.selector));
+    if (field.autocomplete) {
+      selectorTd.append(element('span', 'meta', 'autocomplete=' + field.autocomplete));
+    }
+    tr.append(selectorTd);
+
+    tr.append(element('td', '', field.required ? 'Yes' : '—'));
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  tableWrap.append(table);
+  container.append(tableWrap);
+}
+
+function scheduleHtmlParse(entry, previewContainer, immediate = false) {
+  const key = entry.key;
+  clearTimeout(automationParseTimers.get(key));
+  const seq = (automationParseSeq.get(key) ?? 0) + 1;
+  automationParseSeq.set(key, seq);
+
+  if (!entry.rawHtml.trim()) {
+    entry.parsedHtml = emptyParsedHtml();
+    renderParsedHtmlPreview(previewContainer, '', entry.parsedHtml, false);
+    return;
+  }
+
+  renderParsedHtmlPreview(previewContainer, entry.rawHtml, entry.parsedHtml, true);
+  const runParse = async () => {
+    try {
+      const parsed = await api.automationParseHtml(entry.rawHtml);
+      if (automationParseSeq.get(key) !== seq) return;
+      entry.parsedHtml = parsed;
+      renderParsedHtmlPreview(previewContainer, entry.rawHtml, parsed, false);
+    } catch (error) {
+      if (automationParseSeq.get(key) !== seq) return;
+      notify(error.message, true);
+    }
+  };
+  if (immediate) runParse();
+  else automationParseTimers.set(key, setTimeout(runParse, 240));
+}
+
+function addAutomationDraft(source = null) {
+  const draft = createAutomationDraft(source);
+  automationDrafts.unshift(draft);
+  renderAutomation(true);
+  const card = document.querySelector(`[data-automation-key="${draft.key}"]`);
+  if (card) {
+    card.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+    card.querySelector('[data-auto-field="primaryEmail"]')?.focus();
+  }
+}
+
+function askRemoveAutomationConfig(config) {
+  const dialog = $('remove-dialog');
+  $('remove-title').textContent = 'Remove automation config?';
+  dialog.querySelector('.btn-danger').textContent = 'Remove config';
+  $('remove-message').textContent = 'Remove "' + deriveDisplayTitle(config) + '" from Automation?';
+  dialog.returnValue = 'cancel';
+  dialog.addEventListener('close', async () => {
+    if (dialog.returnValue !== 'remove') return;
+    try {
+      await api.automationRemove(config.id);
+      automationEdits.delete(config.id);
+      notify('Automation config removed');
+      await refresh();
+      renderAutomation(true);
+    } catch (error) {
+      notify(error.message, true);
+    }
+  }, {once: true});
+  dialog.showModal();
+}
+
+async function saveAutomationEntry(entry, errorNode) {
+  if (automationSaving.has(entry.key)) return;
+  automationSaving.add(entry.key);
+  entry.error = '';
+  if (errorNode) errorNode.hidden = true;
+  renderAutomationSaveButtons(entry.key, true);
+  try {
+    await api.automationSave({
+      id: entry.id ?? undefined,
+      name: entry.name,
+      status: entry.status,
+      primaryEmail: entry.primaryEmail,
+      secondaryEmail: entry.secondaryEmail,
+      username: entry.username,
+      secondaryUsername: entry.secondaryUsername,
+      password: entry.password,
+      clearPassword: entry.clearPassword,
+      secondaryPassword: entry.secondaryPassword,
+      clearSecondaryPassword: entry.clearSecondaryPassword,
+      targetUrl: entry.targetUrl,
+      rawHtml: entry.rawHtml,
+      dob: {
+        day: entry.dob.day === '' ? null : entry.dob.day,
+        month: entry.dob.month === '' ? null : entry.dob.month,
+        year: entry.dob.year === '' ? null : entry.dob.year
+      },
+      location: entry.location,
+      timezone: entry.timezone,
+      connectionPriority: entry.connectionPriority
+    });
+    if (entry.isDraft) {
+      automationDrafts = automationDrafts.filter(item => item.key !== entry.key);
+    } else {
+      automationEdits.delete(entry.id);
+    }
+    notify('Automation config saved');
+    await refresh();
+    renderAutomation(true);
+  } catch (error) {
+    entry.error = error.message;
+    if (errorNode) {
+      errorNode.textContent = error.message;
+      errorNode.hidden = false;
+      errorNode.scrollIntoView({block: 'nearest'});
+    } else {
+      notify(error.message, true);
+    }
+  } finally {
+    automationSaving.delete(entry.key);
+    renderAutomationSaveButtons(entry.key, false);
+  }
+}
+
+function renderAutomationSaveButtons(key, saving) {
+  const card = document.querySelector(`[data-automation-key="${key}"]`);
+  if (!card) return;
+  for (const btn of card.querySelectorAll('[data-auto-save]')) {
+    btn.disabled = saving;
+  }
+}
+
+function buildPriorityEditor(entry, chainPreview, onDirty) {
+  const box = element('div', 'automation-section-box');
+  const head = element('div', 'automation-section-head');
+  const title = element('h3');
+  title.append(icon('route'), document.createTextNode('Connection priority order'));
+
+  const actions = element('div', 'automation-priority-actions');
+  const countBadge = element('span', 'automation-priority-count');
+  const resetBtn = element('button', 'btn btn-sm');
+  resetBtn.type = 'button';
+  resetBtn.textContent = 'Default (Gateway → VPS → Direct)';
+  const addBtn = element('button', 'btn btn-sm btn-outline-primary');
+  addBtn.type = 'button';
+  addBtn.append(icon('plus'), document.createTextNode('Add connection'));
+
+  actions.append(countBadge, resetBtn, addBtn);
+  head.append(title, actions);
+  box.append(head);
+
+  const previewHost = element('div');
+  const listHost = element('div', 'automation-priority-list');
+  const emptyNote = element('p', 'meta', 'No profiles selected. Add up to 5 profiles by name in fallback order.');
+  box.append(previewHost, listHost, emptyNote);
+
+  const refreshPriorityUI = () => {
+    const profiles = workspace.profiles ?? [];
+    const list = entry.connectionPriority;
+    countBadge.textContent = `${list.length} / ${AUTOMATION_MAX_PRIORITY}`;
+    const usedIds = new Set(list.map(item => item.profileId));
+    const availableToAdd = profiles.filter(p => !usedIds.has(p.id));
+    addBtn.disabled = list.length >= AUTOMATION_MAX_PRIORITY || !availableToAdd.length;
+    resetBtn.disabled = !profiles.length;
+
+    previewHost.replaceChildren(renderPriorityChain(list));
+    if (chainPreview) chainPreview.replaceChildren(renderPriorityChain(list));
+    emptyNote.hidden = Boolean(list.length);
+    emptyNote.textContent = !profiles.length
+      ? 'Create profiles in Profiles or Connections first so you can pick them here by name.'
+      : 'No profiles selected. Click "Add connection" to choose up to 5 profiles by name.';
+
+    const rows = list.map((item, idx) => {
+      const row = element('div', 'automation-priority-row');
+      row.append(element('span', 'automation-priority-badge', '#' + (idx + 1)));
+
+      const select = element('select', 'form-select');
+      select.setAttribute('aria-label', `Priority ${idx + 1} connection profile`);
+      select.dataset.autoPriorityIndex = String(idx);
+
+      const existsLive = profiles.some(p => p.id === item.profileId);
+      if (!existsLive && item.profileId) {
+        const missingOpt = element('option', '', (item.profileName || item.profileId) + ' (removed)');
+        missingOpt.value = item.profileId;
+        missingOpt.selected = true;
+        select.append(missingOpt);
+      }
+      for (const profile of profiles) {
+        const opt = element('option', '', `${profile.name} · ${profileSchemeLabel(profile)}`);
+        opt.value = profile.id;
+        opt.selected = profile.id === item.profileId;
+        if (profile.id !== item.profileId && usedIds.has(profile.id)) {
+          opt.disabled = true;
+        }
+        select.append(opt);
+      }
+
+      select.addEventListener('change', () => {
+        const picked = profiles.find(p => p.id === select.value);
+        list[idx] = {profileId: select.value, profileName: picked?.name ?? select.value};
+        onDirty?.();
+        refreshPriorityUI();
+      });
+
+      const btns = element('div', 'automation-priority-btns');
+      btns.append(
+        action('Move up', 'arrow-up', () => {
+          if (idx === 0) return;
+          [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+          onDirty?.();
+          refreshPriorityUI();
+        }, idx === 0),
+        action('Move down', 'arrow-down', () => {
+          if (idx === list.length - 1) return;
+          [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
+          onDirty?.();
+          refreshPriorityUI();
+        }, idx === list.length - 1),
+        action('Remove connection', 'x', () => {
+          list.splice(idx, 1);
+          onDirty?.();
+          refreshPriorityUI();
+        }, false)
+      );
+
+      row.append(select, btns);
+      return row;
+    });
+    listHost.replaceChildren(...rows);
+  };
+
+  addBtn.addEventListener('click', () => {
+    const profiles = workspace.profiles ?? [];
+    const usedIds = new Set(entry.connectionPriority.map(item => item.profileId));
+    const next = profiles.find(p => !usedIds.has(p.id));
+    if (!next || entry.connectionPriority.length >= AUTOMATION_MAX_PRIORITY) return;
+    entry.connectionPriority.push({profileId: next.id, profileName: next.name});
+    onDirty?.();
+    refreshPriorityUI();
+  });
+
+  resetBtn.addEventListener('click', () => {
+    entry.connectionPriority = defaultAutomationPriority();
+    onDirty?.();
+    refreshPriorityUI();
+  });
+
+  refreshPriorityUI();
+  return box;
+}
+
+function buildAvatarColumn(contentNode, sequenceNumber, isDraft = false) {
+  const col = element('div', 'automation-avatar-col');
+  const mark = element('span', 'avatar-mark');
+  if (typeof contentNode === 'string') mark.textContent = contentNode;
+  else mark.append(contentNode);
+  const seq = element('span', 'automation-seq-id' + (isDraft ? ' is-draft' : ''), isDraft ? 'NEW' : String(sequenceNumber));
+  seq.title = isDraft ? 'Unsaved draft' : 'Sequence #' + sequenceNumber;
+  col.append(mark, seq);
+  return col;
+}
+
+function buildStatusSelect(currentStatus, onChange, ariaLabel = 'Task status') {
+  const select = element('select', 'automation-status-select');
+  const normalized = AUTOMATION_STATUS_LABELS[currentStatus] ? currentStatus : 'not_started';
+  select.dataset.status = normalized;
+  select.setAttribute('aria-label', ariaLabel);
+  for (const [value, label] of AUTOMATION_STATUS_OPTIONS) {
+    const opt = element('option', '', label);
+    opt.value = value;
+    opt.selected = value === normalized;
+    select.append(opt);
+  }
+  select.addEventListener('change', () => {
+    select.dataset.status = select.value;
+    onChange(select.value, select);
+  });
+  return select;
+}
+
+function buildExpandedAutomationCard(entry) {
+  const activeTask = !entry.isDraft && workspace.camoufox?.status === 'running' && workspace.camoufox?.activeConfigId === entry.id;
+  const card = element('article', 'automation-item is-expanded' + (entry.isDraft ? ' is-draft' : '') + (activeTask ? ' is-active-task' : ''));
+  card.dataset.automationKey = entry.key;
+
+  const head = element('div', 'automation-item-head');
+  const summary = element('div', 'automation-item-summary');
+  const avatarCol = buildAvatarColumn(
+    entry.isDraft ? icon('robot') : Array.from(deriveDisplayTitle(entry)).slice(0, 2).join('').toUpperCase(),
+    entry.sequenceNumber ?? '',
+    entry.isDraft
+  );
+  const info = element('div', 'automation-item-info');
+  const titleRow = element('div', 'automation-item-title-row');
+  const titleEl = element('strong', '', deriveDisplayTitle(entry));
+  const pill = element('span', 'automation-status-pill ' + (entry.isDraft ? 'draft' : entry.dirty ? 'dirty' : 'saved'),
+    entry.isDraft ? 'Draft · unsaved' : entry.dirty ? 'Unsaved changes' : 'Editing');
+  const statusSelect = buildStatusSelect(entry.status, nextStatus => {
+    entry.status = nextStatus;
+    markDirty();
+  }, 'Config status');
+  statusSelect.dataset.autoField = 'status';
+  titleRow.append(titleEl, statusSelect, pill);
+  if (activeTask) {
+    const prefix = workspace.camoufox?.paused ? 'PAUSED' : workspace.camoufox?.status === 'starting' ? 'STARTING' : 'RUNNING';
+    const routeLabel = workspace.camoufox?.activeRouteName ? ' · ' + workspace.camoufox.activeRouteName : '';
+    const credLabel = workspace.camoufox?.activeCredentialMode === 'secondary' ? ' · Secondary' : '';
+    titleRow.append(element('span', 'automation-active-pill', prefix + routeLabel + credLabel));
+  }
+  const headChainHost = element('div');
+  headChainHost.append(renderPriorityChain(entry.connectionPriority));
+  info.append(titleRow, headChainHost);
+  summary.append(avatarCol, info);
+
+  const headActions = element('div', 'automation-item-actions');
+  const headerSaveBtn = element('button', 'btn btn-sm btn-primary');
+  headerSaveBtn.type = 'button';
+  headerSaveBtn.dataset.autoSave = '1';
+  headerSaveBtn.disabled = automationSaving.has(entry.key);
+  headerSaveBtn.append(icon('check'), document.createTextNode('Save'));
+
+  if (!entry.isDraft) {
+    headActions.append(action('Collapse', 'chevron-up', () => {
+      automationEdits.delete(entry.id);
+      renderAutomation(true);
+    }, false));
+  }
+  headActions.append(
+    action(entry.isDraft ? 'Discard draft' : 'Remove config', 'trash', () => {
+      if (entry.isDraft) {
+        automationDrafts = automationDrafts.filter(item => item.key !== entry.key);
+        renderAutomation(true);
+      } else {
+        askRemoveAutomationConfig(entry);
+      }
+    }, false),
+    headerSaveBtn
+  );
+  head.append(summary, headActions);
+
+  const form = element('form', 'automation-form');
+  form.noValidate = true;
+
+  const markDirty = () => {
+    entry.dirty = true;
+    titleEl.textContent = deriveDisplayTitle(entry);
+    if (!entry.isDraft) {
+      pill.className = 'automation-status-pill dirty';
+      pill.textContent = 'Unsaved changes';
+    }
+  };
+
+  const makeField = (labelText, control, optionalHint = '') => {
+    const wrap = element('div', 'automation-field');
+    const lbl = element('label', 'form-label');
+    lbl.append(document.createTextNode(labelText));
+    if (optionalHint) lbl.append(element('small', '', optionalHint));
+    wrap.append(lbl, control);
+    return wrap;
+  };
+
+  // Section 1: Credentials & Target URL
+  const secIdentity = element('div', 'automation-section-box');
+  const secIdHead = element('div', 'automation-section-head');
+  const secIdTitle = element('h3');
+  secIdTitle.append(icon('user'), document.createTextNode('Account & Target Registration'));
+  secIdHead.append(secIdTitle);
+  secIdentity.append(secIdHead);
+
+  const gridId = element('div', 'automation-grid-2');
+
+  const nameInput = element('input', 'form-control');
+  nameInput.maxLength = 100;
+  nameInput.placeholder = 'Auto-generated from URL & username';
+  nameInput.value = entry.name;
+  nameInput.dataset.autoField = 'name';
+  nameInput.addEventListener('input', () => { entry.name = nameInput.value; markDirty(); });
+
+  const urlInput = element('input', 'form-control');
+  urlInput.type = 'url';
+  urlInput.maxLength = 2048;
+  urlInput.placeholder = 'https://example.com/register';
+  urlInput.value = entry.targetUrl;
+  urlInput.dataset.autoField = 'targetUrl';
+  urlInput.addEventListener('input', () => { entry.targetUrl = urlInput.value; markDirty(); });
+
+  const primaryEmailInput = element('input', 'form-control');
+  primaryEmailInput.type = 'email';
+  primaryEmailInput.maxLength = 320;
+  primaryEmailInput.placeholder = 'primary@example.com';
+  primaryEmailInput.value = entry.primaryEmail;
+  primaryEmailInput.dataset.autoField = 'primaryEmail';
+  primaryEmailInput.addEventListener('input', () => { entry.primaryEmail = primaryEmailInput.value; markDirty(); });
+
+  const secondaryEmailInput = element('input', 'form-control');
+  secondaryEmailInput.type = 'email';
+  secondaryEmailInput.maxLength = 320;
+  secondaryEmailInput.placeholder = 'fallback@example.com';
+  secondaryEmailInput.value = entry.secondaryEmail;
+  secondaryEmailInput.dataset.autoField = 'secondaryEmail';
+  secondaryEmailInput.addEventListener('input', () => { entry.secondaryEmail = secondaryEmailInput.value; markDirty(); });
+
+  const usernameInput = element('input', 'form-control');
+  usernameInput.maxLength = 128;
+  usernameInput.autocomplete = 'off';
+  usernameInput.placeholder = 'e.g. studio_north';
+  usernameInput.value = entry.username;
+  usernameInput.dataset.autoField = 'username';
+  usernameInput.addEventListener('input', () => { entry.username = usernameInput.value; markDirty(); });
+
+  const passWrap = element('div', 'automation-pass-wrap');
+  const passInput = element('input', 'form-control');
+  passInput.type = 'password';
+  passInput.maxLength = 2048;
+  passInput.autocomplete = 'new-password';
+  passInput.placeholder = entry.hasPassword ? 'Saved password (leave blank to keep)' : 'Enter password';
+  passInput.value = entry.password;
+  passInput.dataset.autoField = 'password';
+  passInput.addEventListener('input', () => { entry.password = passInput.value; markDirty(); });
+
+  const passToggle = element('button', 'icon-button automation-pass-toggle');
+  passToggle.type = 'button';
+  passToggle.title = 'Show password';
+  passToggle.setAttribute('aria-label', 'Show password');
+  passToggle.append(icon('eye'));
+  passToggle.addEventListener('click', () => {
+    const reveal = passInput.type === 'password';
+    passInput.type = reveal ? 'text' : 'password';
+    passToggle.firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
+    passToggle.title = reveal ? 'Hide password' : 'Show password';
+    passToggle.setAttribute('aria-label', passToggle.title);
+  });
+  passWrap.append(passInput, passToggle);
+
+  const passFieldWrap = makeField('Password', passWrap, entry.hasPassword ? 'Saved encrypted' : '');
+  if (entry.hasPassword) {
+    const clearLbl = element('label', 'form-check');
+    const clearBox = element('input', 'form-check-input');
+    clearBox.type = 'checkbox';
+    clearBox.checked = Boolean(entry.clearPassword);
+    clearBox.addEventListener('change', () => { entry.clearPassword = clearBox.checked; markDirty(); });
+    clearLbl.append(clearBox, element('span', 'form-check-label', 'Remove saved password'));
+    passFieldWrap.append(clearLbl);
+  }
+
+  const secondaryUsernameInput = element('input', 'form-control');
+  secondaryUsernameInput.maxLength = 128;
+  secondaryUsernameInput.autocomplete = 'off';
+  secondaryUsernameInput.placeholder = 'Optional fallback username';
+  secondaryUsernameInput.value = entry.secondaryUsername;
+  secondaryUsernameInput.dataset.autoField = 'secondaryUsername';
+  secondaryUsernameInput.addEventListener('input', () => { entry.secondaryUsername = secondaryUsernameInput.value; markDirty(); });
+
+  const secPassWrap = element('div', 'automation-pass-wrap');
+  const secPassInput = element('input', 'form-control');
+  secPassInput.type = 'password';
+  secPassInput.maxLength = 2048;
+  secPassInput.autocomplete = 'new-password';
+  secPassInput.placeholder = entry.hasSecondaryPassword ? 'Saved secondary password (leave blank to keep)' : 'Optional fallback password';
+  secPassInput.value = entry.secondaryPassword;
+  secPassInput.dataset.autoField = 'secondaryPassword';
+  secPassInput.addEventListener('input', () => { entry.secondaryPassword = secPassInput.value; markDirty(); });
+
+  const secPassToggle = element('button', 'icon-button automation-pass-toggle');
+  secPassToggle.type = 'button';
+  secPassToggle.title = 'Show secondary password';
+  secPassToggle.setAttribute('aria-label', 'Show secondary password');
+  secPassToggle.append(icon('eye'));
+  secPassToggle.addEventListener('click', () => {
+    const reveal = secPassInput.type === 'password';
+    secPassInput.type = reveal ? 'text' : 'password';
+    secPassToggle.firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
+    secPassToggle.title = reveal ? 'Hide secondary password' : 'Show secondary password';
+    secPassToggle.setAttribute('aria-label', secPassToggle.title);
+  });
+  secPassWrap.append(secPassInput, secPassToggle);
+
+  const secPassFieldWrap = makeField('Secondary password', secPassWrap, entry.hasSecondaryPassword ? 'Saved encrypted' : 'Optional');
+  if (entry.hasSecondaryPassword) {
+    const clearSecLbl = element('label', 'form-check');
+    const clearSecBox = element('input', 'form-check-input');
+    clearSecBox.type = 'checkbox';
+    clearSecBox.checked = Boolean(entry.clearSecondaryPassword);
+    clearSecBox.addEventListener('change', () => { entry.clearSecondaryPassword = clearSecBox.checked; markDirty(); });
+    clearSecLbl.append(clearSecBox, element('span', 'form-check-label', 'Remove saved secondary password'));
+    secPassFieldWrap.append(clearSecLbl);
+  }
+
+  gridId.append(
+    makeField('Config name', nameInput, 'Optional'),
+    makeField('Target registration URL', urlInput, 'Required'),
+    makeField('Primary email', primaryEmailInput, 'Required'),
+    makeField('Secondary fallback email', secondaryEmailInput, 'Optional'),
+    makeField('Username', usernameInput, 'Required'),
+    passFieldWrap,
+    makeField('Secondary username', secondaryUsernameInput, 'Optional'),
+    secPassFieldWrap
+  );
+  secIdentity.append(gridId);
+
+  // Section 2: Date of birth & Location / Timezone
+  const secBio = element('div', 'automation-section-box');
+  const secBioHead = element('div', 'automation-section-head');
+  const secBioTitle = element('h3');
+  secBioTitle.append(icon('calendar'), document.createTextNode('Date of birth & Location / Timezone'));
+
+  const bioActions = element('div', 'automation-priority-actions');
+  const fillBioBtn = element('button', 'btn btn-sm');
+  fillBioBtn.type = 'button';
+  fillBioBtn.dataset.autoFillBioAi = '1';
+  fillBioBtn.append(icon('sparkles'), document.createTextNode('Fill with AI'));
+  bioActions.append(fillBioBtn);
+
+  secBioHead.append(secBioTitle, bioActions);
+  secBio.append(secBioHead);
+
+  const gridBio = element('div', 'automation-grid-3');
+
+  const dobRow = element('div', 'automation-dob-row');
+  const dayInput = element('input', 'form-control');
+  dayInput.type = 'number';
+  dayInput.min = '1';
+  dayInput.max = '31';
+  dayInput.placeholder = 'DD';
+  dayInput.setAttribute('aria-label', 'Birth day');
+  dayInput.value = entry.dob.day ?? '';
+  dayInput.dataset.autoField = 'dobDay';
+  dayInput.addEventListener('input', () => { entry.dob.day = dayInput.value; markDirty(); });
+
+  const monthSelect = element('select', 'form-select');
+  monthSelect.setAttribute('aria-label', 'Birth month');
+  monthSelect.dataset.autoField = 'dobMonth';
+  const blankMonth = element('option', '', 'Month');
+  blankMonth.value = '';
+  monthSelect.append(blankMonth);
+  for (const [num, label] of AUTOMATION_MONTHS) {
+    const opt = element('option', '', label);
+    opt.value = String(num);
+    if (String(entry.dob.month) === String(num)) opt.selected = true;
+    monthSelect.append(opt);
+  }
+  monthSelect.addEventListener('change', () => { entry.dob.month = monthSelect.value; markDirty(); });
+
+  const yearInput = element('input', 'form-control');
+  yearInput.type = 'number';
+  yearInput.min = '1900';
+  yearInput.max = String(new Date().getFullYear());
+  yearInput.placeholder = 'YYYY';
+  yearInput.setAttribute('aria-label', 'Birth year');
+  yearInput.value = entry.dob.year ?? '';
+  yearInput.dataset.autoField = 'dobYear';
+  yearInput.addEventListener('input', () => { entry.dob.year = yearInput.value; markDirty(); });
+
+  dobRow.append(dayInput, monthSelect, yearInput);
+
+  const locationInput = element('input', 'form-control');
+  locationInput.maxLength = 160;
+  locationInput.placeholder = 'e.g. Bratislava, Slovakia';
+  locationInput.value = entry.location;
+  locationInput.dataset.autoField = 'location';
+  locationInput.addEventListener('input', () => { entry.location = locationInput.value; markDirty(); });
+
+  const tzInput = element('input', 'form-control');
+  tzInput.maxLength = 80;
+  tzInput.setAttribute('list', 'automation-timezones');
+  tzInput.placeholder = 'e.g. Europe/Bratislava';
+  tzInput.value = entry.timezone;
+  tzInput.dataset.autoField = 'timezone';
+  tzInput.addEventListener('input', () => { entry.timezone = tzInput.value; markDirty(); });
+
+  fillBioBtn.addEventListener('click', async () => {
+    fillBioBtn.disabled = true;
+    fillBioBtn.replaceChildren(icon('sparkles'), document.createTextNode('Filling…'));
+    try {
+      const bio = await api.automationFillBioAi();
+      entry.dob = {
+        day: bio.dob?.day ?? '',
+        month: bio.dob?.month ?? '',
+        year: bio.dob?.year ?? ''
+      };
+      entry.location = bio.location ?? '';
+      entry.timezone = bio.timezone ?? '';
+      dayInput.value = String(entry.dob.day ?? '');
+      monthSelect.value = String(entry.dob.month ?? '');
+      yearInput.value = String(entry.dob.year ?? '');
+      locationInput.value = entry.location;
+      tzInput.value = entry.timezone;
+      markDirty();
+      notify(`Filled US bio: ${entry.location} (${entry.timezone})`);
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      fillBioBtn.disabled = false;
+      fillBioBtn.replaceChildren(icon('sparkles'), document.createTextNode('Fill with AI'));
+    }
+  });
+
+  gridBio.append(
+    makeField('Date of birth (Day / Month / Year)', dobRow),
+    makeField('Location', locationInput),
+    makeField('Timezone (IANA)', tzInput)
+  );
+  secBio.append(gridBio);
+
+  // Section 3: Connection Priority Order
+  const secPriority = buildPriorityEditor(entry, headChainHost, markDirty);
+
+  // Section 4: Raw HTML Source & Live Parser
+  const secHtml = element('div', 'automation-section-box');
+  const secHtmlHead = element('div', 'automation-section-head');
+  const secHtmlTitle = element('h3');
+  secHtmlTitle.append(icon('code'), document.createTextNode('Registration page raw HTML source'));
+
+  const htmlActions = element('div', 'automation-priority-actions');
+  const fetchHtmlBtn = element('button', 'btn btn-sm');
+  fetchHtmlBtn.type = 'button';
+  fetchHtmlBtn.append(icon('world'), document.createTextNode('Fetch source'));
+  const parseBtn = element('button', 'btn btn-sm');
+  parseBtn.type = 'button';
+  parseBtn.append(icon('sparkles'), document.createTextNode('Parse fields'));
+  const clearHtmlBtn = element('button', 'btn btn-sm');
+  clearHtmlBtn.type = 'button';
+  clearHtmlBtn.textContent = 'Clear HTML';
+  htmlActions.append(fetchHtmlBtn, parseBtn, clearHtmlBtn);
+  secHtmlHead.append(secHtmlTitle, htmlActions);
+
+  const htmlArea = element('textarea', 'form-control automation-html-input');
+  htmlArea.rows = 6;
+  htmlArea.spellcheck = false;
+  htmlArea.placeholder = 'Paste raw HTML source of the registration page here… All inputs, selects, labels, selectors, and roles are parsed automatically.';
+  htmlArea.value = entry.rawHtml;
+  htmlArea.dataset.autoField = 'rawHtml';
+
+  const parsedBox = element('div', 'automation-parsed-box');
+  renderParsedHtmlPreview(parsedBox, entry.rawHtml, entry.parsedHtml, false);
+
+  htmlArea.addEventListener('input', () => {
+    entry.rawHtml = htmlArea.value;
+    if (entry.rawHtml.trim()) entry.htmlFetchError = '';
+    markDirty();
+    scheduleHtmlParse(entry, parsedBox, false);
+  });
+  fetchHtmlBtn.addEventListener('click', async () => {
+    const target = String(urlInput.value || entry.targetUrl || '').trim();
+    if (!target) {
+      notify('Enter a target URL first.', true);
+      return;
+    }
+    fetchHtmlBtn.disabled = true;
+    fetchHtmlBtn.replaceChildren(icon('world'), document.createTextNode('Fetching…'));
+    try {
+      const res = await api.automationFetchSource(target);
+      if (res.ok) {
+        htmlArea.value = res.rawHtml;
+        entry.rawHtml = res.rawHtml;
+        entry.htmlFetchError = '';
+        markDirty();
+        scheduleHtmlParse(entry, parsedBox, true);
+        notify(`Loaded view-source (${Math.round(res.rawHtml.length / 1024)} KB)`);
+      } else {
+        entry.htmlFetchError = res.error || 'Nepodarilo sa načítať view-source.';
+        notify(entry.htmlFetchError, true);
+      }
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      fetchHtmlBtn.disabled = false;
+      fetchHtmlBtn.replaceChildren(icon('world'), document.createTextNode('Fetch source'));
+    }
+  });
+  parseBtn.addEventListener('click', () => {
+    entry.rawHtml = htmlArea.value;
+    scheduleHtmlParse(entry, parsedBox, true);
+  });
+  clearHtmlBtn.addEventListener('click', () => {
+    htmlArea.value = '';
+    entry.rawHtml = '';
+    entry.parsedHtml = emptyParsedHtml();
+    markDirty();
+    renderParsedHtmlPreview(parsedBox, '', entry.parsedHtml, false);
+  });
+
+  secHtml.append(secHtmlHead, htmlArea, parsedBox);
+
+  // Footer
+  const footer = element('div', 'automation-form-footer');
+  const errorEl = element('p', 'form-error');
+  errorEl.setAttribute('role', 'alert');
+  errorEl.hidden = !entry.error;
+  errorEl.textContent = entry.error || '';
+
+  const footerActions = element('div', 'automation-form-footer-actions');
+  const cancelBtn = element('button', 'btn');
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = entry.isDraft ? 'Discard' : 'Cancel';
+  cancelBtn.addEventListener('click', () => {
+    if (entry.isDraft) {
+      automationDrafts = automationDrafts.filter(item => item.key !== entry.key);
+    } else {
+      automationEdits.delete(entry.id);
+    }
+    renderAutomation(true);
+  });
+
+  const saveBtn = element('button', 'btn btn-primary');
+  saveBtn.type = 'submit';
+  saveBtn.dataset.autoSave = '1';
+  saveBtn.disabled = automationSaving.has(entry.key);
+  saveBtn.append(icon('check'), document.createTextNode('Save config'));
+
+  footerActions.append(cancelBtn, saveBtn);
+  footer.append(errorEl, footerActions);
+
+  form.append(secIdentity, secBio, secPriority, secHtml, footer);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    saveAutomationEntry(entry, errorEl);
+  });
+  headerSaveBtn.addEventListener('click', () => saveAutomationEntry(entry, errorEl));
+
+  card.append(head, form);
+  return card;
+}
+
+function buildCollapsedAutomationCard(config) {
+  const activeTask = (workspace.camoufox?.status === 'running' || workspace.camoufox?.status === 'starting') && workspace.camoufox?.activeConfigId === config.id;
+  const card = element('article', 'automation-item' + (activeTask ? ' is-active-task' : ''));
+  card.dataset.automationKey = config.id;
+
+  const head = element('div', 'automation-item-head');
+  const summary = element('div', 'automation-item-summary');
+  const avatarCol = buildAvatarColumn(
+    Array.from(deriveDisplayTitle(config)).slice(0, 2).join('').toUpperCase(),
+    config.sequenceNumber ?? 1,
+    false
+  );
+
+  const info = element('div', 'automation-item-info');
+  const titleRow = element('div', 'automation-item-title-row');
+  titleRow.append(element('strong', '', deriveDisplayTitle(config)));
+
+  const statusSelect = buildStatusSelect(config.status, async (nextStatus, selectEl) => {
+    selectEl.disabled = true;
+    try {
+      await api.automationSetStatus(config.id, nextStatus);
+      await refresh();
+      renderAutomation(true);
+    } catch (error) {
+      selectEl.value = config.status ?? 'not_started';
+      selectEl.dataset.status = selectEl.value;
+      notify(error.message, true);
+    } finally {
+      selectEl.disabled = false;
+    }
+  }, `Status for config #${config.sequenceNumber ?? 1}`);
+  statusSelect.dataset.autoStatusId = config.id;
+  titleRow.append(statusSelect);
+
+  if (activeTask) {
+    const prefix = workspace.camoufox?.paused ? 'PAUSED' : workspace.camoufox?.status === 'starting' ? 'STARTING' : 'RUNNING';
+    const routeLabel = workspace.camoufox?.activeRouteName ? ' · ' + workspace.camoufox.activeRouteName : '';
+    const credLabel = workspace.camoufox?.activeCredentialMode === 'secondary' ? ' · Secondary' : '';
+    titleRow.append(element('span', 'automation-active-pill', prefix + routeLabel + credLabel));
+  }
+
+  const fieldCount = config.parsedHtml?.summary?.total ?? 0;
+  if (fieldCount) {
+    titleRow.append(element('span', 'automation-status-pill saved', `${fieldCount} HTML field${fieldCount === 1 ? '' : 's'}`));
+  }
+  if (config.hasPassword) {
+    const lockPill = element('span', 'automation-role-pill');
+    lockPill.append(icon('lock'), document.createTextNode('Password'));
+    titleRow.append(lockPill);
+  }
+
+  const meta = element('div', 'automation-summary-meta');
+  const addMeta = (symbol, text) => {
+    if (!text) return;
+    const item = element('span');
+    item.title = text;
+    item.append(icon(symbol), document.createTextNode(text));
+    meta.append(item);
+  };
+  addMeta('link', config.targetUrl);
+  addMeta('mail', config.secondaryEmail ? `${config.primaryEmail} (+1 fallback)` : config.primaryEmail);
+  addMeta('user', config.secondaryUsername ? `${config.username} (+1 fallback)` : config.username);
+  addMeta('calendar', formatDobDisplay(config.dob));
+  addMeta('world', [config.location, config.timezone].filter(Boolean).join(' · '));
+
+  info.append(titleRow, meta, renderPriorityChain(config.connectionPriority));
+  if (config.lastResult?.reason) {
+    const resLine = element('div', 'automation-ai-result');
+    resLine.append(icon('sparkles'), document.createTextNode(' ' + config.lastResult.reason));
+    info.append(resLine);
+  }
+  summary.append(avatarCol, info);
+
+  const actions = element('div', 'automation-item-actions');
+  const startManualBtn = element('button', 'btn btn-sm btn-primary');
+  startManualBtn.type = 'button';
+  startManualBtn.append(icon('player-play'), document.createTextNode('Start'));
+  startManualBtn.addEventListener('click', () => openManualLaunchDialog(config));
+
+  const editBtn = element('button', 'btn btn-sm');
+  editBtn.type = 'button';
+  editBtn.append(icon('pencil'), document.createTextNode('Edit'));
+  editBtn.addEventListener('click', () => {
+    automationEdits.set(config.id, cloneSavedForEdit(config));
+    renderAutomation(true);
+  });
+
+  actions.append(
+    startManualBtn,
+    editBtn,
+    action('Duplicate config', 'copy', () => addAutomationDraft(config), false),
+    action('Remove config', 'trash', () => askRemoveAutomationConfig(config), false)
+  );
+
+  head.append(summary, actions);
+  card.append(head);
+  return card;
+}
+
+function renderCamoufoxControls() {
+  const cf = workspace.camoufox ?? {status: 'idle', message: '', version: '', activeConfigId: null, activeSequenceNumber: null};
+  const busy = cf.status === 'installing' || cf.status === 'starting';
+  const running = cf.status === 'running';
+  const activeTask = running && Boolean(cf.activeConfigId);
+  const startBtn = $('automation-start');
+  startBtn.disabled = busy || activeTask;
+  startBtn.classList.toggle('is-running', activeTask);
+  const label = cf.status === 'installing'
+    ? 'Downloading…'
+    : cf.status === 'starting'
+      ? 'Starting…'
+      : activeTask
+        ? `Running #${cf.activeSequenceNumber ?? ''}`
+        : 'START';
+  startBtn.replaceChildren(icon(activeTask ? 'check' : 'player-play'), document.createTextNode(label));
+
+  const banner = $('automation-camoufox-banner');
+  const showBanner = view === 'automation' && Boolean(cf.message);
+  banner.hidden = !showBanner;
+  banner.classList.toggle('failed', cf.status === 'error');
+  banner.classList.toggle('paused', Boolean(cf.paused));
+  $('automation-camoufox-message').textContent = cf.message || '';
+
+  const pauseBtn = $('automation-camoufox-pause');
+  pauseBtn.hidden = !activeTask;
+  const resumeMode = Boolean(cf.paused || cf.needsAttention);
+  pauseBtn.classList.toggle('btn-primary', resumeMode);
+  pauseBtn.replaceChildren(
+    icon(resumeMode ? 'player-play' : 'player-pause'),
+    document.createTextNode(resumeMode ? ' Continue' : ' Pause')
+  );
+  pauseBtn.title = cf.paused
+    ? 'Resume automation from where it was paused'
+    : cf.needsAttention
+      ? 'Continue registration after manual fix'
+      : 'Pause automation immediately without closing the browser';
+
+  $('automation-camoufox-fill').hidden = !activeTask;
+  $('automation-camoufox-submit').hidden = !activeTask;
+  $('automation-camoufox-eval').hidden = !activeTask;
+  $('automation-camoufox-stop').hidden = !(running || busy);
+}
+
+function renderAutomation(force = false) {
+  const saved = workspace.automationConfigs ?? [];
+  const parsedCount = saved.filter(c => (c.parsedHtml?.summary?.total ?? 0) > 0).length;
+  const routesCount = saved.reduce((sum, c) => sum + (c.connectionPriority?.length ?? 0), 0);
+
+  $('count-auto-configs').textContent = String(saved.length);
+  $('count-auto-parsed').textContent = String(parsedCount);
+  $('count-auto-routes').textContent = String(routesCount);
+  renderCamoufoxControls();
+
+  const draftPill = $('automation-draft-count');
+  draftPill.hidden = !automationDrafts.length;
+  draftPill.textContent = automationDrafts.length === 1 ? '1 unsaved draft' : `${automationDrafts.length} unsaved drafts`;
+
+  const listNode = $('automation-list');
+  // Avoid destroying DOM inputs when a background workspace refresh fires while user is typing
+  if (!force && document.activeElement && listNode.contains(document.activeElement)) {
+    return;
+  }
+
+  const query = $('automation-search').value.trim().toLowerCase();
+  const matchesQuery = item => {
+    if (!query) return true;
+    const priorityNames = (item.connectionPriority ?? []).map(p => resolvePriorityEntry(p).name).join(' ');
+    const seqText = item.sequenceNumber ? `#${item.sequenceNumber} ${item.sequenceNumber}` : '';
+    const statusLabel = AUTOMATION_STATUS_LABELS[item.status] ?? '';
+    return [item.name, item.primaryEmail, item.secondaryEmail, item.username, item.targetUrl, item.location, item.timezone, priorityNames, seqText, statusLabel]
+      .some(value => value?.toLowerCase().includes(query));
+  };
+
+  const nodes = [];
+  for (const draft of automationDrafts) {
+    if (matchesQuery(draft)) nodes.push(buildExpandedAutomationCard(draft));
+  }
+  for (const config of saved) {
+    const editingCopy = automationEdits.get(config.id);
+    if (editingCopy) {
+      editingCopy.sequenceNumber = config.sequenceNumber;
+      if (matchesQuery(editingCopy)) nodes.push(buildExpandedAutomationCard(editingCopy));
+    } else if (matchesQuery(config)) {
+      nodes.push(buildCollapsedAutomationCard(config));
+    }
+  }
+
+  listNode.replaceChildren(...nodes);
+  const totalItems = automationDrafts.length + saved.length;
+  $('automation-empty').hidden = Boolean(nodes.length);
+  $('automation-empty-add').hidden = Boolean(totalItems);
+  $('automation-empty-title').textContent = totalItems ? 'No matching configs' : 'Create your first automation config';
+  $('automation-empty-description').textContent = totalItems
+    ? 'Try a different search term.'
+    : 'Add registration credentials, paste target page HTML to parse all fields, and set connection priority.';
+}
+
+for (const id of ['add-automation-config', 'automation-toolbar-add', 'automation-empty-add']) {
+  $(id).addEventListener('click', () => addAutomationDraft());
+}
+
+// --- Manual Browser Launch Popup (per automation config card) ---
+let manualLaunchConfig = null;
+
+function deriveBaseOriginUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return `${u.origin}/`;
+  } catch {
+    return String(rawUrl || '').trim();
+  }
+}
+
+function updateManualLaunchNote() {
+  const browser = $('manual-launch-browser').value;
+  const note = $('manual-launch-note');
+  if (browser === 'tor') {
+    note.textContent = 'Opens the base website in Tor Browser routed through Tor (uses selected Tor profile exit region if applicable). Zero automation.';
+  } else if (browser === 'camoucat') {
+    note.textContent = 'Opens only the base website in a clean Camoucat / Camoufox window with your chosen proxy/Direct connection and zero automation.';
+  } else {
+    note.textContent = 'Opens only the base website in an isolated manual browser profile using your chosen proxy/Direct connection and zero automation.';
+  }
+}
+
+function openManualLaunchDialog(config) {
+  manualLaunchConfig = config;
+  const baseUrl = deriveBaseOriginUrl(config.targetUrl);
+  $('manual-launch-title').textContent = `Open ${deriveDisplayTitle(config)}`;
+  $('manual-launch-url').textContent = baseUrl;
+  $('manual-launch-error').hidden = true;
+
+  const browserSel = $('manual-launch-browser');
+  browserSel.value = 'camoucat';
+
+  const profileSel = $('manual-launch-profile');
+  const profiles = workspace.profiles ?? [];
+  const opts = [];
+  const schemeTag = p => p.scheme === 'direct' ? 'Direct' : p.scheme === 'tor' ? 'Tor' : String(p.scheme || '').toUpperCase();
+  for (const p of profiles) {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = `${p.name} (${schemeTag(p)})`;
+    opts.push(opt);
+  }
+  const hasDirect = profiles.some(p => p.scheme === 'direct');
+  if (!hasDirect) {
+    const directOpt = document.createElement('option');
+    directOpt.value = '__direct__';
+    directOpt.textContent = 'Direct (no proxy)';
+    opts.push(directOpt);
+  }
+  profileSel.replaceChildren(...opts);
+
+  // Default to the config's #1 configured connection priority profile if present
+  const firstPriorityId = config.connectionPriority?.[0]?.profileId;
+  if (firstPriorityId && profiles.some(p => p.id === firstPriorityId)) {
+    profileSel.value = firstPriorityId;
+  } else if (opts.length) {
+    profileSel.value = opts[0].value;
+  }
+
+  updateManualLaunchNote();
+  $('manual-launch-dialog').showModal();
+}
+
+$('manual-launch-browser').addEventListener('change', updateManualLaunchNote);
+for (const id of ['manual-launch-dismiss', 'manual-launch-cancel']) {
+  $(id).addEventListener('click', () => $('manual-launch-dialog').close());
+}
+$('manual-launch-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!manualLaunchConfig) return;
+  const submitBtn = $('manual-launch-submit');
+  const errEl = $('manual-launch-error');
+  submitBtn.disabled = true;
+  submitBtn.replaceChildren(icon('player-play'), document.createTextNode(' Opening…'));
+  errEl.hidden = true;
+  try {
+    const res = await api.automationOpenManual({
+      configId: manualLaunchConfig.id,
+      browser: $('manual-launch-browser').value,
+      profileId: $('manual-launch-profile').value
+    });
+    $('manual-launch-dialog').close();
+    notify(`Opened ${res.baseUrl} in ${res.browser} via ${res.routeName}`);
+  } catch (error) {
+    errEl.textContent = error.message;
+    errEl.hidden = false;
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.replaceChildren(icon('player-play'), document.createTextNode(' Open browser'));
+  }
+});
+
+// --- Bulk Account Import Dialog ---
+let accountImportTimer = null;
+let accountImportPreviewId = 0;
+
+function renderAccountImportRows(rows, isReport = false) {
+  const tbody = $('account-import-rows');
+  const frag = document.createDocumentFragment();
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    const secText = row.secondaryEmail || row.secondaryUsername
+      ? [row.secondaryEmail, row.secondaryUsername].filter(Boolean).join(' · ')
+      : '—';
+    const cells = [
+      String(row.lineNumber ?? ''),
+      row.name ? `${row.name} (${row.targetUrl || '—'})` : (row.targetUrl || '—'),
+      row.primaryEmail || '—',
+      row.username || '—',
+      isReport && row.location ? `${row.location} (${row.timezone})` : secText
+    ];
+    for (const val of cells) {
+      const td = document.createElement('td');
+      td.textContent = val;
+      tr.append(td);
+    }
+    const statusTd = document.createElement('td');
+    if (isReport) {
+      if (!row.imported) {
+        statusTd.className = row.skipped ? 'meta' : 'text-danger';
+        statusTd.textContent = row.error || 'Preskočené';
+      } else if (row.sourceOk) {
+        statusTd.className = 'text-success';
+        statusTd.textContent = `OK (${Math.round((row.htmlBytes || 0) / 1024)} KB · ${row.parsedFields ?? 0} fields)`;
+      } else {
+        statusTd.className = 'text-danger';
+        statusTd.textContent = row.error || 'Nepodarilo sa načítať view-source';
+      }
+    } else {
+      statusTd.className = row.valid ? 'text-success' : 'text-danger';
+      statusTd.textContent = row.valid ? 'Ready' : (row.error || 'Invalid');
+    }
+    tr.append(statusTd);
+    frag.append(tr);
+  }
+  tbody.replaceChildren(frag);
+  $('account-import-preview').hidden = !rows.length;
+}
+
+async function refreshAccountImportPreview() {
+  const token = ++accountImportPreviewId;
+  const text = $('account-import-text').value;
+  $('account-import-error').hidden = true;
+  if (!text.trim()) {
+    $('account-import-rows').replaceChildren();
+    $('account-import-preview').hidden = true;
+    $('account-import-status').textContent = 'Paste accounts to preview them.';
+    $('account-import-save').disabled = true;
+    return;
+  }
+  try {
+    const preview = await api.automationPreviewImport(text);
+    if (token !== accountImportPreviewId) return;
+    renderAccountImportRows(preview.entries ?? [], false);
+    const { total, valid, invalid } = preview.summary ?? { total: 0, valid: 0, invalid: 0 };
+    $('account-import-status').textContent = valid
+      ? `Ready to import ${valid} account${valid === 1 ? '' : 's'}${invalid ? ` (${invalid} invalid skipped)` : ''}.`
+      : `No valid accounts found (${total} line${total === 1 ? '' : 's'} checked).`;
+    $('account-import-save').disabled = valid === 0;
+  } catch (error) {
+    if (token !== accountImportPreviewId) return;
+    $('account-import-error').textContent = error.message;
+    $('account-import-error').hidden = false;
+    $('account-import-save').disabled = true;
+  }
+}
+
+function openAccountImportDialog() {
+  $('account-import-form').reset();
+  $('account-import-duplicates').checked = true;
+  $('account-import-rows').replaceChildren();
+  $('account-import-preview').hidden = true;
+  $('account-import-error').hidden = true;
+  $('account-import-status').textContent = 'Paste accounts to preview them.';
+  $('account-import-save').disabled = true;
+  $('account-import-save').replaceChildren(icon('plus'), document.createTextNode(' Import accounts'));
+  $('account-import').showModal();
+  $('account-import-text').focus();
+}
+
+for (const id of ['import-automation-accounts', 'automation-toolbar-import']) {
+  $(id).addEventListener('click', () => openAccountImportDialog());
+}
+for (const id of ['account-import-dismiss', 'account-import-cancel']) {
+  $(id).addEventListener('click', () => $('account-import').close());
+}
+$('account-import-text').addEventListener('input', () => {
+  clearTimeout(accountImportTimer);
+  accountImportTimer = setTimeout(() => { void refreshAccountImportPreview(); }, 120);
+});
+$('account-import-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const saveBtn = $('account-import-save');
+  if (saveBtn.disabled) return;
+  const text = $('account-import-text').value;
+  const skipDuplicates = $('account-import-duplicates').checked;
+  saveBtn.disabled = true;
+  saveBtn.replaceChildren(icon('sparkles'), document.createTextNode(' Importing…'));
+  $('account-import-error').hidden = true;
+  $('account-import-status').textContent = 'Importing accounts and assigning US bios…';
+  try {
+    const report = await api.automationImportAccounts({ text, fetchSource: false, skipDuplicates });
+    await refresh();
+    renderAutomation(true);
+    const parts = [`Imported ${report.importedCount} account${report.importedCount === 1 ? '' : 's'}`];
+    if (report.skippedDuplicates) parts.push(`${report.skippedDuplicates} duplicate${report.skippedDuplicates === 1 ? '' : 's'} skipped`);
+    if (report.invalidCount) parts.push(`${report.invalidCount} invalid skipped`);
+    const summaryText = parts.join(' · ');
+    $('account-import').close();
+    notify(summaryText);
+  } catch (error) {
+    $('account-import-error').textContent = error.message;
+    $('account-import-error').hidden = false;
+    notify(error.message, true);
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.replaceChildren(icon('plus'), document.createTextNode(' Import accounts'));
+  }
+});
+$('automation-search').addEventListener('input', () => renderAutomation(true));
+$('automation-start').addEventListener('click', async () => {
+  const startBtn = $('automation-start');
+  if (startBtn.disabled) return;
+  startBtn.disabled = true;
+  try {
+    const state = await api.automationStartCamoufox();
+    workspace.camoufox = state;
+    renderAutomation(true);
+    notify(state.alreadyRunning ? 'Camoufox is already running this task' : `Camoufox opened #${state.activeSequenceNumber ?? 1}`);
+  } catch (error) {
+    notify(error.message, true);
+    await refresh();
+  }
+});
+$('automation-camoufox-pause').addEventListener('click', async () => {
+  const pauseBtn = $('automation-camoufox-pause');
+  const shouldResume = Boolean(workspace.camoufox?.paused || workspace.camoufox?.needsAttention);
+  pauseBtn.disabled = true;
+  try {
+    workspace.camoufox = shouldResume ? await api.automationResume() : await api.automationPause();
+    renderAutomation(true);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    pauseBtn.disabled = false;
+  }
+});
+$('automation-camoufox-fill').addEventListener('click', async () => {
+  const fillBtn = $('automation-camoufox-fill');
+  fillBtn.disabled = true;
+  try {
+    workspace.camoufox = await api.automationFillNow();
+    renderAutomation(true);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    fillBtn.disabled = false;
+  }
+});
+$('automation-camoufox-submit').addEventListener('click', async () => {
+  const btn = $('automation-camoufox-submit');
+  btn.disabled = true;
+  try {
+    workspace.camoufox = await api.automationCheckSubmit();
+    renderAutomation(true);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('automation-camoufox-eval').addEventListener('click', async () => {
+  const btn = $('automation-camoufox-eval');
+  btn.disabled = true;
+  try {
+    workspace.camoufox = await api.automationEvaluatePage();
+    renderAutomation(true);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('automation-camoufox-stop').addEventListener('click', async () => {
+  const stopBtn = $('automation-camoufox-stop');
+  stopBtn.disabled = true;
+  try {
+    workspace.camoufox = await api.automationStopCamoufox();
+    renderAutomation(true);
+    notify('Camoufox stopped');
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    stopBtn.disabled = false;
+  }
+});
+
+function renderSettings(force = false) {
+  const ai = workspace.aiSettings ?? {enabled: true, provider: 'builtin', model: 'gemini-2.5-flash', hasApiKey: false};
+  const backupSummary = $('settings-backup-summary');
+  if (backupSummary) {
+    const pCount = (workspace.profiles ?? []).length;
+    const cCount = (workspace.automationConfigs ?? []).length;
+    backupSummary.textContent = `${pCount} profile${pCount === 1 ? '' : 's'} · ${cCount} config${cCount === 1 ? '' : 's'}`;
+  }
+  const badge = $('settings-gemini-badge');
+  const activeGemini = ai.provider === 'gemini' && ai.hasApiKey && ai.enabled !== false;
+  badge.className = 'automation-status-pill ' + (activeGemini ? 'saved' : 'draft');
+  badge.textContent = activeGemini
+    ? `Gemini active · ${ai.model || 'gemini-2.5-flash'}`
+    : ai.hasApiKey
+      ? 'Saved · disabled'
+      : 'API key not set (using built-in fallback)';
+
+  const form = $('settings-ai-form');
+  if (!force && document.activeElement && form.contains(document.activeElement)) return;
+
+  $('settings-ai-enabled').checked = ai.enabled !== false;
+  $('settings-gemini-model').value = ai.provider === 'gemini' && ai.model ? ai.model : 'gemini-2.5-flash';
+  const keyInput = $('settings-gemini-key');
+  keyInput.type = 'password';
+  keyInput.value = '';
+  keyInput.placeholder = ai.hasApiKey ? 'Saved Gemini API key (leave blank to keep)' : 'Enter Gemini API key (AIza…)';
+  $('settings-gemini-toggle').firstElementChild.className = 'ti ti-eye';
+  $('settings-gemini-clear').checked = false;
+  $('settings-gemini-clear-wrap').hidden = !ai.hasApiKey;
+}
+
+function readSettingsAiForm() {
+  const clearApiKey = $('settings-gemini-clear').checked;
+  const typedKey = $('settings-gemini-key').value.trim();
+  const hasKey = Boolean(typedKey) || (Boolean(workspace.aiSettings?.hasApiKey) && !clearApiKey);
+  return {
+    enabled: $('settings-ai-enabled').checked,
+    provider: hasKey ? 'gemini' : 'builtin',
+    model: $('settings-gemini-model').value.trim() || 'gemini-2.5-flash',
+    apiKey: typedKey,
+    clearApiKey
+  };
+}
+
+$('settings-gemini-toggle').addEventListener('click', () => {
+  const input = $('settings-gemini-key');
+  const reveal = input.type === 'password';
+  input.type = reveal ? 'text' : 'password';
+  $('settings-gemini-toggle').firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
+  $('settings-gemini-toggle').title = reveal ? 'Hide API key' : 'Show API key';
+  $('settings-gemini-toggle').setAttribute('aria-label', $('settings-gemini-toggle').title);
+});
+
+$('settings-ai-test').addEventListener('click', async () => {
+  const btn = $('settings-ai-test');
+  const feedback = $('settings-ai-feedback');
+  btn.disabled = true;
+  feedback.hidden = true;
+  try {
+    const payload = {
+      ...readSettingsAiForm(),
+      provider: 'gemini',
+      useOverrides: true
+    };
+    const res = await api.settingsAiTest(payload);
+    feedback.className = 'ssh-config-feedback ok';
+    feedback.textContent = `Gemini connected (${res.model}) in ${res.duration} ms · Sample: ${JSON.stringify(res.sample)}`;
+    feedback.hidden = false;
+  } catch (error) {
+    feedback.className = 'ssh-config-feedback err';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('settings-ai-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const btn = $('settings-ai-save');
+  const feedback = $('settings-ai-feedback');
+  btn.disabled = true;
+  feedback.hidden = true;
+  try {
+    workspace.aiSettings = await api.settingsAiSave(readSettingsAiForm());
+    renderSettings(true);
+    feedback.className = 'ssh-config-feedback ok';
+    feedback.textContent = workspace.aiSettings.hasApiKey
+      ? `Gemini settings saved (${workspace.aiSettings.model}).`
+      : 'Settings saved (built-in fallback active until a Gemini API key is entered).';
+    feedback.hidden = false;
+    notify('Settings saved');
+  } catch (error) {
+    feedback.className = 'ssh-config-feedback err';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('settings-backup-pass-toggle').addEventListener('click', () => {
+  const input = $('settings-backup-passphrase');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  $('settings-backup-pass-toggle').replaceChildren(icon(show ? 'eye-off' : 'eye'));
+  $('settings-backup-pass-toggle').title = show ? 'Hide passphrase' : 'Show passphrase';
+});
+
+$('settings-backup-export').addEventListener('click', async () => {
+  const btn = $('settings-backup-export');
+  const feedback = $('settings-backup-feedback');
+  btn.disabled = true;
+  feedback.hidden = true;
+  try {
+    const passphrase = $('settings-backup-passphrase').value;
+    const res = await api.workspaceExportBackup({ passphrase });
+    if (res?.canceled) return;
+    const c = res.counts ?? {};
+    const encLabel = res.encrypted ? 'encrypted (AES-256-GCM)' : 'portable JSON';
+    const msg = `Exported ${c.profiles ?? 0} profiles, ${c.automationConfigs ?? 0} automation configs, ${c.sshConfigs ?? 0} SSH configs & ${c.sshPresets ?? 0} presets (${encLabel}) → ${res.filePath}`;
+    feedback.className = 'ssh-config-feedback ok';
+    feedback.textContent = msg;
+    feedback.hidden = false;
+    notify('Workspace backup exported');
+  } catch (error) {
+    feedback.className = 'ssh-config-feedback err';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('settings-backup-import').addEventListener('click', async () => {
+  const btn = $('settings-backup-import');
+  const feedback = $('settings-backup-feedback');
+  btn.disabled = true;
+  feedback.hidden = true;
+  try {
+    const passphrase = $('settings-backup-passphrase').value;
+    const mode = $('settings-backup-mode').value;
+    const res = await api.workspaceImportBackup({ passphrase, mode });
+    if (res?.canceled) return;
+    automationDrafts = [];
+    automationEdits.clear();
+    await refresh();
+    renderSettings(true);
+    const msg = `Imported (${res.mode}) ${res.profiles ?? 0} profiles, ${res.automationConfigs ?? 0} automation configs, ${res.sshConfigs ?? 0} SSH configs & ${res.sshPresets ?? 0} presets${res.aiRestored ? ' + AI settings' : ''}.`;
+    feedback.className = 'ssh-config-feedback ok';
+    feedback.textContent = msg;
+    feedback.hidden = false;
+    notify('Workspace backup imported');
+  } catch (error) {
+    feedback.className = 'ssh-config-feedback err';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 refresh();

@@ -1,0 +1,1953 @@
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { randomInt } = require('node:crypto');
+const { inferFieldRole } = require('./automation.cjs');
+
+const AI_PROVIDERS = ['builtin', 'ollama', 'lmstudio', 'openai', 'gemini'];
+
+const PROVIDER_DEFAULTS = {
+  builtin: { baseUrl: '', model: 'local-smart-v1' },
+  ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.2' },
+  lmstudio: { baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model' },
+  openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' }
+};
+
+function validateAiSettings(input = {}) {
+  const provider = typeof input.provider === 'string' ? input.provider.trim().toLowerCase() : 'builtin';
+  if (!AI_PROVIDERS.includes(provider)) {
+    throw Error('Choose a supported AI provider.');
+  }
+  const defaults = PROVIDER_DEFAULTS[provider];
+  const baseUrlRaw = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+  const baseUrl = provider === 'builtin' ? '' : (baseUrlRaw || defaults.baseUrl);
+  if (baseUrl) {
+    const parsed = URL.parse(baseUrl);
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || baseUrl.length > 512) {
+      throw Error('Enter a valid HTTP or HTTPS API endpoint URL.');
+    }
+  }
+  const modelRaw = typeof input.model === 'string' ? input.model.trim() : '';
+  const model = (modelRaw || defaults.model).slice(0, 128);
+  const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+  if (apiKey.length > 2048) {
+    throw Error('API key is too long.');
+  }
+  return {
+    enabled: input.enabled !== false,
+    provider,
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    model,
+    apiKey,
+    clearApiKey: Boolean(input.clearApiKey)
+  };
+}
+
+function publicAiSettings(saved = {}) {
+  const provider = AI_PROVIDERS.includes(saved.provider) ? saved.provider : 'builtin';
+  const defaults = PROVIDER_DEFAULTS[provider];
+  return {
+    enabled: saved.enabled !== false,
+    provider,
+    baseUrl: typeof saved.baseUrl === 'string' && saved.baseUrl ? saved.baseUrl : defaults.baseUrl,
+    model: typeof saved.model === 'string' && saved.model ? saved.model : defaults.model,
+    hasApiKey: Boolean(saved.secret),
+    updatedAt: saved.updatedAt ?? null
+  };
+}
+
+class AiSettingsStore {
+  constructor(root, crypto) {
+    this.file = path.join(root, 'automation-ai.json');
+    this.crypto = crypto;
+    this.writes = Promise.resolve();
+  }
+
+  async readRaw() {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (error) {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    }
+  }
+
+  async getPublic() {
+    await this.writes;
+    return publicAiSettings(await this.readRaw());
+  }
+
+  async getRuntime(overrides = null) {
+    await this.writes;
+    const saved = await this.readRaw();
+    if (overrides) {
+      const validated = validateAiSettings(overrides);
+      let apiKey = validated.apiKey;
+      if (!apiKey && !validated.clearApiKey && saved.secret) {
+        apiKey = await this.crypto.decrypt(Buffer.from(saved.secret, 'base64'));
+      }
+      return {
+        enabled: validated.enabled,
+        provider: validated.provider,
+        baseUrl: validated.baseUrl,
+        model: validated.model,
+        apiKey: apiKey || ''
+      };
+    }
+    const pub = publicAiSettings(saved);
+    const apiKey = saved.secret ? await this.crypto.decrypt(Buffer.from(saved.secret, 'base64')) : '';
+    return {
+      enabled: pub.enabled,
+      provider: pub.provider,
+      baseUrl: pub.baseUrl,
+      model: pub.model,
+      apiKey: apiKey || ''
+    };
+  }
+
+  save(input) {
+    const task = this.writes.then(async () => {
+      const saved = await this.readRaw();
+      const validated = validateAiSettings(input);
+      const secret = validated.apiKey
+        ? (await this.crypto.encrypt(validated.apiKey)).toString('base64')
+        : (validated.clearApiKey ? undefined : saved.secret);
+      const next = {
+        enabled: validated.enabled,
+        provider: validated.provider,
+        baseUrl: validated.baseUrl,
+        model: validated.model,
+        secret,
+        updatedAt: new Date().toISOString()
+      };
+      await fs.mkdir(path.dirname(this.file), { recursive: true });
+      const tmp = this.file + '.tmp';
+      await fs.writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      await fs.rename(tmp, this.file);
+      return publicAiSettings(next);
+    });
+    this.writes = task.catch(() => {});
+    return task;
+  }
+}
+
+// --- Built-in geographically coherent smart field generator ---
+
+const GEO_PROFILES = [
+  {
+    match: /new\s*york|\bnyc\b|america\/new_york/i,
+    city: 'New York', state: 'New York', stateCode: 'NY', zip: '10001', country: 'United States', countryCode: 'US',
+    street: '350 5th Ave, Apt 4B', phone: '+12125550148'
+  },
+  {
+    match: /los\s*angeles|\bla\b|california|america\/los_angeles/i,
+    city: 'Los Angeles', state: 'California', stateCode: 'CA', zip: '90012', country: 'United States', countryCode: 'US',
+    street: '412 S Spring St, Suite 210', phone: '+12135550192'
+  },
+  {
+    match: /chicago|illinois|america\/chicago/i,
+    city: 'Chicago', state: 'Illinois', stateCode: 'IL', zip: '60601', country: 'United States', countryCode: 'US',
+    street: '200 E Randolph St, Apt 12', phone: '+13125550164'
+  },
+  {
+    match: /denver|colorado|america\/denver/i,
+    city: 'Denver', state: 'Colorado', stateCode: 'CO', zip: '80202', country: 'United States', countryCode: 'US',
+    street: '1600 Blake St, Unit 304', phone: '+13035550135'
+  },
+  {
+    match: /toronto|canada|america\/toronto/i,
+    city: 'Toronto', state: 'Ontario', stateCode: 'ON', zip: 'M5V 2T6', country: 'Canada', countryCode: 'CA',
+    street: '290 Bremner Blvd, Apt 8', phone: '+14165550173'
+  },
+  {
+    match: /bratislava|slovak|europe\/bratislava|\bsk\b/i,
+    city: 'Bratislava', state: 'Bratislavsky kraj', stateCode: 'BL', zip: '811 01', country: 'Slovakia', countryCode: 'SK',
+    street: 'Obchodna 42', phone: '+421905551234'
+  },
+  {
+    match: /prague|praha|czech|europe\/prague|\bcz\b/i,
+    city: 'Prague', state: 'Prague', stateCode: 'PR', zip: '110 00', country: 'Czech Republic', countryCode: 'CZ',
+    street: 'Vodickova 28', phone: '+420602551234'
+  },
+  {
+    match: /vienna|wien|austria|europe\/vienna|\bat\b/i,
+    city: 'Vienna', state: 'Vienna', stateCode: 'W', zip: '1010', country: 'Austria', countryCode: 'AT',
+    street: 'Karntner Strasse 19', phone: '+436605512345'
+  },
+  {
+    match: /berlin|germany|deutsch|europe\/berlin|\bde\b/i,
+    city: 'Berlin', state: 'Berlin', stateCode: 'BE', zip: '10115', country: 'Germany', countryCode: 'DE',
+    street: 'Torstrasse 114', phone: '+491515551234'
+  },
+  {
+    match: /warsaw|warszawa|poland|europe\/warsaw|\bpl\b/i,
+    city: 'Warsaw', state: 'Masovia', stateCode: 'MZ', zip: '00-001', country: 'Poland', countryCode: 'PL',
+    street: 'Marszalkowska 84', phone: '+48501551234'
+  },
+  {
+    match: /london|\buk\b|united\s*kingdom|britain|europe\/london|\bgb\b/i,
+    city: 'London', state: 'Greater London', stateCode: 'LDN', zip: 'SW1A 1AA', country: 'United Kingdom', countryCode: 'GB',
+    street: '24 Baker Street, Flat 3', phone: '+447700900412'
+  },
+  {
+    match: /paris|france|europe\/paris|\bfr\b/i,
+    city: 'Paris', state: 'Ile-de-France', stateCode: 'IDF', zip: '75001', country: 'France', countryCode: 'FR',
+    street: '18 Rue de Rivoli', phone: '+33612345678'
+  },
+  {
+    match: /amsterdam|netherlands|europe\/amsterdam|\bnl\b/i,
+    city: 'Amsterdam', state: 'North Holland', stateCode: 'NH', zip: '1012 JS', country: 'Netherlands', countryCode: 'NL',
+    street: 'Damrak 45', phone: '+31612345678'
+  },
+  {
+    match: /madrid|spain|europe\/madrid|\bes\b/i,
+    city: 'Madrid', state: 'Madrid', stateCode: 'MD', zip: '28001', country: 'Spain', countryCode: 'ES',
+    street: 'Calle de Serrano 32', phone: '+34612345678'
+  },
+  {
+    match: /rome|roma|italy|europe\/rome|\bit\b/i,
+    city: 'Rome', state: 'Lazio', stateCode: 'RM', zip: '00184', country: 'Italy', countryCode: 'IT',
+    street: 'Via Nazionale 54', phone: '+393471234567'
+  },
+  {
+    match: /zurich|switzerland|europe\/zurich|\bch\b/i,
+    city: 'Zurich', state: 'Zurich', stateCode: 'ZH', zip: '8001', country: 'Switzerland', countryCode: 'CH',
+    street: 'Bahnhofstrasse 41', phone: '+41791234567'
+  },
+  {
+    match: /tokyo|japan|asia\/tokyo|\bjp\b/i,
+    city: 'Tokyo', state: 'Tokyo', stateCode: '13', zip: '100-0001', country: 'Japan', countryCode: 'JP',
+    street: '1-1 Chiyoda', phone: '+819012345678'
+  },
+  {
+    match: /sydney|australia|australia\/sydney|\bau\b/i,
+    city: 'Sydney', state: 'New South Wales', stateCode: 'NSW', zip: '2000', country: 'Australia', countryCode: 'AU',
+    street: '120 George St', phone: '+61412345678'
+  }
+];
+
+const DEFAULT_GEO = GEO_PROFILES[0];
+
+const FIRST_NAMES = ['Alex', 'Daniel', 'Lucas', 'Martin', 'Oliver', 'Hannah', 'Claire', 'Nora', 'Liam', 'Emma'];
+const LAST_NAMES = ['Miller', 'Novak', 'Carter', 'Brooks', 'Keller', 'Varga', 'Parker', 'Reed', 'Bennett', 'Hayes'];
+
+function stableHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+function inferGeoProfile(config) {
+  const hint = [config.location, config.timezone].filter(Boolean).join(' ');
+  const found = GEO_PROFILES.find(profile => profile.match.test(hint));
+  if (found) return { ...found };
+
+  // If user typed a custom city like "Austin, TX" or "Kosice, Slovakia", extract city cleanly
+  const customParts = String(config.location || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (customParts.length) {
+    return {
+      ...DEFAULT_GEO,
+      city: customParts[0],
+      state: customParts[1] || DEFAULT_GEO.state,
+      country: customParts[customParts.length - 1] || DEFAULT_GEO.country
+    };
+  }
+  return { ...DEFAULT_GEO };
+}
+
+function inferNameParts(config) {
+  const seed = stableHash((config.username || config.primaryEmail || 'user').toLowerCase());
+  const rawTokens = String(config.username || '')
+    .replace(/[0-9]+/g, ' ')
+    .split(/[^a-zA-Z]+/)
+    .map(t => t.trim())
+    .filter(t => t.length >= 3 && t.length <= 16);
+
+  const cap = s => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  const first = rawTokens[0] ? cap(rawTokens[0]) : FIRST_NAMES[seed % FIRST_NAMES.length];
+  const last = rawTokens[1] ? cap(rawTokens[1]) : LAST_NAMES[(seed >> 3) % LAST_NAMES.length];
+  return { first, last, full: `${first} ${last}` };
+}
+
+const MONTH_NAMES = [
+  ['january', 'jan', 'januar'],
+  ['february', 'feb', 'februar'],
+  ['march', 'mar', 'marec'],
+  ['april', 'apr', 'april'],
+  ['may', 'maj'],
+  ['june', 'jun'],
+  ['july', 'jul'],
+  ['august', 'aug'],
+  ['september', 'sep', 'sept'],
+  ['october', 'oct', 'oktober', 'okt'],
+  ['november', 'nov'],
+  ['december', 'dec']
+];
+
+function matchSelectOption(options, candidates) {
+  if (!Array.isArray(options) || !options.length) return null;
+  const usable = options.filter(opt => !opt.disabled && (opt.value !== '' || opt.label !== ''));
+  const normalizedCandidates = candidates
+    .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
+    .map(v => String(v).trim().toLowerCase());
+
+  for (const cand of normalizedCandidates) {
+    const exactVal = usable.find(opt => String(opt.value ?? '').trim().toLowerCase() === cand);
+    if (exactVal) return exactVal.value;
+    const exactLabel = usable.find(opt => String(opt.label ?? '').trim().toLowerCase() === cand);
+    if (exactLabel) return exactLabel.value;
+  }
+  for (const cand of normalizedCandidates) {
+    if (cand.length < 2) continue;
+    const partial = usable.find(opt =>
+      String(opt.label ?? '').toLowerCase().includes(cand) ||
+      String(opt.value ?? '').toLowerCase().includes(cand)
+    );
+    if (partial) return partial.value;
+  }
+  return null;
+}
+
+function isCaptchaLike(field) {
+  const signal = [field.name, field.id, field.label, field.description, field.placeholder, field.autocomplete].filter(Boolean).join(' ').toLowerCase();
+  return false;
+}
+
+
+function classifyDetailedSubRole(field) {
+  const signal = [field.name, field.id, field.label, field.description, field.placeholder, field.autocomplete].filter(Boolean).join(' ').toLowerCase();
+  if (isCaptchaLike(field)) return 'captcha';
+  if (/(zip|postal|postcode|psc|plz)/i.test(signal)) return 'zip';
+  if (/(street|address[\s_-]?1|addr1|address[\s_-]?line|ulic|street[\s_-]?address|mailing\s*address)/i.test(signal)) return 'street';
+  if (/(address[\s_-]?2|addr2|\bapt\b|\bapartment\b|\bsuite\b|\bunit\b|building\s*(name|num|no|#))/i.test(signal)) return 'address2';
+  if (/(city|town|mesto|locality|address-level2)/i.test(signal)) return 'city';
+  if (/(state|province|region|county|address-level1|kraj)/i.test(signal)) return 'state';
+  if (/(country|nation|krajin)/i.test(signal)) return 'country';
+  if (/(where\s*(do\s*)?you\s*live|your\s*location|hometown|residence)/i.test(signal)) return 'location';
+  if (/(company|organization|org|employer|business\s*name|firma)/i.test(signal)) return 'company';
+  if (/(occupation|job|profession|trade|career|what\s*do\s*you\s*do|zamestn)/i.test(signal)) return 'occupation';
+  if (/(website|homepage|home[\s_-]?page|portfolio|blog)/i.test(signal)) return 'website';
+  if (/(how\s*did\s*you\s*(hear|find)|where\s*did\s*you\s*(hear|find)|referred\s*by|referral|referrer)/i.test(signal)) return 'referral_source';
+  if (/(experience|skill\s*level|years\s*in|background|how\s*long)/i.test(signal)) return 'experience';
+  if (/(why\s*(are\s*you|do\s*you|join)|reason\s*for\s*join|what\s*brings\s*you|goals)/i.test(signal)) return 'reason';
+  if (/(hobb|interest|favorite|model|aircraft|plane|car|sport|topic|equipment|tools|gear|projects|specialt)/i.test(signal)) return 'interests';
+  if (/(bio|about\s*(me|you|yourself)|tell\s*us\s*about|description|intro|signature|profile\s*text)/i.test(signal)) return 'bio';
+  if (/(real\s*name|full\s*name|your\s*name|display\s*name)/i.test(signal)) return 'full_name';
+  if (/(gender|sex|pohlav)/i.test(signal)) return 'gender';
+  if (/(^|[\s_-])age([\s_-]|$)|how\s*old/i.test(signal)) return 'age';
+  if (/(language|lang|jazyk)/i.test(signal)) return 'language';
+  if (/(security\s*answer|secret\s*answer|hint\s*answer|maiden\s*name|pet\s*name|favorite\s*color|first\s*school)/i.test(signal)) return 'security_answer';
+  if (/(invite\s*code|promo\s*code|coupon|voucher)/i.test(signal)) return 'skip_optional';
+  return field.role || inferFieldRole(field);
+}
+
+function fitTextLength(text, minLength = 0, maxLength = 0, fallbackPadding = ' member') {
+  let out = String(text ?? '');
+  if (minLength > 0 && out.length < minLength) {
+    while (out.length < minLength) out += fallbackPadding;
+  }
+  if (maxLength > 0 && out.length > maxLength) {
+    out = out.slice(0, maxLength).trimEnd();
+  }
+  return out;
+}
+
+function computeAgeFromDob(dob) {
+  if (!dob?.year) return 28;
+  const now = new Date();
+  let age = now.getFullYear() - Number(dob.year);
+  if (dob.month && (now.getMonth() + 1) < Number(dob.month)) age--;
+  return Math.max(18, Math.min(85, age));
+}
+
+function generateBuiltinValue(field, config) {
+  const geo = inferGeoProfile(config);
+  const names = inferNameParts(config);
+  const subRole = classifyDetailedSubRole(field);
+  const shouldInvent = Boolean(field.required || field.inRequiredSection);
+
+  if (subRole === 'captcha') return null;
+  if (subRole === 'skip_optional' && !shouldInvent) return null;
+
+  if (field.tag === 'select') {
+    const options = field.options ?? [];
+    if (subRole === 'country') {
+      return matchSelectOption(options, [geo.countryCode, geo.country]) ?? pickFirstRealOption(options);
+    }
+    if (subRole === 'state') {
+      return matchSelectOption(options, [geo.stateCode, geo.state]) ?? pickFirstRealOption(options);
+    }
+    if (subRole === 'timezone' && config.timezone) {
+      return matchSelectOption(options, timezoneSelectCandidates(config.timezone)) ?? pickFirstRealOption(options);
+    }
+    if (subRole === 'gender') {
+      return matchSelectOption(options, ['prefer not to say', 'other', 'male', 'm']) ?? pickFirstRealOption(options);
+    }
+    if (subRole === 'language') {
+      return matchSelectOption(options, ['english', 'en', 'en-us']) ?? pickFirstRealOption(options);
+    }
+    if (shouldInvent || field.hasEmptySelection !== false) {
+      return pickFirstRealOption(options);
+    }
+    return null;
+  }
+
+  if (field.type === 'radio') {
+    return true;
+  }
+
+  if (field.type === 'checkbox') {
+    if (field.role === 'tos_consent' || shouldInvent) return true;
+    return null;
+  }
+
+  if (field.type === 'number') {
+    const min = Number.isFinite(Number(field.min)) && field.min !== '' && field.min !== null ? Number(field.min) : null;
+    const max = Number.isFinite(Number(field.max)) && field.max !== '' && field.max !== null ? Number(field.max) : null;
+    let num = subRole === 'age' ? computeAgeFromDob(config.dob) : (subRole === 'zip' ? Number(String(geo.zip).replace(/\D/g, '')) || 10001 : 25);
+    if (min !== null && num < min) num = min;
+    if (max !== null && num > max) num = max;
+    return String(Math.round(num));
+  }
+
+  if (field.type === 'url') {
+    return 'https://example.com';
+  }
+
+  if (field.type === 'date') {
+    if (config.dob?.year && config.dob?.month && config.dob?.day) {
+      return `${config.dob.year}-${String(config.dob.month).padStart(2, '0')}-${String(config.dob.day).padStart(2, '0')}`;
+    }
+    return '1996-06-14';
+  }
+
+  if (field.type === 'email') {
+    return config.secondaryEmail || config.primaryEmail || null;
+  }
+
+  if (field.type === 'tel') {
+    return fitTextLength(geo.phone, field.minLength, field.maxLength, '0');
+  }
+
+  const signal = [field.name, field.id, field.label, field.description, field.placeholder].filter(Boolean).join(' ').toLowerCase();
+  const minLen = field.minLength || 0;
+  const maxLen = field.maxLength || 0;
+
+  let value = null;
+  switch (subRole) {
+    case 'zip': value = geo.zip; break;
+    case 'city': value = geo.city; break;
+    case 'state': value = geo.state; break;
+    case 'country': value = geo.country; break;
+    case 'street': value = geo.street; break;
+    case 'address2': value = 'Apt 4B'; break;
+    case 'location': value = config.location || `${geo.city}, ${geo.country}`; break;
+    case 'timezone': value = config.timezone || 'UTC'; break;
+    case 'first_name': value = names.first; break;
+    case 'last_name': value = names.last; break;
+    case 'full_name': value = names.full; break;
+    case 'phone': value = geo.phone; break;
+    case 'company': value = 'Independent'; break;
+    case 'occupation': value = 'Specialist'; break;
+    case 'website': value = 'https://example.com'; break;
+    case 'referral_source': value = 'Google search'; break;
+    case 'experience': value = 'A few years of hands-on experience'; break;
+    case 'reason': value = 'Joining discussions and learning from the community'; break;
+    case 'interests': value = 'General topics and learning new skills'; break;
+    case 'bio': value = 'Glad to join the community and learn from other members.'; break;
+    case 'gender': value = 'Other'; break;
+    case 'age': value = String(computeAgeFromDob(config.dob)); break;
+    case 'dob_year': value = String(config.dob?.year || 1994); break;
+    case 'dob_month': value = String(config.dob?.month || 6).padStart(2, '0'); break;
+    case 'dob_day': value = String(config.dob?.day || 15).padStart(2, '0'); break;
+    case 'dob_full': value = '06/15/1994'; break;
+    case 'language': value = 'English'; break;
+    case 'security_answer': {
+      if (/color/i.test(signal)) value = 'Blue';
+      else if (/pet/i.test(signal)) value = 'Max';
+      else if (/school/i.test(signal)) value = 'Central High';
+      else if (/city|born/i.test(signal)) value = geo.city;
+      else value = 'BlueRiver';
+      break;
+    }
+    default: {
+      // Fill ALL empty visible fields (both required and optional!) with a logical, context-aware answer
+      if (/(how\s*many|number\s*of|count|quantity|\byears\b)/i.test(signal)) {
+        value = '3';
+      } else if (/(yes\s*or\s*no|^\s*(do\s*you|have\s*you|are\s*you))/i.test(signal)) {
+        value = 'Yes';
+      } else if (/(when|year|since)/i.test(signal)) {
+        value = '2021';
+      } else if (/(where|from|area|district|neighborhood)/i.test(signal)) {
+        value = config.location || geo.city;
+      } else if (/(name|call\s*you|nick)/i.test(signal)) {
+        value = names.first;
+      } else if (/(code|pin|id\b)/i.test(signal)) {
+        value = '1042';
+      } else if (/(size|scale|level)/i.test(signal)) {
+        value = 'Medium';
+      } else if (field.tag === 'textarea' || minLen >= 12 || /(why|what|describe|explain|tell|comment|detail)/i.test(signal)) {
+        value = 'Joining discussions and learning from the community';
+      } else {
+        value = 'General interest';
+      }
+      break;
+    }
+  }
+
+  if (value === null || value === '') return null;
+  return fitTextLength(value, minLen, maxLen);
+}
+
+function pickFirstRealOption(options) {
+  const usable = (options ?? []).filter(opt =>
+    !opt.disabled &&
+    String(opt.value ?? '').trim() !== '' &&
+    !/^(-+\s*|select\b|choose\b|please\b|vyber|\(select|\(none\))/i.test(String(opt.label ?? '').trim())
+  );
+  return usable[0]?.value ?? null;
+}
+
+function timezoneSelectCandidates(ianaTimezone) {
+  if (!ianaTimezone) return [];
+  const candidates = [ianaTimezone];
+  const cityPart = ianaTimezone.split('/').pop()?.replace(/_/g, ' ');
+  if (cityPart) candidates.push(cityPart);
+
+  // Add region aliases (e.g. America/Los_Angeles -> Pacific Time)
+  const regionAliases = {
+    'America/New_York': ['Eastern Time', 'US & Canada'],
+    'America/Chicago': ['Central Time'],
+    'America/Denver': ['Mountain Time'],
+    'America/Los_Angeles': ['Pacific Time'],
+    'America/Toronto': ['Eastern Time'],
+    'Europe/London': ['Western Europe Time', 'London', 'GMT'],
+    'Europe/Bratislava': ['Brussels, Copenhagen, Madrid, Paris', 'Central European'],
+    'Europe/Prague': ['Brussels, Copenhagen, Madrid, Paris', 'Central European'],
+    'Europe/Berlin': ['Brussels, Copenhagen, Madrid, Paris', 'Central European'],
+    'Europe/Warsaw': ['Brussels, Copenhagen, Madrid, Paris', 'Central European'],
+    'Europe/Vienna': ['Brussels, Copenhagen, Madrid, Paris', 'Central European'],
+    'Europe/Paris': ['Brussels, Copenhagen, Madrid, Paris', 'Central European']
+  };
+  if (regionAliases[ianaTimezone]) {
+    candidates.push(...regionAliases[ianaTimezone]);
+  }
+
+  // Compute standard (Jan 1) and current GMT offsets for vBulletin-style "(GMT -8:00) ..." options
+  const addOffset = date => {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: ianaTimezone, timeZoneName: 'shortOffset' }).formatToParts(date);
+      const tzPart = parts.find(p => p.type === 'timeZoneName')?.value || '';
+      const m = /GMT([+-])(\d{1,2})(?::(\d{2}))?/.exec(tzPart);
+      if (m) {
+        const sign = m[1];
+        const hours = Number(m[2]);
+        const mins = m[3] || '00';
+        const hStr = String(hours);
+        const hPad = hStr.padStart(2, '0');
+        candidates.push(
+          `GMT ${sign}${hStr}:${mins}`,
+          `GMT${sign}${hStr}:${mins}`,
+          `GMT ${sign}${hPad}:${mins}`,
+          `GMT${sign}${hPad}:${mins}`,
+          `UTC ${sign}${hStr}:${mins}`,
+          `${sign}${hStr}:${mins}`,
+          `${sign}${hStr}`
+        );
+      } else if (tzPart === 'GMT' || tzPart === 'UTC') {
+        candidates.push('GMT', 'UTC', '0:00');
+      }
+    } catch {
+      // ignore invalid timezone
+    }
+  };
+  // Prefer standard (non-DST) offset first because forums like vBulletin list standard GMT offsets
+  addOffset(new Date(Date.UTC(2026, 0, 15)));
+  addOffset(new Date());
+  return [...new Set(candidates)];
+}
+
+function mapKnownFieldFromConfig(field, config) {
+  const role = field.role || inferFieldRole(field);
+  const subRole = classifyDetailedSubRole(field);
+
+  // Never touch captcha or hidden/submit/file fields
+  if (['captcha', 'csrf_token', 'hidden', 'submit'].includes(role) || subRole === 'captcha') {
+    return { skip: true };
+  }
+
+  if (role === 'email' || role === 'confirm_email') {
+    return config.primaryEmail ? { value: config.primaryEmail, source: 'config' } : null;
+  }
+  if (role === 'username') {
+    return config.username ? { value: config.username, source: 'config' } : null;
+  }
+  if (role === 'password' || role === 'confirm_password') {
+    return config.password ? { value: config.password, source: 'config' } : null;
+  }
+  if (role === 'dob_day' && config.dob?.day) {
+    const dayStr = String(config.dob.day);
+    const padded = dayStr.padStart(2, '0');
+    if (field.tag === 'select') {
+      const matched = matchSelectOption(field.options, [dayStr, padded]);
+      return matched !== null ? { value: matched, source: 'config' } : null;
+    }
+    return { value: padded, source: 'config' };
+  }
+  if (role === 'dob_month' && config.dob?.month) {
+    const m = Number(config.dob.month);
+    const mStr = String(m);
+    const padded = mStr.padStart(2, '0');
+    if (field.tag === 'select') {
+      const names = MONTH_NAMES[m - 1] ?? [];
+      const matched = matchSelectOption(field.options, [mStr, padded, ...names]);
+      return matched !== null ? { value: matched, source: 'config' } : null;
+    }
+    return { value: padded, source: 'config' };
+  }
+  if (role === 'dob_year' && config.dob?.year) {
+    const yStr = String(config.dob.year);
+    if (field.tag === 'select') {
+      const matched = matchSelectOption(field.options, [yStr]);
+      return matched !== null ? { value: matched, source: 'config' } : null;
+    }
+    return { value: yStr, source: 'config' };
+  }
+  if (role === 'dob_full' && field.tag !== 'select' && config.dob?.day && config.dob?.month && config.dob?.year) {
+    const y = String(config.dob.year);
+    const m = String(config.dob.month).padStart(2, '0');
+    const d = String(config.dob.day).padStart(2, '0');
+    const formatted = field.type === 'date' ? `${y}-${m}-${d}` : `${m}/${d}/${y}`;
+    return { value: formatted, source: 'config' };
+  }
+  if (role === 'timezone' && config.timezone) {
+    if (field.tag === 'select') {
+      const matched = matchSelectOption(field.options, timezoneSelectCandidates(config.timezone));
+      return matched !== null ? { value: matched, source: 'config' } : null;
+    }
+    return { value: config.timezone, source: 'config' };
+  }
+  // If a generic location input exists (not zip/street/state/country), fill config.location directly
+  if (role === 'location' && subRole === 'location' && config.location && field.tag !== 'select') {
+    return { value: config.location, source: 'config' };
+  }
+  if (role === 'tos_consent' && field.type === 'checkbox') {
+    return { value: true, source: 'config' };
+  }
+  if (role === 'marketing_consent' && field.type === 'checkbox') {
+    return { skip: true };
+  }
+
+  return null;
+}
+
+// --- External LLM / Local LM caller (Ollama, LM Studio, OpenAI, Gemini) ---
+
+function extractJsonObject(text) {
+  const raw = String(text || '').trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
+  const candidate = fenced ? fenced[1].trim() : raw;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) throw Error('AI model did not return a JSON object.');
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
+function buildLlmPrompt(unknownFields, config, pageTitle = '') {
+  // Never include password in LLM prompts!
+  const safeProfile = {
+    username: config.username || '',
+    primaryEmailDomain: config.primaryEmail?.includes('@') ? config.primaryEmail.split('@')[1] : '',
+    dob: config.dob?.year ? `${config.dob.year}-${String(config.dob.month).padStart(2, '0')}-${String(config.dob.day).padStart(2, '0')}` : '',
+    location: config.location || '',
+    timezone: config.timezone || '',
+    targetUrl: config.targetUrl || '',
+    pageTitle: pageTitle || ''
+  };
+  const fieldDescriptors = unknownFields.map(f => ({
+    key: f.key,
+    tag: f.tag,
+    type: f.type,
+    name: f.name,
+    id: f.id,
+    label: f.label,
+    description: f.description || undefined,
+    section: f.sectionTitle || undefined,
+    context: f.rowContext || undefined,
+    placeholder: f.placeholder || undefined,
+    required: f.required,
+    minLength: f.minLength || undefined,
+    maxLength: f.maxLength || undefined,
+    min: f.min || undefined,
+    max: f.max || undefined,
+    options: f.tag === 'select' ? (f.options ?? []).slice(0, 60).map(o => ({ value: o.value, label: o.label })) : undefined
+  }));
+
+  return [
+    'You are a form-filling assistant for any website or forum. Generate a realistic, specific, coherent value for EVERY field listed below based on the page title, URL, user geography, and each field label/description/context.',
+    'Rules:',
+    '1. You MUST include EVERY single field "key" in the output JSON with a non-empty, tailored answer — do NOT omit any key and do NOT return null or empty strings.',
+    '2. Match the geography of the user config location/timezone and the exact topic/context of the page and field.',
+    '3. Respect minLength, maxLength, min, and max constraints on each field.',
+    '4. For <select> fields, return ONLY an exact "value" string from the provided options array.',
+    '5. For checkbox or radio fields, return a boolean (true/false). Leave marketing/promo checkboxes false.',
+    '6. Respond ONLY with a valid JSON object of the form {"fields": {"<exact key>": "<value>"}} and nothing else.',
+    '',
+    'User context (non-secret): ' + JSON.stringify(safeProfile),
+    'Extra fields to fill: ' + JSON.stringify(fieldDescriptors)
+  ].join('\n');
+}
+
+function combineAbortSignals(timeoutMs, externalSignal) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeout;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeout, externalSignal]);
+  }
+  return externalSignal;
+}
+
+async function callLlmProvider(aiSettings, prompt, fetchFn = globalThis.fetch, externalSignal = null) {
+  if (typeof fetchFn !== 'function') throw Error('Fetch API is unavailable.');
+  if (externalSignal?.aborted) throw Error('Aborted');
+  const { provider, baseUrl, model, apiKey } = aiSettings;
+  const signal = combineAbortSignals(15000, externalSignal);
+
+  if (provider === 'gemini') {
+    if (!apiKey) throw Error('Enter a Gemini API key in AI Model settings.');
+    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const response = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.3, responseMimeType: 'application/json' }
+      })
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw Error(`Gemini API returned HTTP ${response.status}${text ? ': ' + text.slice(0, 160) : ''}`);
+    }
+    const data = await response.json();
+    const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text).join('') ?? '';
+    return extractJsonObject(text);
+  }
+
+  // OpenAI-compatible: covers Ollama (/v1/chat/completions), LM Studio, OpenAI, OpenRouter, Groq
+  if (provider === 'openai' && !apiKey) {
+    throw Error('Enter an API key in AI Model settings (or choose Ollama / LM Studio / Built-in).');
+  }
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const endpoint = `${baseUrl}/chat/completions`;
+  const response = await fetchFn(endpoint, {
+    method: 'POST',
+    headers,
+    signal,
+    body: JSON.stringify({
+      model,
+      temperature: 0.3,
+      messages: [
+        { role: 'system', content: 'Respond only with a valid JSON object matching {"fields": {...}}.' },
+        { role: 'user', content: prompt }
+      ]
+    })
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw Error(`AI endpoint returned HTTP ${response.status}${text ? ': ' + text.slice(0, 160) : ''}`);
+  }
+  const data = await response.json();
+  const content = data?.choices?.[0]?.message?.content ?? '';
+  return extractJsonObject(content);
+}
+
+async function testAiConnection(aiSettings, fetchFn = globalThis.fetch) {
+  const started = Date.now();
+  if (aiSettings.provider === 'builtin') {
+    return {
+      ok: true,
+      provider: 'builtin',
+      model: aiSettings.model,
+      sample: { city: 'New York', zip: '10001' },
+      duration: Date.now() - started
+    };
+  }
+  const sampleField = [
+    { key: 'city', tag: 'input', type: 'text', name: 'city', id: 'city', label: 'City', placeholder: 'City', required: true },
+    { key: 'zip', tag: 'input', type: 'text', name: 'zip', id: 'zip', label: 'ZIP Code', placeholder: 'ZIP', required: true }
+  ];
+  const prompt = buildLlmPrompt(sampleField, { location: 'New York', timezone: 'America/New_York', username: 'test_user' });
+  const result = await callLlmProvider(aiSettings, prompt, fetchFn);
+  const fields = result?.fields && typeof result.fields === 'object' ? result.fields : result;
+  return {
+    ok: true,
+    provider: aiSettings.provider,
+    model: aiSettings.model,
+    sample: fields,
+    duration: Date.now() - started
+  };
+}
+
+function resolveCredentialsForMode(config, credentialMode = 'primary') {
+  if (!config || credentialMode !== 'secondary') return config;
+  return {
+    ...config,
+    primaryEmail: config.secondaryEmail || config.primaryEmail,
+    username: config.secondaryUsername || config.username,
+    password: config.secondaryPassword || config.password
+  };
+}
+
+function normalizeLlmFieldsObject(response) {
+  if (!response || typeof response !== 'object') return null;
+  const raw = response.fields ?? response;
+  if (Array.isArray(raw)) {
+    const mapped = Object.create(null);
+    for (const item of raw) {
+      if (item && typeof item === 'object' && item.key !== undefined && item.value !== undefined) {
+        mapped[String(item.key)] = item.value;
+      }
+    }
+    return mapped;
+  }
+  return raw && typeof raw === 'object' ? raw : null;
+}
+
+function lookupLlmFieldValue(llmValues, field) {
+  if (!llmValues || typeof llmValues !== 'object') return { found: false, value: undefined };
+  const unwrap = v => (v && typeof v === 'object' && !Array.isArray(v) && Object.hasOwn(v, 'value') ? v.value : v);
+  const candidates = [field.key, field.name, field.id].filter(Boolean);
+  for (const cand of candidates) {
+    if (Object.hasOwn(llmValues, cand)) {
+      return { found: true, value: unwrap(llmValues[cand]) };
+    }
+  }
+  const lowerMap = new Map(Object.entries(llmValues).map(([k, v]) => [k.toLowerCase(), v]));
+  for (const cand of candidates) {
+    const low = cand.toLowerCase();
+    if (lowerMap.has(low)) {
+      return { found: true, value: unwrap(lowerMap.get(low)) };
+    }
+  }
+  return { found: false, value: undefined };
+}
+
+async function buildFieldFillPlan(liveFields, config, aiSettings = null, { fetchFn, pageTitle = '', passwordsOnly = false, credentialMode = 'primary', signal = null } = {}) {
+  const activeConfig = resolveCredentialsForMode(config, credentialMode);
+  const plan = [];
+  const unknownFields = [];
+  let missingPasswordCount = 0;
+
+  const handledRadioGroups = new Set();
+  for (const rawField of liveFields) {
+    const field = { ...rawField, role: rawField.role || inferFieldRole(rawField) };
+    const isPasswordField = field.type === 'password' || field.role === 'password' || field.role === 'confirm_password';
+    if (passwordsOnly && !isPasswordField) continue;
+
+    if (field.type === 'radio') {
+      const groupKey = field.name || field.key;
+      if (handledRadioGroups.has(groupKey)) continue;
+      if (!isCaptchaLike(field)) {
+        handledRadioGroups.add(groupKey);
+        unknownFields.push(field);
+      }
+      continue;
+    }
+    const mapped = mapKnownFieldFromConfig(field, activeConfig);
+    if (mapped?.skip) continue;
+    if (mapped && mapped.value !== null && mapped.value !== undefined && mapped.value !== '') {
+      plan.push({ key: field.key, field, value: mapped.value, source: 'config' });
+    } else if (isPasswordField) {
+      missingPasswordCount++;
+    } else {
+      // Never ask AI to invent passwords — only unknown non-password fields (city, zip, address, name, etc.)
+      unknownFields.push(field);
+    }
+  }
+
+  let aiProviderUsed = 'builtin';
+  let aiWarning = missingPasswordCount > 0 ? 'Password field skipped (no password saved in config)' : '';
+  const aiEnabled = !passwordsOnly && (aiSettings ? aiSettings.enabled !== false : true);
+
+  if (unknownFields.length && aiEnabled) {
+    let llmValues = null;
+    if (aiSettings && aiSettings.provider && aiSettings.provider !== 'builtin') {
+      try {
+        const prompt = buildLlmPrompt(unknownFields, activeConfig, pageTitle);
+        const response = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
+        const obj = normalizeLlmFieldsObject(response);
+        if (obj) {
+          llmValues = obj;
+          aiProviderUsed = `${aiSettings.provider}:${aiSettings.model}`;
+        }
+      } catch (error) {
+        if (signal?.aborted) {
+          return { plan: [], aiProviderUsed, aiWarning: '', aborted: true };
+        }
+        aiWarning = `AI (${aiSettings.provider}) fallback to built-in: ${error.message}`;
+      }
+    }
+    if (signal?.aborted) {
+      return { plan: [], aiProviderUsed, aiWarning: '', aborted: true };
+    }
+
+    for (const field of unknownFields) {
+      const hit = lookupLlmFieldValue(llmValues, field);
+      let value = hit.found ? hit.value : undefined;
+      let fromLlm = hit.found;
+      if (field.tag === 'select' && value !== undefined && value !== null) {
+        const validMatch = matchSelectOption(field.options, [String(value)]);
+        value = validMatch;
+      }
+      if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) {
+        fromLlm = false;
+        value = generateBuiltinValue(field, activeConfig);
+      }
+      if (value !== undefined && value !== null && (typeof value !== 'string' || value.trim() !== '')) {
+        const trimmed = typeof value === 'string' && field.maxLength > 0 ? value.slice(0, field.maxLength) : value;
+        plan.push({
+          key: field.key,
+          field,
+          value: trimmed,
+          source: fromLlm ? 'ai-llm' : 'ai-local'
+        });
+      }
+    }
+  }
+
+  return { plan, aiProviderUsed, aiWarning };
+}
+
+async function inspectFrameFields(frame, keyPrefix = 'f') {
+  return frame.evaluate(prefix => {
+    // Clear stale fill keys from any earlier pass so selectors never collide in Playwright strict mode
+    document.querySelectorAll('[data-pd-fill-key]').forEach(node => node.removeAttribute('data-pd-fill-key'));
+
+    const isVisible = el => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
+    };
+
+    const isFillableControl = el => {
+      const tag = el.tagName.toLowerCase();
+      const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : tag;
+      if (['hidden', 'submit', 'button', 'reset', 'image', 'file', 'search'].includes(type)) return false;
+      if (el.disabled || el.readOnly) return false;
+      return isVisible(el);
+    };
+
+    // Prefer the actual registration <form> instead of header quick-login or site search forms
+    const forms = Array.from(document.querySelectorAll('form'));
+    let bestForm = null;
+    let bestScore = -Infinity;
+    for (const form of forms) {
+      const controls = Array.from(form.querySelectorAll('input, select, textarea')).filter(isFillableControl);
+      if (!controls.length) continue;
+      const meta = [form.getAttribute('action'), form.id, form.getAttribute('name'), form.className].filter(Boolean).join(' ').toLowerCase();
+      let score = controls.length;
+      if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
+      if (controls.some(c => /(email|confirm|bday|birth|month|year)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
+      if (controls.length >= 4) score += 6;
+      if (/(login|signin|sign-in|search|newsletter)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
+      if (form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
+      if (score > bestScore) {
+        bestScore = score;
+        bestForm = form;
+      }
+    }
+
+    const useRegForm = Boolean(bestForm && bestScore > 0);
+    const root = useRegForm ? bestForm : document;
+    const elements = Array.from(root.querySelectorAll('input, select, textarea')).filter(el => {
+      if (!isFillableControl(el)) return false;
+      if (!useRegForm && el.closest('header, nav, footer, [role="search"]')) return false;
+      return true;
+    });
+
+    const cleanText = node => {
+      if (!node) return '';
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll('input, select, textarea, button, script, style').forEach(n => n.remove());
+      return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    };
+
+    const getLabel = el => {
+      if (el.id) {
+        const forLbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (forLbl) return cleanText(forLbl);
+      }
+      const ariaLabel = el.getAttribute('aria-label');
+      if (ariaLabel) return ariaLabel.trim();
+      const labelledBy = el.getAttribute('aria-labelledby');
+      if (labelledBy) {
+        const text = labelledBy.split(/\s+/).map(id => cleanText(document.getElementById(id))).filter(Boolean).join(' ');
+        if (text) return text;
+      }
+      const wrapping = el.closest('label');
+      if (wrapping) {
+        const text = cleanText(wrapping);
+        if (text) return text;
+      }
+      const prevEl = el.previousElementSibling;
+      if (prevEl && ['LABEL', 'SPAN', 'DIV', 'STRONG', 'B', 'P', 'H4', 'H5'].includes(prevEl.tagName)) {
+        const sibText = cleanText(prevEl);
+        if (sibText && sibText.length <= 120) return sibText;
+      }
+      // Check parent's previous sibling (covers .col-4/.col-8, .rightcol, <dt>/<dd>, <td>/<td>!)
+      const parentPrev = el.parentElement?.previousElementSibling;
+      if (parentPrev && !parentPrev.querySelector('input, select, textarea')) {
+        const pText = cleanText(parentPrev);
+        if (pText && pText.length <= 140) return pText;
+      }
+      const dd = el.closest('dd');
+      if (dd && dd.previousElementSibling && dd.previousElementSibling.tagName === 'DT') {
+        const dtText = cleanText(dd.previousElementSibling);
+        if (dtText && dtText.length <= 140) return dtText;
+      }
+      const cell = el.closest('td, th');
+      if (cell && cell.previousElementSibling) {
+        const prevText = cleanText(cell.previousElementSibling);
+        if (prevText && prevText.length <= 140) return prevText;
+      }
+      const row = el.closest('.blockrow, .form-group, .field, .formRow, .input-row');
+      if (row) {
+        const rowLbl = row.querySelector('label, .label, dt');
+        if (rowLbl && !rowLbl.contains(el)) {
+          const rowText = cleanText(rowLbl);
+          if (rowText && rowText.length <= 140) return rowText;
+        }
+      }
+      const fieldset = el.closest('fieldset');
+      const legend = fieldset?.querySelector(':scope > legend');
+      if (legend) {
+        const legText = cleanText(legend);
+        if (legText && legText.length <= 120) return legText;
+      }
+      return '';
+    };
+
+    const getDescription = el => {
+      const describedBy = el.getAttribute('aria-describedby');
+      if (describedBy) {
+        const text = describedBy.split(/\s+/).map(id => cleanText(document.getElementById(id))).filter(Boolean).join(' ');
+        if (text) return text.slice(0, 180);
+      }
+      const next = el.nextElementSibling;
+      if (next && ['P', 'SMALL', 'SPAN', 'DIV'].includes(next.tagName) && !next.querySelector('input, select, textarea')) {
+        const text = cleanText(next);
+        if (text && text.length <= 180) return text;
+      }
+      const row = el.closest('.blockrow, .form-group, .field, .formRow, td, dd');
+      const desc = row?.querySelector('.description, .help-block, .form-text, .hint, small');
+      if (desc && !desc.contains(el)) {
+        const text = cleanText(desc);
+        if (text && text.length <= 180) return text;
+      }
+      return '';
+    };
+
+    const getSectionTitle = el => {
+      let cur = el.closest('.blockrow, .form-group, .field, tr, dl, fieldset, section') || el.parentElement;
+      for (let depth = 0; depth < 5 && cur; depth++) {
+        let sib = cur.previousElementSibling;
+        for (let back = 0; back < 8 && sib; back++) {
+          if (/^H[1-6]$/.test(sib.tagName) || sib.matches('.blockhead, .sectionhead, .formheader, .section-title, legend, thead, .tcat')) {
+            const text = cleanText(sib);
+            if (text && text.length <= 120) return text;
+          }
+          const heading = sib.querySelector?.('h1, h2, h3, h4, .blockhead, .sectionhead, .tcat');
+          if (heading) {
+            const text = cleanText(heading);
+            if (text && text.length <= 120) return text;
+          }
+          sib = sib.previousElementSibling;
+        }
+        cur = cur.parentElement;
+      }
+      return '';
+    };
+
+    const checkedRadioNames = new Set(
+      elements.filter(el => el.tagName === 'INPUT' && el.type === 'radio' && el.checked && el.name).map(el => el.name)
+    );
+    const results = [];
+    let counter = 0;
+
+    for (const el of elements) {
+      const tag = el.tagName.toLowerCase();
+      const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : tag;
+
+      const currentValue = (tag === 'input' && !['checkbox', 'radio'].includes(type)) || tag === 'textarea'
+        ? String(el.value || '').trim()
+        : '';
+      if (currentValue) continue;
+      if ((type === 'checkbox' || type === 'radio') && el.checked) continue;
+      if (type === 'radio' && el.name && checkedRadioNames.has(el.name)) continue;
+
+      const key = prefix + (++counter);
+      el.setAttribute('data-pd-fill-key', key);
+
+      const options = tag === 'select'
+        ? Array.from(el.options).slice(0, 120).map(opt => ({
+            value: opt.value,
+            label: (opt.textContent || '').trim(),
+            disabled: opt.disabled
+          }))
+        : [];
+      const hasEmptySelection = tag === 'select' && (
+        !String(el.value || '').trim() ||
+        /^(-+\s*|select\b|choose\b|please\b|vyber|\(select|\(none\))/i.test(String(el.selectedOptions?.[0]?.textContent || '').trim())
+      );
+
+      const labelText = getLabel(el).slice(0, 140);
+      const description = getDescription(el);
+      const sectionTitle = getSectionTitle(el);
+      const rowContainer = el.closest('.blockrow, .form-group, .field, .formRow, tr, dl, fieldset');
+      const rowContext = rowContainer ? cleanText(rowContainer).slice(0, 260) : '';
+      const inRequiredSection = /\b(required|mandatory|povinn)/i.test(sectionTitle);
+      const hasRequiredStar = /\*|\(required\)|\brequired\b/i.test(labelText + ' ' + description);
+
+      results.push({
+        key,
+        tag,
+        type,
+        name: el.getAttribute('name') || '',
+        id: el.id || '',
+        label: labelText,
+        description,
+        sectionTitle,
+        rowContext,
+        inRequiredSection,
+        inRegistrationForm: useRegForm,
+        hasEmptySelection,
+        placeholder: (el.getAttribute('placeholder') || '').slice(0, 140),
+        autocomplete: (el.getAttribute('autocomplete') || '').slice(0, 80),
+        required: Boolean(el.required || el.getAttribute('aria-required') === 'true' || hasRequiredStar),
+        minLength: el.minLength > 0 ? el.minLength : 0,
+        maxLength: el.maxLength > 0 ? el.maxLength : 0,
+        min: el.getAttribute('min') ?? '',
+        max: el.getAttribute('max') ?? '',
+        options
+      });
+    }
+    return { pageTitle: document.title || '', fields: results };
+  }, keyPrefix);
+}
+
+async function fillTextControlResilient(locator, value) {
+  const strVal = String(value);
+  let filled = false;
+  try {
+    await locator.fill(strVal, { timeout: 1800 });
+    filled = true;
+  } catch {
+    // Transient layout shift / overlay (e.g. AJAX username check or password strength meter)
+  }
+
+  const readCurrentValue = async () => {
+    if (typeof locator.evaluate !== 'function') return filled ? strVal : '';
+    try {
+      return await locator.evaluate(el => String(el.value ?? ''));
+    } catch {
+      return '';
+    }
+  };
+
+  if (!filled || (strVal && !(await readCurrentValue()))) {
+    try {
+      await locator.fill(strVal, { force: true, timeout: 1200 });
+      filled = true;
+    } catch {
+      // Fall through to native DOM setter fallback
+    }
+  }
+
+  if ((!filled || (strVal && !(await readCurrentValue()))) && typeof locator.evaluate === 'function') {
+    const applied = await locator.evaluate((el, v) => {
+      try {
+        el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        el.focus?.();
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, v);
+        else el.value = v;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        return String(el.value ?? '') === v;
+      } catch {
+        return false;
+      }
+    }, strVal);
+    if (!applied) throw Error('Could not set input value');
+    return;
+  }
+
+  if (!filled) throw Error('Could not fill input');
+}
+
+async function selectOptionResilient(locator, value) {
+  const strVal = String(value);
+  try {
+    await locator.selectOption(strVal, { timeout: 1800 });
+    return;
+  } catch {
+    // Fallback to force or native DOM setter
+  }
+  try {
+    await locator.selectOption(strVal, { force: true, timeout: 1200 });
+    return;
+  } catch {
+    // Fall through to DOM fallback
+  }
+  if (typeof locator.evaluate === 'function') {
+    const applied = await locator.evaluate((el, v) => {
+      try {
+        el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        el.value = v;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        return String(el.value ?? '') === v;
+      } catch {
+        return false;
+      }
+    }, strVal);
+    if (applied) return;
+  }
+  throw Error('Could not select option');
+}
+
+async function checkControlResilient(locator) {
+  try {
+    await locator.check({ timeout: 1800 });
+    return;
+  } catch {
+    // Fallback to force or native DOM setter
+  }
+  try {
+    await locator.check({ force: true, timeout: 1200 });
+    return;
+  } catch {
+    // Fall through to DOM fallback
+  }
+  if (typeof locator.evaluate === 'function') {
+    const applied = await locator.evaluate(el => {
+      try {
+        el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        el.checked = true;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        return Boolean(el.checked);
+      } catch {
+        return false;
+      }
+    });
+    if (applied) return;
+  }
+  throw Error('Could not check control');
+}
+
+async function autofillPage(page, config, aiSettings, deps = {}) {
+  const signal = deps.signal ?? null;
+  if (signal?.aborted) {
+    return { filledCount: 0, configCount: 0, aiCount: 0, aiProviderUsed: '', aiWarning: '', aborted: true };
+  }
+  if (!deps.skipInitialWait && typeof page.waitForSelector === 'function') {
+    await page.waitForSelector('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea', {
+      state: 'visible',
+      timeout: 2500
+    }).catch(() => {});
+  }
+  if (signal?.aborted) {
+    return { filledCount: 0, configCount: 0, aiCount: 0, aiProviderUsed: '', aiWarning: '', aborted: true };
+  }
+  if (!deps.skipInitialWait && typeof page.waitForTimeout === 'function') {
+    await page.waitForTimeout(350).catch(() => {});
+  }
+
+  const hasLiveFrames = typeof page.frames === 'function';
+  const maxPasses = !deps.passwordsOnly && hasLiveFrames ? 2 : 1;
+  let totalConfigCount = 0;
+  let totalAiCount = 0;
+  let aiProviderUsed = '';
+  let aiWarning = '';
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    if (signal?.aborted) break;
+    if (pass > 0 && typeof page.waitForTimeout === 'function') {
+      await page.waitForTimeout(200).catch(() => {});
+    }
+
+    const frames = hasLiveFrames ? page.frames() : [page];
+    let passFilled = 0;
+
+    for (let frameIdx = 0; frameIdx < frames.length; frameIdx++) {
+      if (signal?.aborted) break;
+      const frame = frames[frameIdx];
+      const frameUrl = typeof frame.url === 'function' ? String(frame.url() || '') : '';
+      if (/(recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha)/i.test(frameUrl)) continue;
+
+      let inspected;
+      try {
+        inspected = await inspectFrameFields(frame, `f${pass}_${frameIdx}_`);
+      } catch {
+        continue;
+      }
+      if (signal?.aborted) break;
+      const liveFields = Array.isArray(inspected) ? inspected : (inspected?.fields ?? []);
+      const pageTitle = Array.isArray(inspected) ? '' : (inspected?.pageTitle ?? '');
+      if (!liveFields.length) continue;
+
+      const result = await buildFieldFillPlan(liveFields, config, aiSettings, { ...deps, pageTitle, signal });
+      if (result.aborted || signal?.aborted) break;
+      if (result.aiProviderUsed) aiProviderUsed = result.aiProviderUsed;
+      if (result.aiWarning && !aiWarning) aiWarning = result.aiWarning;
+
+      for (const item of result.plan) {
+        if (signal?.aborted) break;
+        const selector = `[data-pd-fill-key="${item.key}"]`;
+        try {
+          const locator = frame.locator(selector);
+          if (item.field.tag === 'select') {
+            await selectOptionResilient(locator, item.value);
+          } else if (item.field.type === 'checkbox' || item.field.type === 'radio') {
+            if (item.value) await checkControlResilient(locator);
+          } else {
+            await fillTextControlResilient(locator, item.value);
+          }
+          passFilled++;
+          if (item.source === 'config') totalConfigCount++;
+          else totalAiCount++;
+        } catch {
+          // Skip individual field if the page hid/detached it dynamically
+        }
+      }
+    }
+
+    if (pass === 0 && passFilled === 0) break;
+  }
+
+  return {
+    filledCount: totalConfigCount + totalAiCount,
+    configCount: totalConfigCount,
+    aiCount: totalAiCount,
+    aiProviderUsed,
+    aiWarning,
+    aborted: Boolean(signal?.aborted)
+  };
+}
+
+const OUTCOME_STATUSES = ['finished', 'waiting_for_verification', 'to_be_approved', 'blocked', 'needs_attention'];
+
+const BLOCKED_RESPONSE_PATTERN = /(registration\s*(was\s*|has\s*been\s*|is\s*)?(denied|rejected|disabled|refused|blocked|disallowed|prohibited)|not\s*(permitted|allowed)\s*to\s*register|cannot\s*register|unable\s*to\s*register|denied\s*due\s*to|policy\s*against\s*spam|stopforumspam|blacklisted|blacklist|rejected\s*as\s*spam|flagged\s*as\s*spam|\bspammer(s)?\b|\bspam\b|ip\s*(address\s*)?(is\s*|has\s*been\s*)?(banned|blocked|blacklisted|flagged)|you\s*have\s*been\s*(banned|blocked)|access\s*(is\s*)?(denied|forbidden|blocked|restricted)|403\s*forbidden|\bforbidden\b|\bblocked\b|too\s*many\s*(attempts|requests)|(proxy|vpn)\s*(is\s*)?(not\s*allowed|detected|blocked)|suspicious\s*activity|security\s*(block|policy|violation)|bot\s*(detected|blocked)|cannot\s*register\s*from\s*this\s*ip)/i;
+
+const TO_BE_APPROVED_PATTERN = /(awaiting\s*(moderation|approval|administrator|admin|moderator|staff)|administrator(s)?\s*(must|will|needs?\s*to)\s*(approve|review|activate)|moderator(s)?\s*(must|will|needs?\s*to)\s*(approve|review|activate)|account\s*(is\s*|will\s*be\s*)?(currently\s*)?(being\s*)?(reviewed|moderated|approved|checked)\s*(by\s*(a\s*|our\s*)?(moderator|admin|administrator|staff))?|under\s*(manual\s*|moderator\s*|admin\s*)?review|pending\s*(admin|administrator|moderator|manual|staff)?\s*(approval|review|moderation)|manually\s*(approved|reviewed)|review\s*your\s*(account|registration|application)|moderation\s*queue)/i;
+
+function extractMatchingSnippet(snapshot, pattern) {
+  const sources = [
+    ...(snapshot.dialogs ?? []),
+    ...(snapshot.notices ?? []),
+    snapshot.title,
+    snapshot.bodyText
+  ].filter(Boolean);
+  for (const src of sources) {
+    const text = String(src).replace(/\s+/g, ' ').trim();
+    if (pattern.test(text)) {
+      if (text.length <= 160) return text;
+      const m = pattern.exec(text);
+      if (m) {
+        const start = Math.max(0, m.index - 40);
+        return text.slice(start, start + 160).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function classifyResponseHeuristic(snapshot) {
+  const combined = [
+    snapshot.title,
+    ...(snapshot.dialogs ?? []),
+    ...(snapshot.notices ?? []),
+    snapshot.bodyText
+  ].filter(Boolean).join('\n').toLowerCase();
+
+  if (BLOCKED_RESPONSE_PATTERN.test(combined)) {
+    const snippet = extractMatchingSnippet(snapshot, BLOCKED_RESPONSE_PATTERN);
+    return { status: 'blocked', reason: snippet || 'Site blocked or rejected the registration (spam/IP filter).' };
+  }
+  if (TO_BE_APPROVED_PATTERN.test(combined)) {
+    const snippet = extractMatchingSnippet(snapshot, TO_BE_APPROVED_PATTERN);
+    return { status: 'to_be_approved', reason: snippet || 'Registration submitted — account is awaiting moderator/admin approval.' };
+  }
+  if (/(check\s*your\s*email|confirm\s*your\s*email|confirmation\s*(email|link)|activation\s*(email|link|code)|verify\s*your\s*(email|account)|awaiting\s*(email\s*)?(confirmation|activation)|thank\s*you\s*for\s*registering.*email)/i.test(combined)) {
+    return { status: 'waiting_for_verification', reason: 'Registration submitted — waiting for email verification.' };
+  }
+  if (/(thank\s*you\s*for\s*registering|registration\s*(is\s*|has\s*been\s*)?complete(d)?|account\s*(has\s*been\s*)?created|your\s*account\s*is\s*(now\s*)?active|successfully\s*registered|you\s*are\s*now\s*logged\s*in)/i.test(combined)) {
+    return { status: 'finished', reason: 'Registration completed successfully.' };
+  }
+  if (/(already\s*(in\s*use|taken|registered)|do\s*not\s*match|invalid\s*(email|password|captcha|answer)|required\s*field|please\s*(fill|enter|correct|complete)|error\s*occurred|following\s*errors\s*occurred)/i.test(combined)) {
+    return { status: 'needs_attention', reason: 'Form returned a validation or verification error.' };
+  }
+  return { status: 'needs_attention', reason: 'Could not confirm registration outcome from page response.' };
+}
+
+async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetchFn, signal = null } = {}) {
+  const safeSnapshot = {
+    initialUrl: String(snapshot?.initialUrl || ''),
+    currentUrl: String(snapshot?.url || ''),
+    redirected: Boolean(snapshot?.redirected),
+    pageTitle: String(snapshot?.title || '').slice(0, 200),
+    popupDialogs: (snapshot?.dialogs ?? []).slice(0, 5).map(d => String(d).slice(0, 300)),
+    highlightedNotices: (snapshot?.notices ?? []).slice(0, 15).map(n => String(n).slice(0, 350)),
+    stillHasRegistrationForm: Boolean(snapshot?.stillHasRegForm),
+    visiblePageText: String(snapshot?.bodyText || '').slice(0, 6000)
+  };
+  const heuristic = classifyResponseHeuristic({
+    title: safeSnapshot.pageTitle,
+    dialogs: safeSnapshot.popupDialogs,
+    notices: safeSnapshot.highlightedNotices,
+    bodyText: safeSnapshot.visiblePageText,
+    redirected: safeSnapshot.redirected,
+    stillHasRegForm: safeSnapshot.stillHasRegistrationForm
+  });
+
+  if (aiSettings && aiSettings.enabled !== false && aiSettings.provider && aiSettings.provider !== 'builtin') {
+    const prompt = [
+      'You are analyzing the web page response immediately after submitting a website registration form.',
+      'Classify the outcome into EXACTLY ONE of these 5 statuses:',
+      '- "finished": ONLY when the page explicitly confirms registration succeeded and the account is active / logged in without needing email verification or moderator/admin approval.',
+      '- "waiting_for_verification": registration was accepted, and the user must verify/confirm their email address via an email confirmation link, activation email, or verification code.',
+      '- "to_be_approved": registration was accepted, and the account is waiting to be reviewed or manually approved by moderators, administrators, or staff (e.g. "reviewed by moderators or administrators", "awaiting moderation", "pending admin approval").',
+      '- "blocked": registration was denied, rejected, or blocked due to spam/spammers policy, IP/proxy/VPN blacklist, ban, rate limit, disabled registration, or security block.',
+      '- "needs_attention": form stayed on registration with a fixable validation error (username taken, password mismatch, missing field, wrong CAPTCHA/question) or the response is ambiguous/incomplete.',
+      '',
+      'CRITICAL RULES:',
+      '1. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages (like register.php?do=addmember showing a message box) ALSO redirect and hide the form.',
+      '2. Generic site header text like "Welcome to <SiteName>" is NOT registration success.',
+      '3. If ANY notice or body text indicates denial, rejection, spam/spammers, ban, blacklist, proxy/IP block, or "cannot register", ALWAYS classify as "blocked".',
+      '4. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
+      '',
+      'Respond ONLY with a valid JSON object: {"status": "<one of the 5 values>", "reason": "<short clear explanation max 140 chars>"}',
+      '',
+      'Captured page response:',
+      JSON.stringify(safeSnapshot)
+    ].join('\n');
+
+    try {
+      const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
+      const rawStatus = String(parsed?.status || '').trim().toLowerCase();
+      if (OUTCOME_STATUSES.includes(rawStatus)) {
+        // Hard safety guard: never allow an explicit block/denial page to be misclassified as finished or waiting
+        if (heuristic.status === 'blocked' && rawStatus !== 'blocked') {
+          return {
+            status: 'blocked',
+            reason: heuristic.reason,
+            source: `${aiSettings.provider}:${aiSettings.model} (blocked-guard)`
+          };
+        }
+        // Never allow finished if the registration form is still visible without explicit success confirmation
+        if (rawStatus === 'finished' && safeSnapshot.stillHasRegistrationForm && heuristic.status !== 'finished') {
+          return {
+            status: 'needs_attention',
+            reason: String(parsed?.reason || '').trim().slice(0, 180) || 'Registration form is still visible after submit.',
+            source: `${aiSettings.provider}:${aiSettings.model} (form-guard)`
+          };
+        }
+        return {
+          status: rawStatus,
+          reason: String(parsed?.reason || '').trim().slice(0, 180) || heuristic.reason,
+          source: `${aiSettings.provider}:${aiSettings.model}`
+        };
+      }
+    } catch (error) {
+      if (signal?.aborted) return null;
+      return {
+        ...heuristic,
+        source: 'heuristic-fallback',
+        warning: `AI classification fallback: ${error.message}`
+      };
+    }
+  }
+
+  return {
+    ...heuristic,
+    source: 'heuristic'
+  };
+}
+
+async function detectPageAntiBotGate(page) {
+  try {
+    const frames = typeof page.frames === 'function' ? page.frames() : [page];
+    for (const frame of frames) {
+      const url = typeof frame.url === 'function' ? String(frame.url() || '') : '';
+      if (/(recaptcha|hcaptcha|challenges\.cloudflare\.com\/turnstile|arkoselabs|funcaptcha)/i.test(url)) {
+        return { detected: true, reason: 'CAPTCHA widget detected' };
+      }
+    }
+    const check = await page.evaluate(() => {
+      const widget = document.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]');
+      if (widget) {
+        const rect = widget.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) return { detected: true, reason: 'CAPTCHA widget detected' };
+      }
+      const inputs = Array.from(document.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), textarea'));
+      for (const el of inputs) {
+        if (el.disabled || el.readOnly || String(el.value || '').trim()) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        const rowText = (el.closest('.blockrow, tr, .form-group, .field, dd, div')?.innerText || '').toLowerCase();
+        const sig = [el.name, el.id, el.placeholder, rowText].join(' ').toLowerCase();
+        if (/(humanverify|human\s*verif|random\s*question|captcha|anti-?spam|bot\s*check|verification\s*question|spell.*reverse|security\s*code|not\s*a\s*robot)/i.test(sig)) {
+          return { detected: true, reason: 'Human verification field requires manual input' };
+        }
+      }
+      return { detected: false, reason: '' };
+    });
+    return check;
+  } catch {
+    return { detected: false, reason: '' };
+  }
+}
+
+async function findUnfilledFormFields(page) {
+  try {
+    const frames = typeof page.frames === 'function' ? page.frames() : [page];
+    const missing = [];
+    for (const frame of frames) {
+      const frameUrl = typeof frame.url === 'function' ? String(frame.url() || '') : '';
+      if (/(recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha)/i.test(frameUrl)) continue;
+      let frameMissing = [];
+      try {
+        frameMissing = await frame.evaluate(() => {
+          const isVisible = el => {
+            const style = getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
+          };
+          const isFillable = el => {
+            const tag = el.tagName.toLowerCase();
+            const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : tag;
+            if (['hidden', 'submit', 'button', 'reset', 'image', 'file', 'search'].includes(type)) return false;
+            if (el.disabled || el.readOnly) return false;
+            return isVisible(el);
+          };
+
+          const forms = Array.from(document.querySelectorAll('form'));
+          let bestForm = null;
+          let bestScore = -Infinity;
+          for (const form of forms) {
+            const controls = Array.from(form.querySelectorAll('input, select, textarea')).filter(isFillable);
+            if (!controls.length) continue;
+            const meta = [form.getAttribute('action'), form.id, form.getAttribute('name'), form.className].filter(Boolean).join(' ').toLowerCase();
+            let score = controls.length;
+            if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
+            if (controls.some(c => /(email|confirm|bday|birth|month|year)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
+            if (controls.length >= 4) score += 6;
+            if (/(login|signin|sign-in|search|newsletter)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
+            if (form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
+            if (score > bestScore) {
+              bestScore = score;
+              bestForm = form;
+            }
+          }
+
+          const useRegForm = Boolean(bestForm && bestScore > 0);
+          const root = useRegForm ? bestForm : document;
+          const elements = Array.from(root.querySelectorAll('input, select, textarea')).filter(el => {
+            if (!isFillable(el)) return false;
+            if (!useRegForm && el.closest('header, nav, footer, [role="search"], #navbar, .navbar')) return false;
+            return true;
+          });
+
+          const describeEl = el => {
+            if (el.id) {
+              const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+              const txt = (lbl?.textContent || '').replace(/\s+/g, ' ').trim();
+              if (txt) return txt.slice(0, 60);
+            }
+            const wrap = el.closest('label');
+            if (wrap) {
+              const txt = (wrap.textContent || '').replace(/\s+/g, ' ').trim();
+              if (txt) return txt.slice(0, 60);
+            }
+            return (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.id || el.tagName.toLowerCase()).trim().slice(0, 60);
+          };
+
+          const checkedRadios = new Set(
+            elements.filter(el => el.tagName === 'INPUT' && el.type === 'radio' && el.checked && el.name).map(el => el.name)
+          );
+          const seenUncheckedRadios = new Set();
+          const unfilled = [];
+
+          for (const el of elements) {
+            const tag = el.tagName.toLowerCase();
+            const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : tag;
+
+            if (tag === 'select') {
+              const val = String(el.value || '').trim();
+              const selText = String(el.selectedOptions?.[0]?.textContent || '').trim();
+              const placeholderSel = !val || /^(-+\s*|select\b|choose\b|please\b|vyber|\(select|\(none\))/i.test(selText);
+              const hasRealOption = Array.from(el.options).some(opt =>
+                !opt.disabled &&
+                String(opt.value ?? '').trim() !== '' &&
+                !/^(-+\s*|select\b|choose\b|please\b|vyber|\(select|\(none\))/i.test(String(opt.textContent ?? '').trim())
+              );
+              if (placeholderSel && hasRealOption) {
+                unfilled.push({ tag, type, name: el.name || '', label: describeEl(el) });
+              }
+              continue;
+            }
+
+            if (type === 'checkbox') {
+              if (el.checked) continue;
+              const sig = [el.name, el.id, describeEl(el)].join(' ').toLowerCase();
+              const isRequiredConsent = el.required || el.getAttribute('aria-required') === 'true' ||
+                /(terms|tos|privacy|policy|agree|consent|rules|accept|podmienk|s[uú]hlas|18\+)/i.test(sig);
+              if (isRequiredConsent) {
+                unfilled.push({ tag, type, name: el.name || '', label: describeEl(el) });
+              }
+              continue;
+            }
+
+            if (type === 'radio') {
+              const group = el.name || el.id || describeEl(el);
+              if (el.checked || (el.name && checkedRadios.has(el.name)) || seenUncheckedRadios.has(group)) continue;
+              seenUncheckedRadios.add(group);
+              unfilled.push({ tag, type, name: el.name || '', label: describeEl(el) });
+              continue;
+            }
+
+            // Text, email, password, number, tel, url, date, textarea: NEVER allow empty!
+            if (!String(el.value || '').trim()) {
+              unfilled.push({ tag, type, name: el.name || '', label: describeEl(el) });
+            }
+          }
+          return unfilled;
+        });
+      } catch {
+        continue;
+      }
+      if (Array.isArray(frameMissing) && frameMissing.length) {
+        missing.push(...frameMissing);
+      }
+    }
+    return missing;
+  } catch {
+    return [];
+  }
+}
+
+async function clickRegistrationSubmit(page) {
+  const found = await page.evaluate(() => {
+    const isVisible = el => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
+    };
+
+    const forms = Array.from(document.querySelectorAll('form'));
+    let bestForm = null;
+    let bestScore = -Infinity;
+    for (const form of forms) {
+      const meta = [form.getAttribute('action'), form.id, form.getAttribute('name'), form.className].filter(Boolean).join(' ').toLowerCase();
+      const inputs = Array.from(form.querySelectorAll('input, select, textarea')).filter(el => isVisible(el) && !['hidden', 'submit', 'button'].includes((el.type || '').toLowerCase()));
+      if (!inputs.length) continue;
+      let score = inputs.length;
+      if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
+      if (inputs.some(c => /(email|confirm|password)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
+      if (/(login|signin|search)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
+      if (form.closest('header, nav, footer')) score -= 18;
+      if (score > bestScore) {
+        bestScore = score;
+        bestForm = form;
+      }
+    }
+
+    const scope = (bestForm && bestScore > 0) ? bestForm : document;
+    const candidates = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"]'))
+      .filter(el => !el.disabled && isVisible(el));
+
+    let bestBtn = null;
+    let bestBtnScore = -Infinity;
+    for (const btn of candidates) {
+      const type = (btn.getAttribute('type') || (btn.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase();
+      const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').trim().toLowerCase();
+      if (/(reset|cancel|clear|back|login|log in|sign in|search)/i.test(text) && !/register|sign up|create/i.test(text)) continue;
+      let s = 0;
+      if (type === 'submit') s += 10;
+      if (/(complete\s*registration|register|sign\s*up|create\s*account|join|finish|submit|continue)/i.test(text)) s += 15;
+      if (s > bestBtnScore) {
+        bestBtnScore = s;
+        bestBtn = btn;
+      }
+    }
+
+    if (!bestBtn || bestBtnScore <= 0) return null;
+    bestBtn.setAttribute('data-pd-submit', '1');
+    return (bestBtn.innerText || bestBtn.value || 'Submit').trim().slice(0, 80);
+  });
+
+  if (!found) return { clicked: false, label: '' };
+
+  const navWait = typeof page.waitForEvent === 'function'
+    ? page.waitForEvent('load', { timeout: 15000 }).then(() => true).catch(() => false)
+    : null;
+
+  await page.locator('[data-pd-submit="1"]').first().click({ timeout: 5000 });
+
+  if (navWait) {
+    // Wait for full POST navigation (even over slow proxies), or settle after 4.5s for AJAX submits
+    const raced = await Promise.race([
+      navWait,
+      typeof page.waitForTimeout === 'function' ? page.waitForTimeout(4500).then(() => 'timeout') : Promise.resolve('timeout')
+    ]);
+    if (raced === 'timeout' && typeof page.waitForLoadState === 'function') {
+      await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+    }
+  } else if (typeof page.waitForLoadState === 'function') {
+    await page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
+  }
+  if (typeof page.waitForTimeout === 'function') {
+    await page.waitForTimeout(1400).catch(() => {});
+  }
+  return { clicked: true, label: found };
+}
+
+async function capturePageResponse(page, dialogs = [], initialUrl = '') {
+  const url = typeof page.url === 'function' ? String(page.url() || '') : '';
+  const data = await page.evaluate(() => {
+    const isVisible = el => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
+    };
+    const noticeSelectors = [
+      '[role="alert"]',
+      '.alert',
+      '.error',
+      '.errors',
+      '.standard_error',
+      '.blockMessage',
+      '.blockrow.restore',
+      '.blockbody .blockrow',
+      '.blockbody .restore',
+      '.notice',
+      '.message',
+      '.success',
+      '.modal',
+      '[aria-modal="true"]',
+      '.blockhead',
+      'h1',
+      'h2'
+    ].join(', ');
+    const notices = [];
+    const seen = new Set();
+    for (const el of document.querySelectorAll(noticeSelectors)) {
+      if (!isVisible(el)) continue;
+      if (el.closest('header, nav, footer, #navbar, .navbar')) continue;
+      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (text && text.length >= 4 && text.length <= 400 && !seen.has(text)) {
+        seen.add(text);
+        notices.push(text);
+        if (notices.length >= 15) break;
+      }
+    }
+    const stillHasRegForm = Boolean(
+      document.querySelector('input[type="password"]') &&
+      document.querySelector('input[type="email"], input[name*="email" i]')
+    );
+    // Prefer main content without navbar/header/footer noise so forum headers ("Welcome to ...") don't drown out the response
+    let bodyText = '';
+    const mainRoot = document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper');
+    if (mainRoot) {
+      bodyText = (mainRoot.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 6000);
+    }
+    if (bodyText.length < 40 && document.body) {
+      const clone = document.body.cloneNode(true);
+      clone.querySelectorAll('header, nav, footer, #navbar, .navbar, script, style, noscript').forEach(n => n.remove());
+      bodyText = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 6000);
+    }
+    if (!bodyText) {
+      bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 6000);
+    }
+    return {
+      title: document.title || '',
+      notices,
+      stillHasRegForm,
+      bodyText
+    };
+  });
+
+  return {
+    initialUrl,
+    url,
+    redirected: Boolean(initialUrl && url && url !== initialUrl),
+    dialogs: [...dialogs],
+    ...data
+  };
+}
+
+const US_IANA_TIMEZONES = [
+  'America/New_York',
+  'America/Detroit',
+  'America/Indiana/Indianapolis',
+  'America/Kentucky/Louisville',
+  'America/Chicago',
+  'America/Denver',
+  'America/Boise',
+  'America/Phoenix',
+  'America/Los_Angeles',
+  'America/Anchorage',
+  'Pacific/Honolulu'
+];
+
+const US_BIO_FALLBACKS = [
+  { location: 'Austin, Texas', timezone: 'America/Chicago' },
+  { location: 'Seattle, Washington', timezone: 'America/Los_Angeles' },
+  { location: 'Denver, Colorado', timezone: 'America/Denver' },
+  { location: 'Raleigh, North Carolina', timezone: 'America/New_York' },
+  { location: 'Phoenix, Arizona', timezone: 'America/Phoenix' },
+  { location: 'Nashville, Tennessee', timezone: 'America/Chicago' },
+  { location: 'Portland, Oregon', timezone: 'America/Los_Angeles' },
+  { location: 'Columbus, Ohio', timezone: 'America/New_York' },
+  { location: 'San Diego, California', timezone: 'America/Los_Angeles' },
+  { location: 'Minneapolis, Minnesota', timezone: 'America/Chicago' },
+  { location: 'Charlotte, North Carolina', timezone: 'America/New_York' },
+  { location: 'Salt Lake City, Utah', timezone: 'America/Denver' },
+  { location: 'Tampa, Florida', timezone: 'America/New_York' },
+  { location: 'Kansas City, Missouri', timezone: 'America/Chicago' },
+  { location: 'Pittsburgh, Pennsylvania', timezone: 'America/New_York' },
+  { location: 'Sacramento, California', timezone: 'America/Los_Angeles' },
+  { location: 'Indianapolis, Indiana', timezone: 'America/Indiana/Indianapolis' },
+  { location: 'Boise, Idaho', timezone: 'America/Boise' },
+  { location: 'Louisville, Kentucky', timezone: 'America/Kentucky/Louisville' },
+  { location: 'Detroit, Michigan', timezone: 'America/Detroit' },
+  { location: 'Boston, Massachusetts', timezone: 'America/New_York' },
+  { location: 'Dallas, Texas', timezone: 'America/Chicago' },
+  { location: 'Anchorage, Alaska', timezone: 'America/Anchorage' },
+  { location: 'Honolulu, Hawaii', timezone: 'Pacific/Honolulu' }
+];
+
+function isValidDobInAgeRange(dob, minAge = 30, maxAgeExclusive = 60, now = new Date()) {
+  if (!dob || typeof dob !== 'object') return false;
+  const day = Number(dob.day);
+  const month = Number(dob.month);
+  const year = Number(dob.year);
+  if (!Number.isInteger(day) || !Number.isInteger(month) || !Number.isInteger(year)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return false;
+  }
+  let age = now.getFullYear() - year;
+  const curMonth = now.getMonth() + 1;
+  const curDay = now.getDate();
+  if (curMonth < month || (curMonth === month && curDay < day)) age--;
+  return age >= minAge && age < maxAgeExclusive;
+}
+
+function generateRandomDobAge30To59(now = new Date()) {
+  const targetAge = randomInt(30, 60); // 30..59 inclusive
+  const curYear = now.getFullYear();
+  const curMonth = now.getMonth() + 1;
+  const curDay = now.getDate();
+
+  for (let tries = 0; tries < 20; tries++) {
+    const month = randomInt(1, 13);
+    const year = (month < curMonth || (month === curMonth && curDay > 1))
+      ? curYear - targetAge
+      : curYear - targetAge - 1;
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    let maxDay = daysInMonth;
+    if (year === curYear - targetAge && month === curMonth) {
+      maxDay = Math.min(daysInMonth, curDay);
+    }
+    const day = randomInt(1, Math.max(2, maxDay + 1));
+    const candidate = { day, month, year };
+    if (isValidDobInAgeRange(candidate, 30, 60, now)) {
+      return candidate;
+    }
+  }
+  return { day: 15, month: 6, year: curYear - 42 };
+}
+
+async function generateUsBioWithAi(aiSettings = null, { fetchFn = globalThis.fetch, now = new Date(), signal = null } = {}) {
+  const fallbackPlace = US_BIO_FALLBACKS[randomInt(0, US_BIO_FALLBACKS.length)];
+  const fallbackDob = generateRandomDobAge30To59(now);
+
+  if (aiSettings && aiSettings.enabled !== false && aiSettings.provider && aiSettings.provider !== 'builtin') {
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const seed = randomInt(100000, 999999);
+    const prompt = [
+      'Generate ONE realistic random United States (USA ONLY) profile bio containing ONLY these 3 fields: date of birth, US location, and matching US IANA timezone.',
+      'Strict rules:',
+      '1. Location MUST be a real city and state in the United States (e.g. "Austin, Texas", "Denver, Colorado", "Raleigh, North Carolina"). NEVER use any country outside the United States.',
+      `2. Timezone MUST be the exact matching US IANA timezone chosen strictly from this list: ${US_IANA_TIMEZONES.join(', ')}.`,
+      `3. Date of birth (day, month, year) MUST be a valid calendar date for a person whose exact age on ${todayStr} is strictly at least 30 and strictly less than 60 (30 to 59 years old).`,
+      `4. Vary your pick randomly (seed ${seed}).`,
+      '5. Respond ONLY with a valid JSON object: {"dob": {"day": 14, "month": 7, "year": 1986}, "location": "City, State", "timezone": "America/Chicago"}'
+    ].join('\n');
+
+    try {
+      const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
+      const rawTz = typeof parsed?.timezone === 'string' ? parsed.timezone.trim() : '';
+      const rawLoc = typeof parsed?.location === 'string' ? parsed.location.trim().slice(0, 160) : '';
+      const validTz = US_IANA_TIMEZONES.includes(rawTz);
+      const validLoc = Boolean(rawLoc && rawLoc.length >= 3 && !/\b(slovak|bratislava|europe|london|uk|united kingdom|canada|toronto|australia|sydney|germany|berlin|france|paris|japan|tokyo)\b/i.test(rawLoc));
+      const rawDob = parsed?.dob && typeof parsed.dob === 'object' ? parsed.dob : { day: parsed?.day, month: parsed?.month, year: parsed?.year };
+      const dob = isValidDobInAgeRange(rawDob, 30, 60, now)
+        ? { day: Number(rawDob.day), month: Number(rawDob.month), year: Number(rawDob.year) }
+        : fallbackDob;
+      const location = (validTz && validLoc) ? rawLoc : fallbackPlace.location;
+      const timezone = (validTz && validLoc) ? rawTz : fallbackPlace.timezone;
+      return {
+        dob,
+        location,
+        timezone,
+        source: `${aiSettings.provider}:${aiSettings.model}`
+      };
+    } catch {
+      // Fall through to local randomized US generator
+    }
+  }
+
+  return {
+    dob: fallbackDob,
+    location: fallbackPlace.location,
+    timezone: fallbackPlace.timezone,
+    source: 'builtin'
+  };
+}
+
+module.exports = {
+  AI_PROVIDERS,
+  PROVIDER_DEFAULTS,
+  OUTCOME_STATUSES,
+  US_IANA_TIMEZONES,
+  validateAiSettings,
+  AiSettingsStore,
+  inferGeoProfile,
+  generateBuiltinValue,
+  resolveCredentialsForMode,
+  buildFieldFillPlan,
+  testAiConnection,
+  generateUsBioWithAi,
+  autofillPage,
+  detectPageAntiBotGate,
+  findUnfilledFormFields,
+  clickRegistrationSubmit,
+  capturePageResponse,
+  classifyResponseHeuristic,
+  classifyRegistrationResponse
+};
