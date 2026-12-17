@@ -5,6 +5,42 @@ const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
 const { findNextRunnableConfig } = require('./automation.cjs');
 
+async function findAppBundles(roots, readdir) {
+  const seenDirs = new Set();
+  const bundles = [];
+  const queue = [];
+  for (const root of roots) {
+    if (typeof root === 'string' && root.trim()) queue.push({ dir: root, depth: 0 });
+  }
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift();
+    if (seenDirs.has(dir) || depth > 3) continue;
+    seenDirs.add(dir);
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const name = typeof entry === 'string' ? entry : entry.name;
+      if (!name) continue;
+      const full = path.join(dir, name);
+      if (/\.app$/i.test(name)) {
+        bundles.push(full);
+        continue;
+      }
+      const isDir = typeof entry === 'object' && entry && typeof entry.isDirectory === 'function'
+        ? entry.isDirectory()
+        : false;
+      if (isDir && depth < 3) {
+        queue.push({ dir: full, depth: depth + 1 });
+      }
+    }
+  }
+  return [...new Set(bundles)];
+}
+
 async function prepareMacCamoucat(mod, { platform = process.platform, run = execFile, readdir = fs.readdir, onProgress } = {}) {
   if (platform !== 'darwin' || !mod) return { prepared: false, signedBundles: [] };
 
@@ -17,30 +53,49 @@ async function prepareMacCamoucat(mod, { platform = process.platform, run = exec
     installed = '';
   }
 
-  if (!installed && typeof mod.ensureCamoucatInstalled === 'function') {
-    onProgress?.('Downloading Camoucat browser for macOS…');
-    await mod.ensureCamoucatInstalled();
+  if (!installed) {
+    if (typeof mod.ensureCamoucatInstalled === 'function') {
+      onProgress?.('Downloading Camoucat browser for macOS…');
+      await mod.ensureCamoucatInstalled();
+    } else {
+      const Fetcher = mod.CamoucatFetcher ?? mod.CamoufoxFetcher;
+      if (typeof Fetcher === 'function') {
+        onProgress?.('Downloading Camoucat browser for macOS…');
+        const fetcher = await new Fetcher().init();
+        await fetcher.install();
+      }
+    }
   }
 
-  let cacheDir = '';
+  const candidateDirs = [];
+  try {
+    if (typeof mod.listInstalled === 'function') {
+      const items = mod.listInstalled();
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item?.path) candidateDirs.push(String(item.path));
+        }
+      }
+    }
+  } catch {
+    // Ignore listing errors and fall back to INSTALL_DIR / resolver
+  }
   try {
     const resolver = mod.camoucatPath ?? mod.camoufoxPath;
     if (typeof resolver === 'function') {
-      cacheDir = String(resolver() || '');
+      const resolved = String(resolver() || '');
+      if (resolved) candidateDirs.push(resolved);
     }
   } catch {
-    cacheDir = '';
+    // Ignore resolver errors
   }
-  if (!cacheDir) return { prepared: true, signedBundles: [] };
-
-  let entries = [];
-  try {
-    entries = await readdir(cacheDir);
-  } catch {
-    return { prepared: true, signedBundles: [] };
+  if (typeof mod.INSTALL_DIR === 'string' && mod.INSTALL_DIR) {
+    candidateDirs.push(mod.INSTALL_DIR);
   }
 
-  const bundles = entries.filter(name => /\.app$/i.test(name)).map(name => path.join(cacheDir, name));
+  if (!candidateDirs.length) return { prepared: true, signedBundles: [] };
+
+  const bundles = await findAppBundles(candidateDirs, readdir);
   const signedBundles = [];
   for (const bundle of bundles) {
     // Remove Gatekeeper quarantine attribute if present (best-effort)

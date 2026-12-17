@@ -389,8 +389,8 @@ async function openManualBrowser({ configId, browser, profileId }) {
     }
   }
 
-  // Chrome / Brave manual isolated launch
-  const executable = await browsers.ensure(browser, false);
+  // Chrome / Brave manual isolated launch (auto-installs on macOS/Windows if missing)
+  const executable = await browsers.ensure(browser, true);
   const directory = path.join(app.getPath('userData'), 'manual-profiles', `${config.id}-${browser}`);
   await assertProfileClosed(directory);
 

@@ -692,17 +692,32 @@ test('prepareMacCamoucat installs, strips quarantine, and ad-hoc signs unsigned 
   const winRes = await prepareMacCamoucat({}, { platform: 'win32' });
   assert.equal(winRes.prepared, false);
 
-  // On macOS: ensures installed, strips quarantine, checks codesign, and signs if invalid
-  let ensured = false;
+  // On macOS: uses real camoucat exports (CamoucatFetcher + listInstalled + INSTALL_DIR),
+  // strips quarantine, verifies signature, and ad-hoc signs unsigned Camoucat.app
+  let fetched = false;
+  let installedNow = false;
   const commands = [];
+  class FakeFetcher {
+    async init() { return this; }
+    async install() {
+      fetched = true;
+      installedNow = true;
+    }
+  }
   const fakeMod = {
-    installedVerStr: () => '',
-    ensureCamoucatInstalled: async () => { ensured = true; },
-    camoucatPath: () => '/Users/alex/Library/Caches/camoucat'
+    installedVerStr: () => (installedNow ? '150.0.2-beta.25' : ''),
+    CamoucatFetcher: FakeFetcher,
+    listInstalled: () => (installedNow
+      ? [{ path: '/Users/alex/Library/Caches/camoucat/browsers/official/150.0.2-beta.25', isActive: true }]
+      : []),
+    INSTALL_DIR: '/Users/alex/Library/Caches/camoucat'
   };
   const macRes = await prepareMacCamoucat(fakeMod, {
     platform: 'darwin',
-    readdir: async () => ['Camoucat.app', 'version.json'],
+    readdir: async (dir) => {
+      if (dir.endsWith('150.0.2-beta.25')) return ['Camoucat.app', 'version.json'];
+      return [];
+    },
     run: async (bin, args) => {
       commands.push({ bin, args });
       if (bin === '/usr/bin/codesign' && args[0] === '--verify') {
@@ -712,15 +727,20 @@ test('prepareMacCamoucat installs, strips quarantine, and ad-hoc signs unsigned 
     }
   });
 
-  assert.equal(ensured, true);
+  assert.equal(fetched, true);
   assert.equal(macRes.prepared, true);
   assert.equal(macRes.signedBundles.length, 1);
+  assert.ok(macRes.signedBundles[0].endsWith('Camoucat.app'));
   assert.ok(commands.some(c => c.bin === '/usr/bin/xattr' && c.args.includes('com.apple.quarantine')));
   assert.ok(commands.some(c => c.bin === '/usr/bin/codesign' && c.args.includes('--sign')));
 });
 
-test('camoucat package loads cleanly and exports Camoufox launcher', async () => {
+test('camoucat package loads cleanly and exports Camoufox launcher and macOS installer helpers', async () => {
   const mod = await import('camoucat');
   assert.equal(typeof mod.Camoufox, 'function');
   assert.equal(typeof mod.Camoucat, 'function');
+  assert.equal(typeof mod.CamoucatFetcher, 'function');
+  assert.equal(typeof mod.listInstalled, 'function');
+  assert.equal(typeof mod.installedVerStr, 'function');
+  assert.equal(typeof mod.INSTALL_DIR, 'string');
 });
