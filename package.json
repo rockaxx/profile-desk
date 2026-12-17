@@ -8,6 +8,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
+    "test:desktop": "electron test/desktop.cjs",
     "package": "electron-packager . \"Profile Desk\" --out=dist --overwrite --prune=true --ignore=\"^/(test|dist)(/|$)\""
   },
   "dependencies": {

@@ -196,6 +196,10 @@ function validateProfile(input) {
       ...validateAdvanced({notes:input.notes, webRtcPolicy:'disable_non_proxied_udp', locationPermission:'block'})};
   }
   const advanced = validateAdvanced(input);
+  if (input.browser !== undefined) {
+    if (!['chrome','brave','chromium','edge'].includes(input.browser)) throw Error('Choose a supported browser.');
+    advanced.browser = input.browser;
+  }
   if (scheme === 'direct') return {name, scheme, host: '', port: null, username: '', password: '', changeIpUrl:'', ...advanced};
   if (!['http', 'https', 'socks5'].includes(scheme)) throw Error('Choose a proxy protocol.');
   const host = typeof input.host === 'string' ? input.host.trim() : '';
@@ -320,9 +324,6 @@ class ProfileStore {
       const index = input.id ? rows.findIndex(row => row.id === input.id) : -1;
       if (input.id && index === -1) throw Error('Profile not found.');
       const previous = rows[index];
-      if (previous && (previous.scheme === 'tor') !== (data.scheme === 'tor')) {
-        throw Error('Create a separate profile to switch between Tor and a regular connection.');
-      }
       const sameProxy = previous && ['scheme', 'host', 'port', 'username'].every(key => previous[key] === data[key]);
       const secret = password ? (await this.crypto.encrypt(password)).toString('base64') :
         (sameProxy && !input.clearPassword ? previous.secret : undefined);

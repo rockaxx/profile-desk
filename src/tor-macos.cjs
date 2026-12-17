@@ -19,8 +19,8 @@ function releaseInfo(data) {
 }
 
 async function downloadTor(image, progress, get = fetch) {
-  async function fetchFile(url, timeout = 20000) {
-    const response = await get(url, {redirect:'error', signal:AbortSignal.timeout(timeout)});
+  async function fetchFile(url, timeout = 20000, headers) {
+    const response = await get(url, {redirect:'error', signal:AbortSignal.timeout(timeout), headers});
     if (!response.ok) throw Error('Tor download failed (HTTP ' + response.status + ').');
     return response;
   }
@@ -31,23 +31,43 @@ async function downloadTor(image, progress, get = fetch) {
     .find(([,name]) => name === release.file)?.[0];
   if (!/^[a-f0-9]{64}$/.test(checksum ?? '')) throw Error('Tor Browser checksum unavailable.');
   progress('Downloading Tor Browser…');
-  const response = await fetchFile(release.url, 600000);
+  let response = await fetchFile(release.url, 600000);
   const size = Number(response.headers.get('content-length'));
+  const limit = 600 * 1024 * 1024;
+  if (size > limit) {
+    await response.body?.cancel();
+    throw Error('Unexpected Tor Browser download size.');
+  }
   const hash = createHash('sha256');
   let received = 0;
   let last = -1;
   async function* chunks() {
-    for await (const chunk of response.body) {
-      received += chunk.length;
-      if (received > 600 * 1024 * 1024) throw Error('Unexpected Tor Browser download size.');
-      hash.update(chunk);
-      const percent = Math.floor(received * 100 / size);
-      if (size > 0 && percent > last) {
-        progress('Downloading Tor Browser · ' + percent + '%');
-        last = percent;
+    for (let attempt = 0; ; attempt++) {
+      const offset = received;
+      try {
+        for await (const chunk of response.body) {
+          received += chunk.length;
+          if (received > (size || limit)) throw Error('Unexpected Tor Browser download size.');
+          hash.update(chunk);
+          const percent = Math.floor(received * 100 / size);
+          if (size > 0 && percent > last) {
+            progress('Downloading Tor Browser · ' + percent + '%');
+            last = percent;
+          }
+          yield chunk;
+        }
+      } catch (error) {
+        if (!size || received <= offset || received >= size || attempt >= 2) throw error;
       }
-      yield chunk;
-      if (size > 0 && received === size) return;
+      if (!size || received === size) return;
+      if (received === offset || attempt >= 2) throw Error('Tor Browser download interrupted. Retry setup.');
+      progress('Resuming Tor Browser download…');
+      response = await fetchFile(release.url, 600000, {Range:'bytes=' + received + '-'});
+      if (response.status !== 206 || response.headers.get('content-range') !==
+          'bytes ' + received + '-' + (size - 1) + '/' + size) {
+        await response.body?.cancel();
+        throw Error('Tor Browser download could not resume. Retry setup.');
+      }
     }
   }
   await pipeline(chunks(), createWriteStream(image, {flags:'wx', mode:0o600}));

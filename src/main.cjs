@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {ProfileStore, buildChromeArgs, applyChromePreferences} = require('./core.cjs');
-const {createBrowserManager, launchCommand} = require('./browsers.cjs');
+const {createBrowserManager, launchCommand, profileDirectory, assertProfileClosed} = require('./browsers.cjs');
 const {torCandidates, findTor, requireChromeProfile} = require('./tor.cjs');
 const {startTor} = require('./tor-session.cjs');
 const {createTorSetup} = require('./tor-macos.cjs');
@@ -165,9 +165,11 @@ async function startProfileTor({id, torExit}) {
 }
 
 async function openTorProfile(profile, browser = profile.torBrowser ?? 'tor', install = false) {
+  if (!['tor','brave','chrome'].includes(browser)) throw Error('Choose a supported Tor browser.');
   const {id} = profile;
   const executable = browser === 'tor' ? null : await browsers.ensure(browser, install);
   const root = path.join(app.getPath('userData'), 'tor-profiles', id);
+  if (executable) await assertProfileClosed(path.join(root,browser));
   let session;
   try {
     session = await startProfileTor(profile);
@@ -208,9 +210,10 @@ async function openProfile(id, {phoneSize = false, browser, install = false} = {
   const profile = await store.get(id);
   if (phoneSize) requireChromeProfile(profile);
   if (profile.scheme === 'tor') return openTorProfile(profile, browser, install);
-  browser ??= 'chrome';
+  browser ??= profile.browser ?? 'chrome';
   const executable = await browsers.ensure(browser, install);
-  const directory = path.join(app.getPath('userData'), browser + '-profiles', profile.id);
+  const directory = await profileDirectory(app.getPath('userData'),browser,profile.id);
+  await assertProfileClosed(directory);
   const gateway = profile.scheme !== 'direct' ? await openProxy(profile) : null;
   try {
     if (gateway) {
@@ -246,8 +249,12 @@ async function trackBrowser(id, child, gateway, browser, tor = false) {
 
 async function diagnoseProfile(id) {
   const profile = requireChromeProfile(await store.get(id));
-  const preferred = active.get(id)?.browser ?? 'chrome';
-  const chrome = await browsers.find(preferred) || await browsers.find(preferred === 'chrome' ? 'brave' : 'chrome');
+  const preferred = active.get(id)?.browser ?? profile.browser ?? 'chrome';
+  let chrome;
+  for (const key of new Set([preferred,'chrome','brave','chromium','edge'])) {
+    chrome = await browsers.find(key);
+    if (chrome) break;
+  }
   const dnsProbe = profile.scheme === 'direct' ? undefined : createDnsProbe();
   const gateway = dnsProbe ? await openProxy(profile, dnsProbe) : null;
   try {
@@ -341,6 +348,8 @@ if (!app.requestSingleInstanceLock()) {
     register('workspace:read', async () => ({
       chrome: Boolean(await browsers.find('chrome')),
       brave: Boolean(await browsers.find('brave')),
+      edge: Boolean(await browsers.find('edge')),
+      chromium: Boolean(await browsers.find('chromium')),
       browserSetup,
       tor: Boolean(await findTorBrowser()),
       torSetup,

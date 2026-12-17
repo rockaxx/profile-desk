@@ -3,8 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { generateKeyPairSync } = require('node:crypto');
-const { Server } = require('ssh2');
+const {startSshServer} = require('./ssh-fixture.cjs');
 const { SshStore, SshManager, validateSshConfig, validatePreset } = require('../src/ssh.cjs');
 
 const fakeCrypto = {
@@ -12,84 +11,42 @@ const fakeCrypto = {
   decrypt: async buffer => buffer.map(byte => byte ^ 42).toString('utf8')
 };
 
-function createHostKey() {
-  return generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
-    publicKeyEncoding: { type: 'pkcs1', format: 'pem' }
-  }).privateKey;
-}
+test('multibyte preset output survives separate SSH packets', async t => {
+  const server = await startSshServer({onExec(stream) {
+    const data = Buffer.from('Ahoj ✓');
+    stream.write(data.subarray(0,-1));
+    setTimeout(() => { stream.write(data.subarray(-1)); stream.exit(0); stream.end(); },40);
+  }});
+  t.after(() => server.close());
+  let output = '';
+  await new Promise(onDone => new SshManager().startCommand(
+    {host:'127.0.0.1',port:server.port,username:'root',password:'secret-password'},'sample',
+    {onDone,onData:({data})=>{output+=data;}}));
+  assert.equal(output,'Ahoj ✓');
+});
 
-function startSshServer({ username = 'root', password = 'secret-password', authMode = 'password', onExec, onShell } = {}) {
-  return new Promise((resolve, reject) => {
-    const server = new Server({ hostKeys: [createHostKey()] }, client => {
-      client.on('authentication', ctx => {
-        if (ctx.username !== username) return ctx.reject(['password', 'keyboard-interactive']);
-        if (authMode === 'keyboard-interactive') {
-          if (ctx.method === 'keyboard-interactive') {
-            ctx.prompt('Password: ', responses => {
-              if (responses[0] === password) ctx.accept();
-              else ctx.reject();
-            });
-            return;
-          }
-          return ctx.reject(['keyboard-interactive']);
-        }
-        if (ctx.method === 'password' && ctx.password === password) {
-          return ctx.accept();
-        }
-        ctx.reject(['password']);
-      });
+test('SSH connection test times out when the server accepts but never answers exec', async t => {
+  const server = await startSshServer({onExec() {}});
+  t.after(() => server.close());
+  await assert.rejects(new SshManager().testConnection(
+    {host:'127.0.0.1',port:server.port,username:'root',password:'secret-password'}, 150), /timed out/i);
+});
 
-      client.on('ready', () => {
-        client.on('session', accept => {
-          const session = accept();
-          let ptyInfo = null;
-          session.on('pty', (acceptPty, _rejectPty, info) => {
-            ptyInfo = info;
-            acceptPty?.();
-          });
-          session.on('window-change', (acceptWin, _rejectWin, info) => {
-            ptyInfo = info;
-            acceptWin?.();
-          });
-          session.on('shell', acceptShell => {
-            const stream = acceptShell();
-            if (onShell) onShell(stream, () => ptyInfo);
-            else {
-              stream.write('welcome\r\n');
-              stream.on('data', chunk => {
-                const text = chunk.toString('utf8');
-                stream.write('echo:' + text);
-                if (text.includes('exit')) {
-                  stream.exit(0);
-                  stream.end();
-                }
-              });
-            }
-          });
-          session.on('exec', (acceptExec, _rejectExec, info) => {
-            const stream = acceptExec();
-            if (onExec) onExec(stream, info.command);
-            else {
-              stream.write('Linux test-host\n');
-              stream.exit(0);
-              stream.end();
-            }
-          });
-        });
-      });
-    });
-
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      resolve({
-        port: server.address().port,
-        close: () => new Promise(done => server.close(() => done()))
-      });
-    });
-  });
-}
+test('preset reports missing exit status and signals as failures, never exit 0', async t => {
+  const server = await startSshServer({onExec(stream, command) {
+    if (command === 'signal') stream.exit('TERM');
+    stream.end();
+  }});
+  const manager = new SshManager();
+  t.after(() => { manager.closeAll(); return server.close(); });
+  for (const command of ['signal','no-status']) {
+    const result = await new Promise(onDone => manager.startCommand(
+      {host:'127.0.0.1',port:server.port,username:'root',password:'secret-password'}, command, {onDone}));
+    assert.equal(result.code,null);
+    if (command === 'signal') assert.match(result.signal,/TERM/);
+    else assert.match(result.error,/exit status/i);
+  }
+});
 
 test('SshStore inherits proxy IP, defaults username to root, encrypts password, and manages presets', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-ssh-'));

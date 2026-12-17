@@ -13,7 +13,13 @@ test('real macOS Tor installation and US configuration', {
   timeout: 900000
 }, async t => {
   const home = await homeDir(t);
-  const installation = await installMacTor(home, () => {});
+  const image = process.env.PROFILE_DESK_TEST_TOR_DMG;
+  const download = image ? (target,progress) => downloadTor(target,progress,async (url,options) => {
+    if (!url.endsWith('.dmg')) return fetch(url,options);
+    const stream = require('node:fs').createReadStream(image);
+    return new Response(require('node:stream').Readable.toWeb(stream));
+  }) : downloadTor;
+  const installation = await installMacTor(home, () => {}, {download});
   const {binary, assets} = torPaths(installation);
   const dir = path.join(home, 'network');
   await fs.mkdir(dir, {mode:0o700});
@@ -54,6 +60,23 @@ test('macOS installer checks Tor Project URLs and SHA-256 before mounting', asyn
   assert.throws(() => releaseInfo({...manifest, downloads:{macos:{ALL:{binary:binary+'.other'}}}}), /Unrecognized/);
 });
 
+test('Tor installer resumes truncated responses and verifies the entire file before mounting', async t => {
+  const home = await homeDir(t);
+  const contents = 'sample-image';
+  const digest = createHash('sha256').update(contents).digest('hex');
+  const get = async (url, options) => {
+    if (url.endsWith('downloads.json')) return Response.json(manifest);
+    if (url.endsWith('.txt')) return new Response(digest + '  ' + file);
+    if (options.headers?.Range === 'bytes=6-') {
+      return new Response(contents.slice(6),{status:206,headers:{'content-range':'bytes 6-11/12','content-length':'6'}});
+    }
+    return new Response(contents.slice(0,6),{headers:{'content-length':'12'}});
+  };
+  const target = path.join(home,'partial.dmg');
+  await downloadTor(target,()=>{},get);
+  assert.equal(await fs.readFile(target,'utf8'),contents);
+});
+
 test('macOS setup shares concurrent requests and retries after failure, Windows never downloads', async () => {
   let calls = 0;
   let existing = null;
@@ -88,12 +111,12 @@ test('macOS stages a complete app and checks signature and Gatekeeper before pub
     if (name === 'codesign') assert.match(args.join(' '), /org.torproject.torbrowser.*MADPSAYN6T/);
     if (name === reject) throw Error('Denied');
     if (name !== 'ditto') return;
-    const {assets, browser, binary} = torPaths(args[1], 'darwin');
+    const {assets, browser, binary} = torPaths(args.at(-1), 'darwin');
     for (const file of [browser, binary, path.join(assets,'geoip'), path.join(assets,'geoip6')]) {
       await fs.mkdir(path.dirname(file), {recursive:true});
       await fs.writeFile(file,'test',{mode:0o755});
     }
-    await fs.writeFile(path.join(args[1],'Contents','Resources','application.ini'),
+    await fs.writeFile(path.join(args.at(-1),'Contents','Resources','application.ini'),
       'Vendor=Tor Project\nCodeName=Tor Browser\n');
   };
   const install = () => installMacTor(home, () => {}, {download:async () => {}, run});

@@ -27,7 +27,8 @@ async function installMacBundle({home, bundle, requirement, validate, download, 
     await run('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-mountpoint', mount, image], options);
     mounted = true;
     try {
-      await run('/usr/bin/ditto', [path.join(mount, bundle), staged], options);
+      // Finder metadata on vendor images can invalidate strict nested signatures.
+      await run('/usr/bin/ditto', ['--norsrc', '--qtn', path.join(mount, bundle), staged], options);
     } finally {
       await run('/usr/bin/hdiutil', ['detach', mount], options);
       mounted = false;

@@ -294,14 +294,18 @@ class SshManager {
     });
   }
 
-  async testConnection(credentials) {
+  async testConnection(credentials, probeTimeout = 12000) {
     const started = Date.now();
     const client = await this.connectClient(credentials, { timeout: 12000 });
+    let timer;
     try {
-      const info = await new Promise(resolve => {
+      const info = await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(Error('SSH system check timed out.')), probeTimeout);
+        client.once('close', () => reject(Error('SSH connection closed during system check.')));
         client.exec('uname -sr 2>/dev/null || hostname 2>/dev/null || echo ok', (err, stream) => {
           if (err || !stream) return resolve('');
           let out = '';
+          stream.setEncoding('utf8');
           stream.on('data', chunk => {
             if (out.length < 256) out += chunk.toString('utf8');
           });
@@ -318,7 +322,9 @@ class SshManager {
         duration: Date.now() - started
       };
     } finally {
+      clearTimeout(timer);
       try { client.end(); } catch {}
+      try { client.destroy(); } catch {}
     }
   }
 
@@ -350,6 +356,8 @@ class SshManager {
       callbacks.onClose?.({ sessionId, reason });
     };
 
+    stream.setEncoding('utf8');
+    stream.stderr?.setEncoding('utf8');
     stream.on('data', chunk => {
       callbacks.onData?.({ sessionId, data: chunk.toString('utf8') });
     });
@@ -439,6 +447,8 @@ class SshManager {
           finish({ cancelled: true, code: null });
           return;
         }
+        stream.setEncoding('utf8');
+        stream.stderr.setEncoding('utf8');
         stream.on('data', chunk => {
           callbacks.onData?.({ runId, stream: 'stdout', data: chunk.toString('utf8') });
         });
@@ -446,7 +456,8 @@ class SshManager {
           callbacks.onData?.({ runId, stream: 'stderr', data: chunk.toString('utf8') });
         });
         stream.once('close', (code, signal) => {
-          finish({ code: code ?? 0, signal: signal ?? null, cancelled: state.cancelled });
+          const error = code == null && !signal ? 'SSH channel closed without an exit status.' : undefined;
+          finish({ code: code ?? null, signal: signal ?? null, error, cancelled: state.cancelled });
         });
         stream.once('error', error => {
           finish({ error: error.message, code: null });

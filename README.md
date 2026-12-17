@@ -19,7 +19,7 @@ Install Node.js 22.12 or newer.
     npm ci
     npm start
 
-Create a profile, select Direct, HTTP, HTTPS or SOCKS5, and save it. Use **Test connection** to see the observed exit IP and round-trip check time. Click **Open** and choose **Brave** or **Google Chrome**. Either browser works independently. Profile Desk keeps the gateway running until that browser instance quits. On Mac, use **Command-Q** to quit the instance before editing the profile.
+Create a profile, select Direct, HTTP, HTTPS or SOCKS5, and save it. Use **Test connection** to see the observed exit IP and round-trip check time. **Open** lists the preferred browser first. Brave and Google Chrome support automatic setup. Chromium and Microsoft Edge require manual installation. Each browser has its own data directory. Profile Desk keeps the gateway running until that browser instance quits. On Mac, use **Command-Q** to quit the instance before editing the profile.
 
 **Install & Open** installs only the selected browser and opens the requested profile. Downloads use the regular internet connection. On macOS, Profile Desk looks in /Applications and ~/Applications, downloads the publisher's universal DMG if needed, verifies its Developer ID and Gatekeeper approval, and installs in ~/Applications. Windows uses WinGet from Microsoft App Installer. Approve Windows prompts if required. When setup fails, install the browser manually and retry Open.
 
@@ -33,7 +33,7 @@ The **Last check** column shows the country, state or region, city and ZIP or po
 
 ## Tor profiles
 
-Choose **Profiles → New profile → Connection → Tor**. Pick a preferred browser and exit region, then save. **Open** lists **Tor Browser**, **Brave via Tor** and **Google Chrome via Tor** with your preferred browser first.
+From **Profiles** or **Connections**, choose **New profile → Connection → Tor** (or edit an existing profile's connection). Pick a preferred browser and exit region, then save. **Open** lists **Tor Browser**, **Brave via Tor** and **Google Chrome via Tor** with your preferred browser first.
 
 All three modes use the network client and GeoIP files from [Tor Browser](https://www.torproject.org/download/). Missing prerequisites or a failed IP check block launch. There is no direct fallback.
 
@@ -76,6 +76,7 @@ The connection check contacts [ipify](https://www.ipify.org/) through the same l
 ## Development
 
     npm test
+    npm run test:desktop
     npm run package
 
 Run packaging on the target OS and architecture. This produces an unpacked app in dist. Public macOS distribution requires signing and notarization.

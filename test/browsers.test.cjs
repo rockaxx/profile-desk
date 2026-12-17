@@ -9,6 +9,37 @@ const {candidates, createBrowserManager, installBrowser, launchCommand} = requir
 const {buildChromeArgs, validateProfile} = require('../src/core.cjs');
 
 const config = {platform:'darwin', env:{}, home:'/Users/Mac User', update:() => {}};
+
+test('manual Edge and Chromium installs can open without downloading anything', async () => {
+  for (const [key,name] of [['edge','Microsoft Edge'],['chromium','Chromium']]) {
+    const binary = '/Applications/' + name + '.app/Contents/MacOS/' + name;
+    const manager = createBrowserManager({...config, check:async file => file === binary});
+    assert.equal(await manager.ensure(key,false), binary);
+    assert.equal(validateProfile({name:'Direct',scheme:'direct',browser:key}).browser,key);
+    assert.equal(validateProfile({name:'Proxy',scheme:'http',host:'localhost',port:80,browser:key}).browser,key);
+  }
+  assert.throws(() => validateProfile({scheme:'direct',name:'Unsafe',browser:'../foo'}),/browser/i);
+});
+
+test('a running macOS profile cannot be reopened on a different gateway', async t => {
+  const root = await temporary(t);
+  await fs.symlink(require('node:os').hostname() + '-' + process.pid,path.join(root,'SingletonLock'));
+  const {assertProfileClosed} = require('../src/browsers.cjs');
+  await assert.rejects(async () => assertProfileClosed(root,'darwin'),/already open/i);
+});
+
+test('legacy Brave sessions stay with Brave and are never reused by Chrome', async t => {
+  const root = await temporary(t);
+  const legacy = path.join(root,'chrome-profiles','sample');
+  await fs.mkdir(path.join(legacy,'Default','BraveWallet'),{recursive:true});
+  const {profileDirectory} = require('../src/browsers.cjs');
+  assert.equal(await profileDirectory(root,'brave','sample'),legacy);
+  assert.notEqual(await profileDirectory(root,'chrome','sample'),legacy);
+  assert.equal(await profileDirectory(root,'chrome','normal'),path.join(root,'chrome-profiles','normal'));
+  const separate = path.join(root,'brave-profiles','sample');
+  await fs.mkdir(separate,{recursive:true});
+  assert.equal(await profileDirectory(root,'brave','sample'),separate);
+});
 async function temporary(t) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'desk-browser-'));
   t.after(() => fs.rm(home, {recursive:true, force:true}));
@@ -72,7 +103,7 @@ for (const [key,name,team] of [['brave','Brave Browser','KL8N8XSYF4'],['chrome',
       calls.push(path.basename(exe));
       if (exe.endsWith('/curl')) assert.match(args.at(-1), /^https:\/\/(github.com\/brave\/brave-browser|dl.google.com\/chrome)\//);
       if (exe.endsWith('/ditto')) {
-        const dir=path.join(args[1],'Contents','MacOS');
+        const dir=path.join(args.at(-1),'Contents','MacOS');
         await fs.mkdir(dir,{recursive:true});
         await fs.writeFile(path.join(dir,name),'fixture',{mode:0o755});
       }
@@ -97,11 +128,32 @@ for (const [key,name,team] of [['brave','Brave Browser','KL8N8XSYF4'],['chrome',
     skip:process.platform!=='darwin' || process.env.PROFILE_DESK_TEST_MAC_BROWSERS!=='1', timeout:900000
   },async t=>{
     const home = await temporary(t);
-    const app = await installBrowser(key,{platform:'darwin',home,env:process.env,progress:()=>{}});
+    // Optional local installer still goes through signature and Gatekeeper checks.
+    const image = process.env['PROFILE_DESK_TEST_' + key.toUpperCase() + '_DMG'];
+    const run = (file,args,options) => image && file === '/usr/bin/curl'
+      ? fs.copyFile(image,args[args.indexOf('--output')+1])
+      : execFile(file,args,options);
+    const app = await installBrowser(key,{platform:'darwin',home,env:process.env,progress:()=>{},run});
     const binary = path.join(app,'Contents','MacOS',name);
-    const flags = buildChromeArgs(path.join(home,'test profile'),null);
+    const directory = path.join(home,'test profile');
+    const flags = buildChromeArgs(directory,null);
     const [cmd,args] = launchCommand(binary,['--headless','--disable-background-networking','--dump-dom',...flags]);
-    await execFile(cmd,args,{timeout:60000});
+    // Some Brave releases remain running in headless mode after creating the profile.
+    const launch = execFile(cmd,args,{timeout:60000});
+    let closed = false;
+    launch.then(()=>{closed=true;},()=>{closed=true;});
+    for (let i=0; i<90 && !closed; i++) {
+      await new Promise(resolve=>setTimeout(resolve,500));
+      if (i < 24 || i % 10 !== 4 || !await fs.stat(path.join(directory,'Default')).catch(()=>null)) continue;
+      const lock = await fs.readlink(path.join(directory,'SingletonLock')).catch(()=>null);
+      const pid = Number(/-(\d+)$/.exec(lock)?.[1]);
+      if (!pid) continue;
+      const running = await execFile('/bin/ps',['-ww','-p',String(pid),'-o','command=']).catch(()=>null);
+      if (running?.stdout.includes('--user-data-dir='+directory) && running.stdout.includes(binary)) {
+        try { process.kill(pid,'SIGTERM'); } catch (e) { if (e.code!=='ESRCH') throw e; }
+      }
+    }
+    await launch;
     assert.ok((await fs.stat(path.join(home,'test profile','Default'))).isDirectory());
   });
 }

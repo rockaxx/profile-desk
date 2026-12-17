@@ -89,6 +89,15 @@
           <option value="socks5">SOCKS5 proxy</option>
           <option value="tor">Tor</option>
         </select>
+        <div id="browser-default">
+          <label class="form-label" for="browser">Preferred browser</label>
+          <select class="form-select" id="browser" name="browser">
+            <option value="brave">Brave</option>
+            <option value="chrome">Google Chrome</option>
+            <option value="chromium">Chromium</option>
+            <option value="edge">Microsoft Edge</option>
+          </select>
+        </div>
         <div id="tor-info" hidden>
           <strong id="tor-status"></strong>
           <div class="field-grid credentials">
@@ -466,6 +475,7 @@
           </label>
           <small class="meta">Credentials are stored encrypted on this device and used automatically by Manual SSH and Presets.</small>
           <p class="ssh-config-feedback" id="ssh-config-feedback" role="status" hidden></p>
+          <p class="meta" id="ssh-config-lock" hidden>Disconnect Manual SSH before saving changes.</p>
           <div class="ssh-config-actions">
             <button type="button" class="btn" id="ssh-config-test"><i class="ti ti-plug-connected" aria-hidden="true"></i> Test SSH</button>
             <button type="submit" class="btn btn-primary" id="ssh-config-save"><i class="ti ti-check" aria-hidden="true"></i> Save config</button>

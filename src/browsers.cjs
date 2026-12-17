@@ -6,7 +6,10 @@ const {installMacBundle} = require('./mac-install.cjs');
 const {chromeCandidates} = require('./core.cjs');
 
 const browsers = {
+  chromium: {name:'Chromium', windows:['Chromium','Application','chrome.exe']},
+  edge: {name:'Microsoft Edge', windows:['Microsoft','Edge','Application','msedge.exe']},
   brave: {
+    windows:['BraveSoftware','Brave-Browser','Application','brave.exe'],
     name:'Brave Browser', id:'com.brave.Browser', team:'KL8N8XSYF4', winget:'Brave.Brave',
     url:'https://github.com/brave/brave-browser/releases/latest/download/Brave-Browser-universal.dmg'
   },
@@ -17,22 +20,50 @@ const browsers = {
 };
 
 function browserSpec(key) {
-  if (typeof key !== 'string' || !Object.hasOwn(browsers, key)) throw Error('Choose Brave or Chrome.');
+  if (typeof key !== 'string' || !Object.hasOwn(browsers, key)) throw Error('Choose a supported browser.');
   return browsers[key];
 }
 
 function candidates(key, platform, env, home) {
-  browserSpec(key);
+  const {name, windows} = browserSpec(key);
   if (key === 'chrome') return chromeCandidates(platform, env, home);
   if (platform === 'darwin') {
     return ['/Applications', path.posix.join(home, 'Applications')].map(root =>
-      path.posix.join(root, 'Brave Browser.app/Contents/MacOS/Brave Browser'));
+      path.posix.join(root, name + '.app', 'Contents', 'MacOS', name));
   }
   if (platform === 'win32') {
     return [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter(Boolean).map(root =>
-      path.win32.join(root, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe').replaceAll('\\','/'));
+      path.win32.join(root, ...windows).replaceAll('\\','/'));
   }
   return [];
+}
+
+async function profileDirectory(root, key, id) {
+  browserSpec(key);
+  const standard = path.join(root,key + '-profiles',id);
+  if (key !== 'brave' && key !== 'chrome') return standard;
+  // Earlier builds launched Brave under chrome-profiles. Keep the original
+  // directory in place and never point both engines at the same data.
+  const legacy = path.join(root,'chrome-profiles',id);
+  const exists = file => fs.stat(file).then(() => true, error => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  if (!await exists(path.join(legacy,'Default','BraveWallet'))) return standard;
+  if (key === 'chrome') return path.join(root,'google-chrome-profiles',id);
+  return await exists(standard) ? standard : legacy;
+}
+
+async function assertProfileClosed(directory, platform = process.platform) {
+  if (platform !== 'darwin') return;
+  const lock = await fs.readlink(path.join(directory,'SingletonLock')).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  const pid = Number(/-(\d+)$/.exec(lock)?.[1]);
+  if (!pid || pid > 2147483647) return;
+  try { process.kill(pid,0); }
+  catch (error) { if (error.code === 'ESRCH') return; throw error; }
+  throw Error('This browser profile is already open. Quit its browser with Command-Q, then retry Open.');
 }
 
 async function executable(file) {
@@ -54,6 +85,7 @@ function launchCommand(file, args, platform = process.platform) {
 
 async function installBrowser(key, {platform, home, env, progress, run = execFile}) {
   const {name, id, team, winget, url} = browserSpec(key);
+  if (!url) throw Error('Install ' + name + ' manually, then try again.');
   if (platform === 'darwin') {
     return installMacBundle({
       home, run, progress, bundle:name + '.app',
@@ -89,9 +121,10 @@ function createBrowserManager({platform, env, home, update, check = executable, 
     return null;
   }
   async function ensure(key, allowInstall) {
-    const {name} = browserSpec(key);
+    const {name,url} = browserSpec(key);
     const file = await find(key);
     if (file) return file;
+    if (!url) throw Error('Install ' + name + ' manually, then try again.');
     if (pending.has(key)) return pending.get(key);
     if (allowInstall !== true) throw Error(name + ' not found. Choose Install & Open to install it.');
     let phase = 'Preparing ' + name + '…';
@@ -117,4 +150,4 @@ function createBrowserManager({platform, env, home, update, check = executable, 
   return {find, ensure};
 }
 
-module.exports = {candidates, createBrowserManager, installBrowser, launchCommand};
+module.exports = {candidates, createBrowserManager, installBrowser, launchCommand, profileDirectory, assertProfileClosed};
