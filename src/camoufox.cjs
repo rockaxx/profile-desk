@@ -791,6 +791,17 @@ class CamoufoxManager {
               }, config, browser, label, routeTag, { inTransition, actionToken: token });
               return { filled: null, ...outcomeRes };
             }
+            if (disc?.kind === 'evaluate_outcome' && this.classifyPage) {
+              this.phase = 'evaluate';
+              const outcome = await this.classifyPage(page, config, {
+                dialogs: this.dialogs,
+                initialUrl: config.targetUrl,
+                signal
+              });
+              if (!this.isActionAlive(token, browser, config.id)) return { filled: null, aborted: true };
+              const outcomeRes = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition, actionToken: token });
+              return { filled: null, ...outcomeRes };
+            }
             if (disc?.kind === 'awaiting_email_code') {
               this.enterAwaitingEmailCode(page, config, browser, label, routeTag, disc.reason || 'Waiting for email one-time code (OTP)');
               return { filled: { filledCount: 0 }, awaitingEmailCode: true };

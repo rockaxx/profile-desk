@@ -1169,3 +1169,50 @@ test('Country / legal-residence <select> with 240+ countries always chooses Unit
   assert.equal(plan.length, 1);
   assert.equal(plan[0].value, 'US');
 });
+
+test('vBulletin flagged-by-screening-partner message with Forum Jump + Go is classified as blocked and NEVER clicks Forum Jump Go', async () => {
+  const flaggedPage = createStatefulMockPage([
+    {
+      url: 'https://www.corvetteforum.com/forums/register.php?step=addmember',
+      title: 'CorvetteForum - vBulletin Message',
+      bodySnippet: 'vBulletin Message "Your registration has been flagged by our third-party screening partner, We apologize if this seems to be an error and please go here to remove yourself from the filter and continue the registration process." Forum Jump User Control Panel Go',
+      containers: [
+        {
+          formIndex: 0,
+          inModal: false,
+          action: 'forumdisplay.php',
+          heading: 'Forum Jump',
+          submitTexts: ['Go'],
+          bodyText: 'Forum Jump User Control Panel Go',
+          controls: [
+            { tag: 'select', type: 'select', name: 'f', label: 'Forum Jump' }
+          ]
+        }
+      ],
+      clickables: [
+        { key: 'go_btn', tag: 'input', type: 'submit', text: 'Go', context: 'Forum Jump User Control Panel Go', nextState: 0 }
+      ]
+    }
+  ]);
+
+  // 1. AI returns blocked (never fill_form or click Go!)
+  const aiRes = await discoverRegistrationForm(flaggedPage, {
+    aiSettings: { enabled: true, provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini', apiKey: 'test-key' },
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ action: 'blocked', reason: 'Registration flagged by third-party screening partner' }) } }]
+      })
+    })
+  });
+  assert.equal(aiRes.found, false);
+  assert.equal(aiRes.kind, 'blocked');
+  assert.deepEqual(flaggedPage.clickedKeys, []);
+
+  // 2. Offline heuristic also recognizes flagged registration as blocked
+  const heur = classifyResponseHeuristic({
+    title: 'vBulletin Message',
+    bodyText: 'Your registration has been flagged by our third-party screening partner.'
+  });
+  assert.equal(heur.status, 'blocked');
+});

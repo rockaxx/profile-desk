@@ -1022,7 +1022,10 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
       const looksLogin = /(log[\s-]*in|sign[\s-]*in)/i.test(`${meta} ${heading} ${submitTxt}`) && !looksRegister;
       const isBareLogin = pwCount === 1 && !hasDobOrTerms && !hasNewPw && !(hasEmail && hasUser) && (looksLogin || hasRemember || hasForgot);
 
-      if (isBareLogin) return { score: -100, controls };
+      const isNavOrJumpForm = /(forumjump|forum\s*jump|forumdisplay|quick\s*nav|jump\s*to|search|newsletter|subscribe|sort\s*by|filter)/i.test(`${meta} ${heading} ${submitTxt} ${containerText.slice(0, 140)}`) && !looksRegister && !(hasEmail && hasUser) && pwCount === 0;
+      const isOnlySelectJump = controls.every(c => c.tagName === 'SELECT') && controls.length <= 2 && !hasDobOrTerms && !looksRegister;
+
+      if (isBareLogin || isNavOrJumpForm || isOnlySelectJump) return { score: -100, controls };
 
       let score = controls.length;
       if (inModal) score += 35;
@@ -1699,7 +1702,7 @@ async function clickOtpSubmitButton(page) {
   }
 }
 
-const BLOCKED_RESPONSE_PATTERN = /(registration\s*(was\s*|has\s*been\s*|is\s*)?(denied|rejected|disabled|refused|blocked|disallowed|prohibited)|not\s*(permitted|allowed)\s*to\s*register|cannot\s*register|unable\s*to\s*register|denied\s*due\s*to|policy\s*against\s*spam|stopforumspam|blacklisted|blacklist|(?:rejected|flagged|detected|identified|marked|blocked)\s*(?:as|for)\s*spam|suspected\s*spam|known\s*spam|spam\s*(?:filter|protection|block|account|registration|database|bot|activity|score|check\s*failed)|\bspammer(s)?\b|ip\s*(address\s*)?(is\s*|has\s*been\s*)?(banned|blocked|blacklisted|flagged)|you\s*have\s*been\s*(banned|blocked)|access\s*(is\s*)?(denied|forbidden|blocked|restricted)|403\s*forbidden|\bforbidden\b|\bblocked\b|too\s*many\s*(attempts|requests)|(proxy|vpn)\s*(is\s*)?(not\s*allowed|detected|blocked)|suspicious\s*activity|security\s*(block|policy|violation)|bot\s*(detected|blocked)|cannot\s*register\s*from\s*this\s*ip)/i;
+const BLOCKED_RESPONSE_PATTERN = /(registration\s*(was\s*|has\s*been\s*|is\s*)?(denied|rejected|disabled|refused|blocked|disallowed|prohibited|flagged)|flagged\s+by\s+(?:our\s+|a\s+)?(?:third-?party\s+)?(?:screening|security|spam|anti-?spam|fraud)|not\s*(permitted|allowed)\s*to\s*register|cannot\s*register|unable\s*to\s*register|denied\s*due\s*to|policy\s*against\s*spam|stopforumspam|blacklisted|blacklist|(?:rejected|flagged|detected|identified|marked|blocked)\s*(?:as|for)\s*spam|suspected\s*spam|known\s*spam|spam\s*(?:filter|protection|block|account|registration|database|bot|activity|score|check\s*failed)|\bspammer(s)?\b|ip\s*(address\s*)?(is\s*|has\s*been\s*)?(banned|blocked|blacklisted|flagged)|you\s*have\s*been\s*(banned|blocked)|access\s*(is\s*)?(denied|forbidden|blocked|restricted)|403\s*forbidden|\bforbidden\b|\bblocked\b|too\s*many\s*(attempts|requests)|(proxy|vpn)\s*(is\s*)?(not\s*allowed|detected|blocked)|suspicious\s*activity|security\s*(block|policy|violation)|bot\s*(detected|blocked)|cannot\s*register\s*from\s*this\s*ip)/i;
 
 const TO_BE_APPROVED_PATTERN = /(awaiting\s*(moderation|approval|administrator|admin|moderator|staff)|administrator(s)?\s*(must|will|needs?\s*to)\s*(approve|review|activate)|moderator(s)?\s*(must|will|needs?\s*to)\s*(approve|review|activate)|account\s*(is\s*|will\s*be\s*)?(currently\s*)?(being\s*)?(reviewed|moderated|approved|checked)\s*(by\s*(a\s*|our\s*)?(moderator|admin|administrator|staff))?|under\s*(manual\s*|moderator\s*|admin\s*)?review|pending\s*(admin|administrator|moderator|manual|staff)?\s*(approval|review|moderation)|manually\s*(approved|reviewed)|review\s*your\s*(account|registration|application)|moderation\s*queue)/i;
 
@@ -1911,6 +1914,9 @@ async function findUnfilledFormFields(page) {
               const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
               const inModal = Boolean(modalRoot && isVisible(modalRoot));
               const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
+              const formText = (form.innerText || '').slice(0, 160).toLowerCase();
+              if (/(forumjump|forum\s*jump|forumdisplay|quick\s*nav|jump\s*to|newsletter|subscribe)/i.test(`${meta} ${formText}`) && !/register|signup/i.test(meta)) continue;
+              if (controls.every(c => c.tagName === 'SELECT') && controls.length <= 2 && !/register|signup|birth|dob/i.test(`${meta} ${formText}`)) continue;
               let score = controls.length;
               if (inModal) score += 35;
               if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
@@ -2036,12 +2042,17 @@ async function clickRegistrationSubmit(page) {
         const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
         const inModal = Boolean(modalRoot && isVisible(modalRoot));
         const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
+        const formText = (form.innerText || '').slice(0, 160).toLowerCase();
         const inputs = Array.from(form.querySelectorAll('input, select, textarea')).filter(el => isVisible(el) && !['hidden', 'submit', 'button'].includes((el.type || '').toLowerCase()));
         if (!inputs.length) continue;
+        // Never pick Forum Jump / Quick Navigation / Search / Newsletter forms as a registration submit target!
+        if (/(forumjump|forum\s*jump|forumdisplay|quick\s*nav|jump\s*to|newsletter|subscribe)/i.test(`${meta} ${formText}`) && !/register|signup/i.test(meta)) continue;
+        const hasAuthInput = inputs.some(c => /(email|confirm|password|user|birth|dob|agree|terms)/i.test([c.name, c.id, c.type, c.placeholder].join(' ')));
+        if (!hasAuthInput && !/(register|signup|sign-up|create.?account|newuser|regform)/i.test(meta)) continue;
         let score = inputs.length;
         if (inModal) score += 35;
         if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
-        if (inputs.some(c => /(email|confirm|password)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
+        if (hasAuthInput) score += 12;
         if (/(login|signin|search)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
         if (!inModal && form.closest('header, nav, footer')) score -= 18;
         if (score > bestScore) {
@@ -2062,10 +2073,13 @@ async function clickRegistrationSubmit(page) {
       if (scope === document && btn.closest('header, nav, footer')) continue;
       const type = (btn.getAttribute('type') || (btn.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase();
       const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-      if (/(reset|cancel|clear|back|close|dismiss|login|log in|sign in|search)/i.test(text) && !/register|sign up|create/i.test(text)) continue;
+      if (/^(go|jump|search|find|filter|sort|subscribe)$/.test(text)) continue;
+      if (/(reset|cancel|clear|back|close|dismiss|login|log in|sign in|search|forum\s*jump)/i.test(text) && !/register|sign[\s-]*up|create/i.test(text)) continue;
+      const explicitRegText = /(complete\s*(registration|sign[\s-]*up)|register|sign[\s-]*up|create\s*(an?\s*)?account|join|finish|submit|continue)/i.test(text);
+      if (scope === document && !explicitRegText) continue;
       let s = 0;
       if (type === 'submit') s += 10;
-      if (/(complete\s*(registration|sign[\s-]*up)|register|sign[\s-]*up|create\s*(an?\s*)?account|join|finish|submit|continue)/i.test(text)) s += 15;
+      if (explicitRegText) s += 15;
       if (s > bestBtnScore) {
         bestBtnScore = s;
         bestBtn = btn;

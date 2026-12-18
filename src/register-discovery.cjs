@@ -508,7 +508,29 @@ async function inspectPageRegistrationState(page) {
     }
 
     const title = document.title || '';
-    const bodySnippet = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 700);
+    // Read main page content / message boxes FIRST without header/nav/footer clutter so AI always sees vBulletin Message / alerts!
+    const noticeBits = [];
+    for (const box of document.querySelectorAll('[role="alert"], [role="dialog"], .ui-dialog, .blockMessage, .blockbody .blockrow, .blockbody .restore, .standard_error, .alert, .notice, .panel-body')) {
+      if (!isVisible(box) || box.closest('header, nav, footer, #navbar, .navbar')) continue;
+      const txt = (box.innerText || '').replace(/\s+/g, ' ').trim();
+      if (txt.length >= 10 && txt.length <= 800 && !noticeBits.includes(txt)) {
+        noticeBits.push(txt);
+        if (noticeBits.length >= 4) break;
+      }
+    }
+    let mainSnippet = '';
+    const mainEl = document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper');
+    if (mainEl) {
+      mainSnippet = (mainEl.innerText || '').replace(/\s+/g, ' ').trim();
+    } else if (document.body) {
+      const clone = document.body.cloneNode(true);
+      clone.querySelectorAll('header, nav, footer, #navbar, .navbar, script, style, noscript').forEach(n => n.remove());
+      mainSnippet = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    if (!mainSnippet) {
+      mainSnippet = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+    }
+    const bodySnippet = (noticeBits.length ? `${noticeBits.join(' | ')} — ${mainSnippet}` : mainSnippet).slice(0, 1600);
     const visibleLinksCount = Array.from(document.querySelectorAll('a, button')).filter(isVisible).length;
 
     // Detect OAuth / Auth-method-picker Login modal with NO inputs yet (e.g. "Let's get you signed in" + "Log in with Google" + "Don't have an account? Sign up")
@@ -692,7 +714,7 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
   }
   const pageUrl = state?.pageUrl || '';
   const pageTitle = String(state?.pageTitle || '').slice(0, 160);
-  const pageSummary = String(state?.pageSummary || '').slice(0, 700);
+  const pageSummary = String(state?.pageSummary || '').slice(0, 1400);
 
   const visibleForms = (state?.containers ?? []).slice(0, 12).map((c, idx) => ({
     formIndex: Number.isInteger(c.formIndex) ? c.formIndex : idx,
@@ -746,10 +768,11 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
     'Analyze the ENTIRE current page (URL, title, visible text, ALL visible forms, and ALL clickable items) and decide the SINGLE right action right now.',
     '',
     'Possible actions (return EXACTLY ONE):',
-    '- {"action": "fill_form", "formIndex": <number>, "reason": "<short reason>"}: ONLY when visibleForms[formIndex] is a REAL NEW USER REGISTRATION form ready to be filled (e.g. asking for new account details like Username + Email + Password, or Email + Username + Terms, or Email-first account signup). NEVER choose fill_form for a newsletter box ("Receive the Latest News" / "Subscribe"), a site search bar, a Login form, a pricing table, or an email OTP code screen!',
-    '- {"action": "click", "index": <number>, "reason": "<short reason>"}: Click clickableItems[index] to move closer to the FREE email registration form.',
+    '- {"action": "fill_form", "formIndex": <number>, "reason": "<short reason>"}: ONLY when visibleForms[formIndex] is a REAL NEW USER REGISTRATION form ready to be filled (e.g. asking for new account details like Username + Email + Password, or Email + Username + Terms, or Email-first account signup). NEVER choose fill_form for a newsletter box ("Receive the Latest News" / "Subscribe"), a "Forum Jump" navigation dropdown with "Go", a site search bar, a Login form, a pricing table, or an email OTP code screen!',
+    '- {"action": "click", "index": <number>, "reason": "<short reason>"}: Click clickableItems[index] to move closer to the FREE email registration form. NEVER click "Forum Jump", "Go", "User Control Panel", or unrelated forum links!',
     '- {"action": "awaiting_email_code", "reason": "<short reason>"}: The page is actively asking the user to type a real-time one-time code (OTP) sent to their email.',
-    '- {"action": "blocked", "reason": "<short reason>"}: The website permanently blocked/banned access on this IP/ASN/proxy (e.g. Cloudflare Error 1005/1006/1007/1009/1020, "Access denied", "has banned the autonomous system number (ASN)", "has banned your IP", "Sorry, you have been blocked", "403 Forbidden"). Returning "blocked" triggers automatic proxy rotation!',
+    '- {"action": "blocked", "reason": "<short reason>"}: The website blocked, denied, banned, or flagged access OR registration on this IP/ASN/proxy/screening filter (e.g. Cloudflare Error 1005/1006/1007/1009/1020, "Access denied", "has banned the autonomous system number (ASN)", "Your registration has been flagged by our third-party screening partner", "Registration denied", "policy against spammers", "Sorry, you have been blocked", "403 Forbidden"). Returning "blocked" triggers automatic proxy rotation!',
+    '- {"action": "evaluate_outcome", "reason": "<short reason>"}: The page shows a post-registration confirmation/status message (e.g. "Thank you for registering", "check your email to activate", "awaiting administrator/moderator approval") with no registration form left to fill.',
     '- {"action": "wait", "reason": "<short reason>"}: ONLY for temporary loading/verification checks ("Just a moment...", "Checking your browser") that resolve by themselves.',
     '- {"action": "stop", "reason": "<short reason>"}: No registration form and no clickable path to registration exists on this page.',
     '',
@@ -805,7 +828,7 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
         }
       }
     }
-    if (action === 'awaiting_email_code' || action === 'blocked' || action === 'wait' || action === 'stop') {
+    if (action === 'awaiting_email_code' || action === 'blocked' || action === 'evaluate_outcome' || action === 'wait' || action === 'stop') {
       return { action, reason };
     }
   } catch {
@@ -951,6 +974,9 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
         }
         if (decision.action === 'blocked') {
           return { found: false, kind: 'blocked', inModal: false, reason: decision.reason || 'Access denied / IP or ASN banned', viaAi: true, steps };
+        }
+        if (decision.action === 'evaluate_outcome') {
+          return { found: false, kind: 'evaluate_outcome', inModal: false, reason: decision.reason || '', viaAi: true, steps };
         }
         if (decision.action === 'wait') {
           return { found: false, kind: 'challenge', inModal: false, reason: decision.reason, viaAi: true, steps };
