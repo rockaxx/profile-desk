@@ -364,6 +364,8 @@ class CamoufoxManager {
     this.sequenceActive = false;
     this.stopRequested = false;
     this.runToken = 0;
+    this.attemptToken = 0;
+    this.rotating = false;
     this.transition = Promise.resolve();
     this.state = {
       status: 'idle',
@@ -670,6 +672,8 @@ class CamoufoxManager {
   }
 
   async closeBrowserOnly() {
+    this.attemptToken++;
+    this.rotating = false;
     this.abortActiveAction();
     const browser = this.browser;
     const cleanup = this.routeCleanup;
@@ -694,7 +698,7 @@ class CamoufoxManager {
   }
 
   async applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition = false, actionToken = null } = {}) {
-    if (!outcome || this.paused || this.stopRequested || this.browser !== browser || this.state.activeConfigId !== config.id) {
+    if (this.rotating || !outcome || this.paused || this.stopRequested || this.browser !== browser || this.state.activeConfigId !== config.id) {
       return { handled: false };
     }
     if (actionToken !== null && actionToken !== this.actionToken) {
@@ -711,6 +715,10 @@ class CamoufoxManager {
 
       const nextFallback = this.getNextBlockedFallback(config, this.activeRouteIndex, credMode);
       if (nextFallback) {
+        // Lock rotation synchronously & abort in-flight actions so stale page.on('load') or
+        // duplicate classify calls from the dying browser can NEVER double-rotate or clobber Direct!
+        this.rotating = true;
+        this.abortActiveAction();
         const rotationMsg = nextFallback.credentialMode === 'secondary'
           ? `${label} blocked on ${routeTag} — all routes blocked, retrying on Direct with secondary credentials…`
           : `${label} blocked on ${routeTag} — rotating to next route (#${nextFallback.startIndex + 1})…`;
@@ -722,8 +730,9 @@ class CamoufoxManager {
           return { handled: true, nextFallback, lastBlockedOutcome: outcome };
         }
         const expectedToken = this.runToken;
+        const expectedAttemptToken = this.attemptToken;
         void this.enqueue(async () => {
-          if (this.stopRequested || this.runToken !== expectedToken || !this.sequenceActive || this.state.activeConfigId !== config.id) {
+          if (this.stopRequested || this.runToken !== expectedToken || this.attemptToken !== expectedAttemptToken || !this.sequenceActive || this.state.activeConfigId !== config.id) {
             return this.getState();
           }
           return this.launchForConfig(this.activeConfig || config, {
@@ -735,6 +744,8 @@ class CamoufoxManager {
         return { handled: true, rotating: true };
       }
 
+      this.rotating = true;
+      this.abortActiveAction();
       await this.finalizeBlocked(config, outcome, routeTag);
       return { handled: true, finalized: true };
     }
@@ -1317,6 +1328,7 @@ class CamoufoxManager {
     // Always close any previous Camoufox browser so each config/route launches
     // a dedicated browser instance with its own proxy settings and clean cookies.
     await this.closeBrowserOnly();
+    const myAttemptToken = this.attemptToken;
 
     if (!config) {
       this.sequenceActive = false;
@@ -1573,11 +1585,49 @@ class CamoufoxManager {
       });
 
       let navNotice = '';
+      let navFatalNetworkError = '';
       if (config.targetUrl && typeof page.goto === 'function') {
         try {
           await page.goto(config.targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
         } catch (navError) {
-          navNotice = navError.message;
+          navNotice = navError?.message || String(navError || '');
+          const isNetErr = /(NS_ERROR_NET_TIMEOUT|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_PROXY_CONNECTION_REFUSED|NS_ERROR_NET_RESET|NS_ERROR_NET_INTERRUPT|NS_ERROR_UNKNOWN_HOST|PR_CONNECT_RESET_ERROR|PR_END_OF_FILE_ERROR|SEC_ERROR_|SSL_ERROR_|ERR_TIMED_OUT|ERR_CONNECTION_|ERR_PROXY_|Timeout\s+\d+ms\s+exceeded)/i.test(navNotice);
+          if (isNetErr) {
+            // Confirm page didn't actually load usable content before rotating on timeout/network error
+            let loadedUsableContent = false;
+            if (typeof page.evaluate === 'function') {
+              loadedUsableContent = await page.evaluate(() => {
+                const url = String(window.location?.href || '');
+                const title = String(document.title || '');
+                const text = String(document.body?.innerText || '').trim();
+                if (/^about:(blank|neterror)/i.test(url)) return false;
+                if (/(problem loading page|the connection has timed out|taking too long to respond|unable to connect|the connection was reset|the proxy server is refusing connections)/i.test(`${title} ${text}`)) {
+                  return false;
+                }
+                return text.length > 200;
+              }).catch(() => false);
+            }
+            if (!loadedUsableContent) {
+              navFatalNetworkError = navNotice.slice(0, 160);
+            }
+          }
+        }
+      }
+
+      if (navFatalNetworkError) {
+        const netOutcome = await this.applyClassifiedOutcome({
+          status: 'blocked',
+          reason: `Connection failed / timed out on ${routeTag}: ${navFatalNetworkError}`,
+          source: 'network-timeout'
+        }, config, browser, label, routeTag, { inTransition: true });
+        if (netOutcome.nextFallback) {
+          return {
+            nextFallback: netOutcome.nextFallback,
+            lastBlockedOutcome: netOutcome.lastBlockedOutcome
+          };
+        }
+        if (netOutcome.finalized) {
+          return { finalized: true };
         }
       }
 
@@ -1588,7 +1638,7 @@ class CamoufoxManager {
         // - If waiting for manual submit (after CAPTCHA), classify the post-submit response!
         // - Otherwise (e.g. Cloudflare -> form or Step 1 rules -> Step 2 form), auto-fill the newly loaded form!
         page.on?.('load', () => {
-          if (this.paused || this.stopRequested || this.browser !== browser || this.state.activeConfigId !== config.id) return;
+          if (this.rotating || this.attemptToken !== myAttemptToken || this.paused || this.stopRequested || this.browser !== browser || this.state.activeConfigId !== config.id) return;
           if (initialFillActive) {
             if (!this.autoSubmitAttempted) pendingLoadDuringInitialFill = true;
             return;
@@ -1614,6 +1664,12 @@ class CamoufoxManager {
               let retryAfterManualAttention = false;
               let fillNextStepAfterOtp = false;
               try {
+                // Brief settle wait so fast Direct post-submit redirects / AJAX popups / Cloudflare
+                // checks finish rendering before AI evaluates the response!
+                if (typeof page.waitForTimeout === 'function') {
+                  await page.waitForTimeout(1100).catch(() => {});
+                }
+                if (!this.isActionAlive(loadToken, browser, config.id) || this.rotating || this.attemptToken !== myAttemptToken) return;
                 this.setState({
                   status: 'running',
                   paused: false,
@@ -1626,7 +1682,7 @@ class CamoufoxManager {
                   initialUrl: config.targetUrl,
                   signal: loadSignal
                 });
-                if (!this.isActionAlive(loadToken, browser, config.id)) return;
+                if (!this.isActionAlive(loadToken, browser, config.id) || this.rotating || this.attemptToken !== myAttemptToken) return;
                 const res = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition: false, actionToken: loadToken });
                 if (!res.handled && outcome?.status === 'needs_attention' && this.isActionAlive(loadToken, browser, config.id)) {
                   if (wasAwaitingOtp && this.fillPage) {

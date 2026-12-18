@@ -55,7 +55,7 @@ const PRE_REG_AGREE_PATTERN = /\b(i\s+agree(\s+to\s+(these|the)\s+(terms|rules|c
 
 const CHALLENGE_PAGE_PATTERN = /(just a moment|checking your browser|verify you are human|ddos-guard|enable javascript and cookies to continue)/i;
 
-const HARD_ACCESS_BLOCKED_PATTERN = /(error\s*10(05|06|07|08|09|10|15|20)\b|has\s+banned\s+the\s+autonomous\s+system\s+number|has\s+banned\s+your\s+ip|access\s+denied[\s\S]{0,200}(banned|cloudflare|ray\s*id|error\s*10\d\d|403|forbidden|blocked)|sorry,\s*you\s+have\s+been\s+blocked|you\s+are\s+unable\s+to\s+access|403\s*forbidden)/i;
+const HARD_ACCESS_BLOCKED_PATTERN = /(error\s*10(05|06|07|08|09|10|15|20)\b|error\s*52[0-6]\b|has\s+banned\s+the\s+autonomous\s+system\s+number|has\s+banned\s+your\s+ip|access\s+denied[\s\S]{0,200}(banned|cloudflare|ray\s*id|error\s*10\d\d|403|forbidden|blocked)|sorry,\s*you\s+have\s+been\s+blocked|you\s+are\s+unable\s+to\s+access|403\s*forbidden|problem\s+loading\s+page|the\s+connection\s+has\s+timed\s+out|taking\s+too\s+long\s+to\s+respond|unable\s+to\s+connect|the\s+connection\s+was\s+reset|the\s+proxy\s+server\s+is\s+refusing\s+connections|secure\s+connection\s+failed|pr_connect_reset_error|pr_end_of_file_error|ns_error_net_timeout|ns_error_connection_refused|ns_error_proxy_connection_refused|err_timed_out|err_connection_timed_out|err_connection_refused|err_connection_reset|err_proxy_connection_failed|502\s*bad\s*gateway|503\s*service\s*unavailable|504\s*gateway\s*timeout)/i;
 
 /**
  * Strictly classify a candidate form / modal container as:
@@ -559,10 +559,12 @@ async function inspectPageRegistrationState(page) {
     };
   });
 
-  // Detect permanent IP / ASN / WAF block pages (e.g. Cloudflare Error 1005 Access denied)
+  // Detect permanent IP / ASN / WAF block pages OR browser network/timeout error pages ("Problem loading page", "The connection has timed out")
   const challengeText = `${raw.title} ${raw.bodySnippet}`;
-  if (HARD_ACCESS_BLOCKED_PATTERN.test(challengeText) && raw.containers.length === 0) {
-    const reason = (raw.bodySnippet || raw.title || 'Access denied / IP or ASN banned').slice(0, 180);
+  const isBrowserNetError = /^about:neterror/i.test(pageUrl) ||
+    /(problem\s+loading\s+page|the\s+connection\s+has\s+timed\s+out|taking\s+too\s+long\s+to\s+respond|unable\s+to\s+connect|the\s+connection\s+was\s+reset|the\s+proxy\s+server\s+is\s+refusing\s+connections|secure\s+connection\s+failed)/i.test(challengeText);
+  if (isBrowserNetError || (HARD_ACCESS_BLOCKED_PATTERN.test(challengeText) && raw.containers.length === 0)) {
+    const reason = (raw.bodySnippet || raw.title || 'Access denied / connection timed out').slice(0, 180);
     return { kind: 'blocked', inModal: false, best: null, reason, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet, containers: [] };
   }
 
@@ -797,7 +799,7 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
     '- {"action": "fill_form", "formIndex": <number>, "reason": "<short reason>"}: ONLY when visibleForms[formIndex] is a REAL NEW USER REGISTRATION form ready to be filled (e.g. asking for new account details like Username + Email + Password, or Email + Username + Terms, or Email-first account signup). NEVER choose fill_form for a newsletter box ("Receive the Latest News" / "Subscribe"), a "Forum Jump" navigation dropdown with "Go", a site search bar, a Login form, a pricing table, or an email OTP code screen!',
     '- {"action": "click", "index": <number>, "reason": "<short reason>"}: Click clickableItems[index] to move closer to the FREE email registration form. NEVER click "Forum Jump", "Go", "User Control Panel", or unrelated forum links!',
     '- {"action": "awaiting_email_code", "reason": "<short reason>"}: The page is actively asking the user to type a real-time one-time code (OTP) sent to their email.',
-    '- {"action": "blocked", "reason": "<short reason>"}: The website blocked, denied, banned, or flagged access OR registration on this IP/ASN/proxy/screening filter (e.g. Cloudflare Error 1005/1006/1007/1009/1020, "Access denied", "has banned the autonomous system number (ASN)", "Your registration has been flagged by our third-party screening partner", "Registration denied", "policy against spammers", "Sorry, you have been blocked", "403 Forbidden"). Returning "blocked" triggers automatic proxy rotation!',
+    '- {"action": "blocked", "reason": "<short reason>"}: The website blocked, denied, banned, or flagged access OR registration on this IP/ASN/proxy/screening filter, OR the browser failed to connect/load the site on this route (e.g. Cloudflare Error 1005/1006/1007/1009/1020/520-526, "Access denied", "has banned the autonomous system number (ASN)", "Your registration has been flagged by our third-party screening partner", "Registration denied", "policy against spammers", "Sorry, you have been blocked", "403 Forbidden", "Problem loading page", "The connection has timed out", "Unable to connect", "The connection was reset", "The proxy server is refusing connections", "502/503/504"). Returning "blocked" triggers automatic proxy rotation! NEVER return "blocked" if a working registration form or Register/Sign up/Agree button is present on the page (even if forum rules warn about spammers or proxies), and NEVER return "blocked" for temporary Cloudflare "Just a moment..." loading checks (return "wait" for those)!',
     '- {"action": "evaluate_outcome", "reason": "<short reason>"}: The page shows a post-registration confirmation/status message (e.g. "Thank you for registering", "check your email to activate", "awaiting administrator/moderator approval") with no registration form left to fill.',
     '- {"action": "wait", "reason": "<short reason>"}: ONLY for temporary loading/verification checks ("Just a moment...", "Checking your browser") that resolve by themselves.',
     '- {"action": "stop", "reason": "<short reason>"}: No registration form and no clickable path to registration exists on this page.',
@@ -998,6 +1000,12 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
     }
     if (!state) {
       return { found: false, kind: 'error', inModal: false, steps };
+    }
+
+    // Browser network/timeout error pages (e.g. "Problem loading page" / "The connection has timed out")
+    // have no real website content at all — immediately rotate route without wasting an AI call!
+    if (state.kind === 'blocked' && (/^about:neterror/i.test(state.pageUrl || '') || /(problem\s+loading\s+page|the\s+connection\s+has\s+timed\s+out|taking\s+too\s+long\s+to\s+respond|unable\s+to\s+connect|the\s+connection\s+was\s+reset|the\s+proxy\s+server\s+is\s+refusing\s+connections)/i.test(`${state.pageTitle || ''} ${state.reason || ''}`))) {
+      return { found: false, kind: 'blocked', inModal: false, reason: state.reason || 'Connection timed out / problem loading page', steps };
     }
 
     if (state.kind === 'blocked' && !hasAiProvider) {

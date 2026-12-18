@@ -43,6 +43,7 @@ const {
   detectPageAntiBotGate,
   findUnfilledFormFields,
   clickRegistrationSubmit,
+  waitWhileTemporaryChallengeLoading,
   capturePageResponse,
   classifyRegistrationResponse
 } = require('./ai-filler.cjs');
@@ -137,6 +138,8 @@ const camoufox = new CamoufoxManager({
     return { clicked: true, outcome };
   },
   classifyPage: async (page, _config, { dialogs, initialUrl, signal }) => {
+    await waitWhileTemporaryChallengeLoading(page, signal, 20);
+    if (signal?.aborted) return null;
     const snapshot = await capturePageResponse(page, dialogs, initialUrl);
     if (signal?.aborted) return null;
     const aiSettings = await aiStore.getRuntime();

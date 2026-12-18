@@ -1422,3 +1422,153 @@ test('CorvetteForum newsletter box with Privacy Policy / withdraw consent checkb
   assert.equal(fillCalls, 0);
   await mgr.stop();
 });
+
+test('Browser connection timeout ("Problem loading page / The connection has timed out") rotates as blocked', async () => {
+  // 1. Discovery immediately marks Firefox neterror page as blocked (no wasted click on Try Again!)
+  const timeoutPage = createStatefulMockPage([
+    {
+      url: 'https://camaro5.com/',
+      title: 'Problem loading page',
+      bodySnippet: 'The connection has timed out. The server at camaro5.com is taking too long to respond. Try Again',
+      containers: [],
+      clickables: [{ key: 'retry', tag: 'button', text: 'Try Again', nextState: 0 }]
+    }
+  ]);
+  const discRes = await discoverRegistrationForm(timeoutPage, {
+    aiSettings: { enabled: true, provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash', apiKey: 'test-key' }
+  });
+  assert.equal(discRes.found, false);
+  assert.equal(discRes.kind, 'blocked');
+  assert.deepEqual(timeoutPage.clickedKeys, []);
+
+  // 2. page.goto throwing NS_ERROR_NET_TIMEOUT automatically rotates Gateway -> VPS -> Direct!
+  const tried = [];
+  const mgr = new CamoufoxManager({
+    resolveRoute: async (_cfg, _prog, { startIndex = 0 } = {}) => {
+      tried.push(startIndex);
+      return {
+        profileId: startIndex === 0 ? 'gw' : 'vps',
+        name: startIndex === 0 ? 'Gateway Proxy' : 'VPS Proxy',
+        scheme: 'socks5',
+        ip: startIndex === 0 ? '1.1.1.1' : '2.2.2.2',
+        priorityIndex: startIndex
+      };
+    },
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://camaro5.com/',
+          goto: async () => {
+            if (tried.length === 1) throw Error('page.goto: NS_ERROR_NET_TIMEOUT at https://camaro5.com/');
+          },
+          evaluate: async () => false,
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    discoverPage: async () => ({ found: true, kind: 'registration', inModal: false, steps: [] }),
+    fillPage: async () => ({ filledCount: 3, configCount: 3, aiCount: 0 })
+  });
+
+  await mgr.start({
+    id: 'cfg-camaro-timeout',
+    sequenceNumber: 1,
+    name: 'Camaro5',
+    targetUrl: 'https://camaro5.com/',
+    status: 'not_started',
+    connectionPriority: [
+      { profileId: 'gw', profileName: 'Gateway Proxy' },
+      { profileId: 'vps', profileName: 'VPS Proxy' }
+    ]
+  });
+  assert.deepEqual(tried, [0, 1], 'NS_ERROR_NET_TIMEOUT on route #1 must rotate automatically to route #2');
+  await mgr.stop();
+});
+
+test('Concurrent duplicate blocked events during VPS -> Direct rotation never clobber Direct (primary), and open form rules are never false-blocked', async () => {
+  // 1. Open registration form mentioning spammers/VPN in forum rules is NEVER classified as blocked by heuristic
+  const openFormWithSpamRule = classifyResponseHeuristic({
+    title: 'Register - Forum',
+    stillHasRegForm: true,
+    bodyText: 'Create your account. Note: We have a strict policy against spammers and VPN/proxy abusers. Username Email Password'
+  });
+  assert.equal(openFormWithSpamRule.status, 'needs_attention');
+
+  // 2. Duplicate blocked triggers on VPS Proxy only rotate ONCE to Direct (primary), NOT straight to Secondary!
+  const launchedModes = [];
+  let activeBrowserRef = null;
+  const mgr = new CamoufoxManager({
+    resolveRoute: async (_cfg, _prog, { startIndex = 0, directOnly = false } = {}) => {
+      if (directOnly) {
+        launchedModes.push('direct-secondary');
+        return { profileId: 'direct', name: 'Direct', scheme: 'direct', ip: '9.9.9.9', priorityIndex: 2 };
+      }
+      const names = ['Gateway', 'VPS', 'Direct'];
+      launchedModes.push(`${names[startIndex]}-primary`);
+      return {
+        profileId: names[startIndex].toLowerCase(),
+        name: names[startIndex],
+        scheme: startIndex === 2 ? 'direct' : 'socks5',
+        ip: `1.1.1.${startIndex + 1}`,
+        priorityIndex: startIndex
+      };
+    },
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => {
+        const b = {
+          isConnected: () => true,
+          once: () => {},
+          contexts: () => [],
+          newPage: async () => ({
+            url: () => 'https://example.com/register',
+            goto: async () => {},
+            on: () => {},
+            once: () => {}
+          }),
+          close: async () => {}
+        };
+        activeBrowserRef = b;
+        return b;
+      }
+    }),
+    discoverPage: async () => ({ found: true, kind: 'registration', inModal: false, steps: [] }),
+    fillPage: async () => ({ filledCount: 3, configCount: 3, aiCount: 0 })
+  });
+
+  const cfg = {
+    id: 'cfg-rot-guard',
+    sequenceNumber: 1,
+    name: 'Example',
+    targetUrl: 'https://example.com/register',
+    status: 'not_started',
+    primaryEmail: 'a@proton.me',
+    secondaryEmail: 'b@proton.me',
+    connectionPriority: [
+      { profileId: 'gateway', profileName: 'Gateway' },
+      { profileId: 'vps', profileName: 'VPS' },
+      { profileId: 'direct', profileName: 'Direct' }
+    ]
+  };
+
+  await mgr.start(cfg);
+  assert.deepEqual(launchedModes, ['Gateway-primary']);
+
+  // Trigger TWO concurrent blocked outcomes on Gateway before rotation finishes
+  const dyingBrowser = activeBrowserRef;
+  const r1 = await mgr.applyClassifiedOutcome({ status: 'blocked', reason: 'Blocked 1' }, cfg, dyingBrowser, '#1 · Example', 'Gateway (SOCKS5)', { inTransition: false });
+  const r2 = await mgr.applyClassifiedOutcome({ status: 'blocked', reason: 'Blocked 2 (stale duplicate)' }, cfg, dyingBrowser, '#1 · Example', 'Gateway (SOCKS5)', { inTransition: false });
+  assert.equal(r1.rotating, true);
+  assert.equal(r2.handled, false, 'Second stale blocked call must be ignored while rotation is locked');
+
+  // Wait for queued rotation to finish
+  await mgr.transition;
+  assert.deepEqual(launchedModes, ['Gateway-primary', 'VPS-primary'], 'Must rotate cleanly to VPS-primary once without skipping a route');
+  await mgr.stop();
+});
