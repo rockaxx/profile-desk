@@ -783,6 +783,10 @@ class CamoufoxManager {
             if (!this.isActionAlive(token, browser, config.id) || disc?.aborted) {
               return { filled: null, aborted: true };
             }
+            if (disc?.kind === 'awaiting_email_code') {
+              this.enterAwaitingEmailCode(page, config, browser, label, routeTag, disc.reason || 'Waiting for email one-time code (OTP)');
+              return { filled: { filledCount: 0 }, awaitingEmailCode: true };
+            }
             if (disc?.kind === 'challenge') {
               this.phase = 'waiting_manual';
               this.setState({
@@ -793,14 +797,16 @@ class CamoufoxManager {
               });
               return { filled: { filledCount: 0 } };
             }
-            if (disc?.found === false && disc?.kind === 'login') {
+            if (disc?.found === false) {
               this.phase = 'waiting_manual';
               this.setState({
                 status: 'running',
                 paused: false,
                 phase: 'waiting_manual',
                 needsAttention: true,
-                message: `Running ${label} via ${routeTag}${credTag} — Login form detected (not Register); open Register manually & click Refill`
+                message: disc.kind === 'login'
+                  ? `Running ${label} via ${routeTag}${credTag} — Login form detected (not Register); open Register manually & click Refill`
+                  : `Running ${label} via ${routeTag}${credTag} — Registration form not found yet${disc.reason ? ` (${disc.reason})` : ''} — open Register & click Refill`
               });
               return { filled: { filledCount: 0 } };
             }

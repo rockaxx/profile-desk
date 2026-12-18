@@ -930,28 +930,52 @@ test('classifyRegistrationResponse reads overlaid popup dialogs (e.g. vBulletin 
   assert.match(sentPrompt, /An email has been dispatched/);
 });
 
-test('discoverRegistrationForm asks AI FIRST with surrounding card context (e.g. CorvetteForum 5x Sign Up Free vs Paid tiers)', async () => {
+test('discoverRegistrationForm lets AI evaluate EVERY page: ignores homepage newsletter box -> clicks REGISTER -> picks Free Sign Up -> fill_form', async () => {
   const page = createStatefulMockPage([
-    // State 0: "Choose Your Account Type" with 5 identical "Sign Up" buttons (1 Free, 4 Paid)
+    // State 0: CorvetteForum homepage WITH bottom newsletter box ("Receive the Latest News ... Email Address + Subscribe") + header REGISTER
+    {
+      url: 'https://www.corvetteforum.com/',
+      title: 'CorvetteForum - Chevrolet Corvette Forum Discussion',
+      bodySnippet: 'CorvetteForum LOG IN REGISTER Forum Discussions Latest Trending Receive the Latest News from CorvetteForum Email Address Subscribe',
+      containers: [
+        {
+          formIndex: 0,
+          inModal: false,
+          heading: 'Receive the Latest News from CorvetteForum',
+          submitTexts: ['Subscribe'],
+          bodyText: 'Receive the Latest News from CorvetteForum Email Address Subscribe',
+          controls: [
+            { tag: 'input', type: 'email', name: 'email', placeholder: 'Email Address' }
+          ]
+        }
+      ],
+      clickables: [
+        { key: 'hdr_login', tag: 'a', text: 'LOG IN', href: '/forums/login.php', inHeader: true, nextState: 0 },
+        { key: 'hdr_reg', tag: 'a', text: 'REGISTER', href: '/forums/register.php', inHeader: true, nextState: 1 },
+        { key: 'sub_btn', tag: 'button', text: 'Subscribe', context: 'Receive the Latest News from CorvetteForum Email Address Subscribe', nextState: 0 }
+      ]
+    },
+    // State 1: "Choose Your Account Type" with 5 identical "Sign Up" buttons (1 Free, 4 Paid)
     {
       url: 'https://www.corvetteforum.com/forums/register.php',
       title: 'CorvetteForum - Choose Your Account Type',
       bodySnippet: 'Choose Your Account Type Existing User? Log In Sign up for a free account or choose a Premium Membership option. Basic Membership Free Silver ($25/Year) Gold ($50/Year)',
       containers: [],
       clickables: [
-        { key: 'p0', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=gold', context: 'Gold ($50/Year) Sign Up Gold Member', nextState: 0 },
-        { key: 'p1', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=silver', context: 'Silver ($25/Year) Sign Up Supporting Member', nextState: 0 },
-        { key: 'p2', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=free', context: 'Basic Membership Free Sign Up Custom Signature', nextState: 1 },
-        { key: 'p3', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=lifetime_silver', context: 'Lifetime Silver (One Time $100 Payment) Sign Up', nextState: 0 },
-        { key: 'p4', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=lifetime_gold', context: 'Lifetime Gold (One Time $200 Payment) Sign Up', nextState: 0 }
+        { key: 'p0', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=gold', context: 'Gold ($50/Year) Sign Up Gold Member', nextState: 1 },
+        { key: 'p1', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=silver', context: 'Silver ($25/Year) Sign Up Supporting Member', nextState: 1 },
+        { key: 'p2', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=free', context: 'Basic Membership Free Sign Up Custom Signature', nextState: 2 },
+        { key: 'p3', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=lifetime_silver', context: 'Lifetime Silver (One Time $100 Payment) Sign Up', nextState: 1 },
+        { key: 'p4', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=lifetime_gold', context: 'Lifetime Gold (One Time $200 Payment) Sign Up', nextState: 1 }
       ]
     },
-    // State 1: Free registration form opened!
+    // State 2: Free registration form opened!
     {
       url: 'https://www.corvetteforum.com/forums/register.php?plan=free',
       title: 'Register - CorvetteForum',
       containers: [
         {
+          formIndex: 0,
           inModal: false,
           action: '/forums/register.php?do=addmember',
           heading: 'Register',
@@ -968,30 +992,52 @@ test('discoverRegistrationForm asks AI FIRST with surrounding card context (e.g.
   ]);
 
   let aiCalls = 0;
-  let capturedPrompt = '';
   const res = await discoverRegistrationForm(page, {
     aiSettings: { enabled: true, provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini', apiKey: 'test-key' },
     fetchFn: async (_url, init) => {
       aiCalls++;
-      capturedPrompt = String(init?.body || '');
-      // Parse shortlist from prompt and pick the index whose context says "Basic Membership Free"
-      const bodyObj = JSON.parse(capturedPrompt);
+      const bodyObj = JSON.parse(String(init?.body || '{}'));
       const userMsg = bodyObj.messages[1].content;
-      const listStart = userMsg.indexOf('Clickable items:\n') + 'Clickable items:\n'.length;
-      const list = JSON.parse(userMsg.slice(listStart));
+      const formsMatch = /Visible forms \(\d+\):\n(\[[\s\S]*?\])\nClickable items/.exec(userMsg);
+      const forms = formsMatch ? JSON.parse(formsMatch[1]) : [];
+      const listMatch = /Clickable items \(\d+\):\n(\[[\s\S]*\])$/.exec(userMsg);
+      const list = listMatch ? JSON.parse(listMatch[1]) : [];
+
+      // If real registration form (with Username + Email + Password) is visible -> fill_form
+      const regForm = forms.find(f => f.fields.length >= 3 && /Register/i.test(f.heading || ''));
+      if (regForm) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: JSON.stringify({ action: 'fill_form', formIndex: regForm.formIndex, reason: 'Real registration form visible' }) } }]
+          })
+        };
+      }
+      // On account-type chooser -> pick Basic Membership Free
       const freeItem = list.find(it => /Basic Membership Free/i.test(it.context || ''));
+      if (freeItem) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: JSON.stringify({ action: 'click', index: freeItem.i, reason: 'Free Basic Membership plan' }) } }]
+          })
+        };
+      }
+      // On homepage with newsletter -> ignore newsletter, click REGISTER!
+      const regBtn = list.find(it => /^REGISTER$/i.test(it.text || ''));
       return {
         ok: true,
         json: async () => ({
-          choices: [{ message: { content: JSON.stringify({ index: freeItem.i, reason: 'Basic Membership Free plan' }) } }]
+          choices: [{ message: { content: JSON.stringify({ action: 'click', index: regBtn.i, reason: 'Header Register link (ignore newsletter)' }) } }]
         })
       };
     }
   });
 
-  assert.equal(aiCalls, 1, 'AI must be consulted first when configured');
+  assert.equal(aiCalls, 3, 'AI must evaluate every single page (homepage, plan chooser, and final reg form)');
   assert.equal(res.found, true);
-  assert.equal(res.steps.length, 1);
-  assert.equal(res.steps[0].viaAi, true);
-  assert.deepEqual(page.clickedKeys, ['p2']);
+  assert.equal(res.viaAi, true);
+  assert.equal(res.formIndex, 0);
+  assert.equal(res.steps.length, 2);
+  assert.deepEqual(page.clickedKeys, ['hdr_reg', 'p2']);
 });

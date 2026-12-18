@@ -999,13 +999,16 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
       }
     }
 
-    let bestForm = null;
-    let bestScore = -Infinity;
-    for (const container of candidateContainers) {
-      const { score } = scoreAuthContainer(container);
-      if (score > bestScore) {
-        bestScore = score;
-        bestForm = container;
+    const aiMarkedForm = document.querySelector('[data-pd-ai-reg-form="1"]');
+    let bestForm = (aiMarkedForm && isVisible(aiMarkedForm)) ? aiMarkedForm : null;
+    let bestScore = bestForm ? 1000 : -Infinity;
+    if (!bestForm) {
+      for (const container of candidateContainers) {
+        const { score } = scoreAuthContainer(container);
+        if (score > bestScore) {
+          bestScore = score;
+          bestForm = container;
+        }
       }
     }
 
@@ -1852,24 +1855,27 @@ async function findUnfilledFormFields(page) {
             }
           }
 
-          let bestForm = null;
-          let bestScore = -Infinity;
-          for (const form of candidateContainers) {
-            const controls = Array.from(form.querySelectorAll('input, select, textarea')).filter(isFillable);
-            if (!controls.length) continue;
-            const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
-            const inModal = Boolean(modalRoot && isVisible(modalRoot));
-            const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
-            let score = controls.length;
-            if (inModal) score += 35;
-            if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
-            if (controls.some(c => /(email|confirm|bday|birth|month|year)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
-            if (controls.length >= 4) score += 6;
-            if (/(login|signin|sign-in|search|newsletter)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
-            if (!inModal && form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
-            if (score > bestScore) {
-              bestScore = score;
-              bestForm = form;
+          const aiMarkedForm = document.querySelector('[data-pd-ai-reg-form="1"]');
+          let bestForm = (aiMarkedForm && isVisible(aiMarkedForm)) ? aiMarkedForm : null;
+          let bestScore = bestForm ? 1000 : -Infinity;
+          if (!bestForm) {
+            for (const form of candidateContainers) {
+              const controls = Array.from(form.querySelectorAll('input, select, textarea')).filter(isFillable);
+              if (!controls.length) continue;
+              const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
+              const inModal = Boolean(modalRoot && isVisible(modalRoot));
+              const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
+              let score = controls.length;
+              if (inModal) score += 35;
+              if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
+              if (controls.some(c => /(email|confirm|bday|birth|month|year)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
+              if (controls.length >= 4) score += 6;
+              if (/(login|signin|sign-in|search|newsletter)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
+              if (!inModal && form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
+              if (score > bestScore) {
+                bestScore = score;
+                bestForm = form;
+              }
             }
           }
 
@@ -1976,23 +1982,26 @@ async function clickRegistrationSubmit(page) {
       }
     }
 
-    let bestForm = null;
-    let bestScore = -Infinity;
-    for (const form of candidateContainers) {
-      const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
-      const inModal = Boolean(modalRoot && isVisible(modalRoot));
-      const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
-      const inputs = Array.from(form.querySelectorAll('input, select, textarea')).filter(el => isVisible(el) && !['hidden', 'submit', 'button'].includes((el.type || '').toLowerCase()));
-      if (!inputs.length) continue;
-      let score = inputs.length;
-      if (inModal) score += 35;
-      if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
-      if (inputs.some(c => /(email|confirm|password)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
-      if (/(login|signin|search)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
-      if (!inModal && form.closest('header, nav, footer')) score -= 18;
-      if (score > bestScore) {
-        bestScore = score;
-        bestForm = form;
+    const aiMarkedForm = document.querySelector('[data-pd-ai-reg-form="1"]');
+    let bestForm = (aiMarkedForm && isVisible(aiMarkedForm)) ? aiMarkedForm : null;
+    let bestScore = bestForm ? 1000 : -Infinity;
+    if (!bestForm) {
+      for (const form of candidateContainers) {
+        const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
+        const inModal = Boolean(modalRoot && isVisible(modalRoot));
+        const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
+        const inputs = Array.from(form.querySelectorAll('input, select, textarea')).filter(el => isVisible(el) && !['hidden', 'submit', 'button'].includes((el.type || '').toLowerCase()));
+        if (!inputs.length) continue;
+        let score = inputs.length;
+        if (inModal) score += 35;
+        if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
+        if (inputs.some(c => /(email|confirm|password)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
+        if (/(login|signin|search)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
+        if (!inModal && form.closest('header, nav, footer')) score -= 18;
+        if (score > bestScore) {
+          bestScore = score;
+          bestForm = form;
+        }
       }
     }
 
