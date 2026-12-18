@@ -7,7 +7,11 @@ const {
   discoverRegistrationForm
 } = require('../src/register-discovery.cjs');
 const { CamoufoxManager } = require('../src/camoufox.cjs');
-const { checkControlResilient } = require('../src/ai-filler.cjs');
+const {
+  checkControlResilient,
+  classifyResponseHeuristic,
+  classifyRegistrationResponse
+} = require('../src/ai-filler.cjs');
 
 test('classifyFormCandidate reliably separates Registration modals/forms from Login forms', () => {
   // 1. XenForo Register modal on base URL (exact modelrailroadforums.com/forum/ pattern)
@@ -564,4 +568,189 @@ test('checkControlResilient checks Terms & Conditions checkbox directly without 
   assert.equal(inputClickCount, 1);
   assert.equal(coordinateCheckCalled, false, 'Must NEVER call coordinate-based locator.check() when a Terms/Privacy <a> link is nearby');
   assert.equal(linkClicked, false, 'Must NEVER click the Terms and Conditions <a> link');
+});
+
+test('real-time email OTP prompt classifies as awaiting_email_code (with LLM guard) while passive email link stays waiting_for_verification', async () => {
+  // 1. Real-time OTP input present -> awaiting_email_code
+  const otpHeuristic = classifyResponseHeuristic({
+    title: 'Verify your email',
+    notices: ['We sent a 6-digit verification code to your email. Enter the code below.'],
+    bodyText: 'Check your email and enter the one-time verification code to continue.',
+    hasOtpPrompt: true,
+    otpReason: 'Website is asking for a real-time email verification code (OTP).'
+  });
+  assert.equal(otpHeuristic.status, 'awaiting_email_code');
+
+  // 2. LLM guard overrides waiting_for_verification -> awaiting_email_code whenever hasOtpPrompt is true
+  const guarded = await classifyRegistrationResponse(
+    {
+      initialUrl: 'https://example.com/register',
+      url: 'https://example.com/verify-code',
+      title: 'Enter code',
+      bodyText: 'Check your email and enter the verification code.',
+      hasOtpPrompt: true,
+      otpReason: 'Website is asking for a real-time email verification code (OTP).'
+    },
+    { enabled: true, provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini', apiKey: 'test-key' },
+    {
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: JSON.stringify({ status: 'waiting_for_verification', reason: 'Needs email verification' }) } }]
+        })
+      })
+    }
+  );
+  assert.equal(guarded.status, 'awaiting_email_code');
+  assert.match(guarded.source, /otp-guard/);
+
+  // 3. Passive link-only email verification (no OTP input box) -> stays waiting_for_verification!
+  const passiveLink = classifyResponseHeuristic({
+    title: 'Thank you for registering',
+    notices: ['Please check your email and click the activation link we sent you.'],
+    bodyText: 'An email has been sent with an activation link.',
+    hasOtpPrompt: false
+  });
+  assert.equal(passiveLink.status, 'waiting_for_verification');
+});
+
+test('CamoufoxManager pauses on real-time email OTP and auto-continues when user submits code on page (AJAX/modal)', async () => {
+  let otpStillVisible = true;
+  let outcomes = [];
+  const states = [];
+
+  const manager = new CamoufoxManager({
+    otpWatchIntervalMs: 25,
+    onState: s => states.push(s),
+    onOutcome: async (id, status, result) => {
+      outcomes.push({ id, status, result });
+    },
+    resolveRoute: async () => ({
+      profileId: 'direct',
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: 0
+    }),
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://otpforum.example.com/register',
+          goto: async () => {},
+          waitForTimeout: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    fillPage: async () => ({ filledCount: 3, configCount: 3, aiCount: 0 }),
+    submitAndClassify: async () => ({
+      clicked: true,
+      outcome: { status: 'awaiting_email_code', reason: 'Website is asking for a real-time email one-time code (OTP).' }
+    }),
+    checkOtpPrompt: async () => ({ detected: otpStillVisible, filled: false }),
+    classifyPage: async () => ({
+      status: 'finished',
+      reason: 'Email verified and account created.'
+    })
+  });
+
+  await manager.start([{
+    id: 'cfg-otp-1',
+    sequenceNumber: 1,
+    name: 'otpforum',
+    targetUrl: 'https://otpforum.example.com/register',
+    status: 'not_started'
+  }]);
+
+  // Browser must stay open and paused in awaitingEmailCode mode — NOT finalized!
+  assert.equal(manager.awaitingEmailCode, true);
+  assert.equal(manager.isRunning(), true);
+  assert.equal(outcomes.length, 0);
+  assert.ok(states.some(s => /one-time code|OTP/i.test(s.message || '')));
+
+  // Simulate user typing the code and clicking Apply/Confirm on the webpage -> OTP prompt disappears
+  otpStillVisible = false;
+  await new Promise(resolve => setTimeout(resolve, 120));
+
+  assert.equal(manager.awaitingEmailCode, false);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].status, 'finished');
+  await manager.stop();
+});
+
+test('CamoufoxManager Continue submits filled OTP code via Apply/Confirm and advances automatically', async () => {
+  let otpSubmitted = false;
+  let outcomes = [];
+
+  const manager = new CamoufoxManager({
+    otpWatchIntervalMs: 5000,
+    onOutcome: async (id, status, result) => {
+      outcomes.push({ id, status, result });
+    },
+    resolveRoute: async () => ({
+      profileId: 'direct',
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: 0
+    }),
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://otpcontinue.example.com/register',
+          goto: async () => {},
+          waitForTimeout: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    fillPage: async () => ({ filledCount: 3, configCount: 3, aiCount: 0 }),
+    submitAndClassify: async () => ({
+      clicked: true,
+      outcome: { status: 'awaiting_email_code', reason: 'Enter one-time code from email.' }
+    }),
+    checkOtpPrompt: async () => ({ detected: !otpSubmitted, filled: true }),
+    clickOtpSubmit: async () => {
+      otpSubmitted = true;
+      return { clicked: true, label: 'Confirm' };
+    },
+    classifyPage: async () => ({
+      status: 'finished',
+      reason: 'Registration completed after email code.'
+    })
+  });
+
+  await manager.start([{
+    id: 'cfg-otp-2',
+    sequenceNumber: 1,
+    name: 'otpcontinue',
+    targetUrl: 'https://otpcontinue.example.com/register',
+    status: 'not_started'
+  }]);
+
+  assert.equal(manager.awaitingEmailCode, true);
+  assert.equal(outcomes.length, 0);
+
+  // User typed the code into the box and clicked Continue in Profile Desk!
+  await manager.resume();
+
+  assert.equal(otpSubmitted, true);
+  assert.equal(manager.awaitingEmailCode, false);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].status, 'finished');
+  await manager.stop();
 });

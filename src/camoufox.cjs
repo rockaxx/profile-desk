@@ -278,7 +278,7 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
 }
 
 class CamoufoxManager {
-  constructor({ loadModule, resolveRoute, discoverPage, fillPage, submitAndClassify, classifyPage, onOutcome, onState } = {}) {
+  constructor({ loadModule, resolveRoute, discoverPage, fillPage, submitAndClassify, classifyPage, checkOtpPrompt, clickOtpSubmit, otpWatchIntervalMs, onOutcome, onState } = {}) {
     this.loadModule = loadModule ?? (() => import('camoucat'));
     this.resolveRoute = resolveRoute ?? (async () => ({
       profileId: null,
@@ -293,6 +293,9 @@ class CamoufoxManager {
     this.fillPage = fillPage ?? null;
     this.submitAndClassify = submitAndClassify ?? null;
     this.classifyPage = classifyPage ?? null;
+    this.checkOtpPrompt = checkOtpPrompt ?? null;
+    this.clickOtpSubmit = clickOtpSubmit ?? null;
+    this.otpWatchIntervalMs = Number.isInteger(otpWatchIntervalMs) && otpWatchIntervalMs >= 20 ? otpWatchIntervalMs : 1200;
     this.onOutcome = onOutcome ?? null;
     this.onState = onState ?? (() => {});
     this.browser = null;
@@ -305,6 +308,8 @@ class CamoufoxManager {
     this.blockedAttempts = [];
     this.dialogs = [];
     this.waitingForManualSubmit = false;
+    this.awaitingEmailCode = false;
+    this.otpWatchTimer = null;
     this.autoSubmitAttempted = false;
     this.needsAttentionRetries = 0;
     this.filling = false;
@@ -353,7 +358,188 @@ class CamoufoxManager {
     return this.sequenceActive || this.isRunning();
   }
 
+  stopOtpWatcher() {
+    if (this.otpWatchTimer) {
+      clearTimeout(this.otpWatchTimer);
+      this.otpWatchTimer = null;
+    }
+  }
+
+  enterAwaitingEmailCode(page, config, browser, label, routeTag, reason = '') {
+    this.stopOtpWatcher();
+    this.awaitingEmailCode = true;
+    this.waitingForManualSubmit = true;
+    this.phase = 'waiting_manual';
+    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const detail = reason ? `${reason} — ` : '';
+    this.setState({
+      status: 'running',
+      paused: false,
+      phase: 'waiting_manual',
+      needsAttention: true,
+      message: `Running ${label} via ${routeTag}${credTag} — ${detail}Enter email one-time code & click Apply/Confirm (auto-continues) or click Continue`
+    });
+    this.startOtpWatcher(page, config, browser, label, routeTag);
+  }
+
+  startOtpWatcher(page, config, browser, label, routeTag) {
+    this.stopOtpWatcher();
+    if (!this.checkOtpPrompt || !page) return;
+    const expectedRunToken = this.runToken;
+    const tick = async () => {
+      this.otpWatchTimer = null;
+      if (
+        !this.awaitingEmailCode ||
+        this.paused ||
+        this.filling ||
+        this.stopRequested ||
+        this.runToken !== expectedRunToken ||
+        this.browser !== browser ||
+        this.state.activeConfigId !== config.id
+      ) {
+        return;
+      }
+      let otp = null;
+      try {
+        otp = await this.checkOtpPrompt(page);
+      } catch {
+        otp = null;
+      }
+      if (
+        !this.awaitingEmailCode ||
+        this.paused ||
+        this.filling ||
+        this.stopRequested ||
+        this.runToken !== expectedRunToken ||
+        this.browser !== browser ||
+        this.state.activeConfigId !== config.id
+      ) {
+        return;
+      }
+      if (otp && otp.detected === false) {
+        // User entered the one-time code and clicked Apply/Confirm (AJAX/modal/SPA transitioned)!
+        this.awaitingEmailCode = false;
+        this.waitingForManualSubmit = false;
+        void this.handleAfterOtpSubmitted(page, config, browser, label, routeTag).catch(() => {});
+        return;
+      }
+      this.otpWatchTimer = setTimeout(() => { void tick(); }, this.otpWatchIntervalMs);
+    };
+    this.otpWatchTimer = setTimeout(() => { void tick(); }, this.otpWatchIntervalMs);
+  }
+
+  async handleAfterOtpSubmitted(page, config, browser, label, routeTag) {
+    this.stopOtpWatcher();
+    if (this.stopRequested || this.paused || this.browser !== browser || this.state.activeConfigId !== config.id) {
+      return this.getState();
+    }
+    if (typeof page?.waitForTimeout === 'function') {
+      await page.waitForTimeout(450).catch(() => {});
+    }
+    if (this.stopRequested || this.paused || this.browser !== browser || this.state.activeConfigId !== config.id) {
+      return this.getState();
+    }
+
+    if (this.classifyPage) {
+      const { token, signal } = this.beginAction('evaluate');
+      this.filling = true;
+      const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+      let shouldAutofillNextStep = false;
+      try {
+        this.setState({
+          status: 'running',
+          paused: false,
+          phase: 'evaluate',
+          needsAttention: false,
+          message: `Code submitted for ${label} via ${routeTag}${credTag} — Checking result…`
+        });
+        const outcome = await this.classifyPage(page, config, {
+          dialogs: this.dialogs,
+          initialUrl: config.targetUrl,
+          signal
+        });
+        if (!this.isActionAlive(token, browser, config.id)) return this.getState();
+        const res = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, {
+          inTransition: false,
+          actionToken: token
+        });
+        if (res.handled) return this.getState();
+        shouldAutofillNextStep = true;
+      } catch {
+        shouldAutofillNextStep = true;
+      } finally {
+        if (this.actionToken === token) {
+          this.filling = false;
+          this.activeAbortController = null;
+        }
+      }
+      if (shouldAutofillNextStep && this.fillPage && this.browser === browser && this.state.activeConfigId === config.id && !this.paused && !this.stopRequested) {
+        this.autoSubmitAttempted = false;
+        this.needsAttentionRetries = 0;
+        await this.runAutofill(page, config, browser, label, routeTag, '', {
+          inTransition: false,
+          interrupt: true,
+          skipInitialWait: true
+        });
+      }
+      return this.getState();
+    }
+
+    if (this.fillPage) {
+      this.autoSubmitAttempted = false;
+      await this.runAutofill(page, config, browser, label, routeTag, '', {
+        inTransition: false,
+        interrupt: true,
+        skipInitialWait: true
+      });
+    }
+    return this.getState();
+  }
+
+  async continueAfterEmailCode() {
+    if (!this.isRunning() || !this.page || !this.activeConfig) {
+      throw Error('Start a Camoufox task first.');
+    }
+    const config = this.activeConfig;
+    const browser = this.browser;
+    const page = this.page;
+    const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
+    const label = `#${seq} · ${config.name || config.targetUrl}`;
+    const routeTag = this.activeRouteTag;
+    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+
+    this.stopOtpWatcher();
+    this.paused = false;
+    this.pausedPhase = '';
+
+    if (this.checkOtpPrompt) {
+      const otp = await this.checkOtpPrompt(page).catch(() => ({ detected: false, filled: false }));
+      if (otp?.detected) {
+        if (otp.filled && this.clickOtpSubmit) {
+          this.setState({
+            status: 'running',
+            paused: false,
+            phase: 'submit',
+            needsAttention: false,
+            message: `Submitting email one-time code for ${label} via ${routeTag}${credTag}…`
+          });
+          await this.clickOtpSubmit(page).catch(() => {});
+          this.awaitingEmailCode = false;
+          this.waitingForManualSubmit = false;
+          return this.handleAfterOtpSubmitted(page, config, browser, label, routeTag);
+        }
+        this.enterAwaitingEmailCode(page, config, browser, label, routeTag, 'Enter the one-time code from your email first');
+        return this.getState();
+      }
+    }
+
+    this.awaitingEmailCode = false;
+    this.waitingForManualSubmit = false;
+    return this.handleAfterOtpSubmitted(page, config, browser, label, routeTag);
+  }
+
   abortActiveAction() {
+    this.stopOtpWatcher();
     this.actionToken++;
     if (this.activeAbortController) {
       try {
@@ -510,6 +696,11 @@ class CamoufoxManager {
       return { handled: true, finalized: true };
     }
 
+    if (outcome.status === 'awaiting_email_code') {
+      this.enterAwaitingEmailCode(this.page, config, browser, label, routeTag, outcome.reason || 'Waiting for email one-time code (OTP)');
+      return { handled: true, awaitingEmailCode: true };
+    }
+
     const successStatuses = ['finished', 'waiting_for_verification', 'to_be_approved'];
     if (successStatuses.includes(outcome.status)) {
       const statusTitle = outcome.status.toUpperCase().replace(/_/g, ' ');
@@ -640,6 +831,10 @@ class CamoufoxManager {
           if (!this.isActionAlive(token, browser, config.id) || filled?.aborted) {
             return { filled, aborted: true };
           }
+          if (filled?.awaitingEmailCode) {
+            this.enterAwaitingEmailCode(page, config, browser, label, routeTag, filled.reason || 'Waiting for email one-time code (OTP)');
+            return { filled, awaitingEmailCode: true };
+          }
           if (filled && filled.filledCount > 0) {
             const parts = [];
             if (filled.configCount) parts.push(`${filled.configCount} config`);
@@ -685,6 +880,10 @@ class CamoufoxManager {
             });
             if (!this.isActionAlive(token, browser, config.id)) {
               return { filled, aborted: true };
+            }
+            if (submitResult?.awaitingEmailCode) {
+              this.enterAwaitingEmailCode(page, config, browser, label, routeTag, submitResult.reason || 'Waiting for email one-time code (OTP)');
+              return { filled, awaitingEmailCode: true };
             }
             if (submitResult?.pausedForAntiBot) {
               this.waitingForManualSubmit = true;
@@ -804,6 +1003,10 @@ class CamoufoxManager {
       });
       if (!this.isActionAlive(token, browser, config.id)) return { aborted: true };
 
+      if (submitResult?.awaitingEmailCode) {
+        this.enterAwaitingEmailCode(page, config, browser, label, routeTag, submitResult.reason || 'Waiting for email one-time code (OTP)');
+        return { awaitingEmailCode: true };
+      }
       if (submitResult?.pausedForAntiBot) {
         this.waitingForManualSubmit = true;
         this.phase = 'waiting_manual';
@@ -892,6 +1095,9 @@ class CamoufoxManager {
     if (!this.isRunning() || !this.page || !this.activeConfig) {
       throw Error('Start a Camoufox task first.');
     }
+    if (this.awaitingEmailCode) {
+      return this.continueAfterEmailCode();
+    }
     const checkpoint = this.paused ? (this.pausedPhase || 'fill') : 'fill';
     this.paused = false;
     this.pausedPhase = '';
@@ -911,6 +1117,8 @@ class CamoufoxManager {
     const config = this.activeConfig;
     const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
     const label = `#${seq} · ${config.name || config.targetUrl}`;
+    this.stopOtpWatcher();
+    this.awaitingEmailCode = false;
     this.paused = false;
     this.pausedPhase = '';
     this.autoSubmitAttempted = false;
@@ -926,6 +1134,9 @@ class CamoufoxManager {
   }
 
   async continueRun() {
+    if (this.awaitingEmailCode) {
+      return this.continueAfterEmailCode();
+    }
     return this.fillNow();
   }
 
@@ -936,6 +1147,8 @@ class CamoufoxManager {
     const config = this.activeConfig;
     const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
     const label = `#${seq} · ${config.name || config.targetUrl}`;
+    this.stopOtpWatcher();
+    this.awaitingEmailCode = false;
     this.paused = false;
     this.pausedPhase = '';
     this.needsAttentionRetries = 0;
@@ -1222,6 +1435,8 @@ class CamoufoxManager {
       this.activeRouteTag = routeTag;
       this.activeCredentialMode = credentialMode;
       this.dialogs = [];
+      this.stopOtpWatcher();
+      this.awaitingEmailCode = false;
       this.waitingForManualSubmit = false;
       this.autoSubmitAttempted = false;
       page.on?.('dialog', async dialog => {
@@ -1270,11 +1485,15 @@ class CamoufoxManager {
             return;
           }
           if (this.waitingForManualSubmit && this.classifyPage && !this.filling) {
+            this.stopOtpWatcher();
+            const wasAwaitingOtp = this.awaitingEmailCode;
+            this.awaitingEmailCode = false;
             this.waitingForManualSubmit = false;
             const { token: loadToken, signal: loadSignal } = this.beginAction('evaluate');
             this.filling = true;
             void (async () => {
               let retryAfterManualAttention = false;
+              let fillNextStepAfterOtp = false;
               try {
                 this.setState({
                   status: 'running',
@@ -1291,7 +1510,9 @@ class CamoufoxManager {
                 if (!this.isActionAlive(loadToken, browser, config.id)) return;
                 const res = await this.applyClassifiedOutcome(outcome, config, browser, label, routeTag, { inTransition: false, actionToken: loadToken });
                 if (!res.handled && outcome?.status === 'needs_attention' && this.isActionAlive(loadToken, browser, config.id)) {
-                  if (this.needsAttentionRetries < 2 && this.fillPage && this.submitAndClassify) {
+                  if (wasAwaitingOtp && this.fillPage) {
+                    fillNextStepAfterOtp = true;
+                  } else if (this.needsAttentionRetries < 2 && this.fillPage && this.submitAndClassify) {
                     this.needsAttentionRetries++;
                     retryAfterManualAttention = true;
                   } else {
@@ -1319,7 +1540,14 @@ class CamoufoxManager {
                   this.activeAbortController = null;
                 }
               }
-              if (retryAfterManualAttention && this.isActionAlive(loadToken, browser, config.id)) {
+              if (fillNextStepAfterOtp && this.isActionAlive(loadToken, browser, config.id)) {
+                this.autoSubmitAttempted = false;
+                void this.runAutofill(page, config, browser, label, routeTag, '', {
+                  inTransition: false,
+                  interrupt: true,
+                  skipInitialWait: true
+                }).catch(() => {});
+              } else if (retryAfterManualAttention && this.isActionAlive(loadToken, browser, config.id)) {
                 void this.runAutofill(page, config, browser, label, routeTag, '', {
                   inTransition: false,
                   forceSubmit: true,

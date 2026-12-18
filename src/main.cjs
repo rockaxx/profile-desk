@@ -38,6 +38,8 @@ const {
   testAiConnection,
   generateUsBioWithAi,
   autofillPage,
+  detectEmailOtpPrompt,
+  clickOtpSubmitButton,
   detectPageAntiBotGate,
   findUnfilledFormFields,
   clickRegistrationSubmit,
@@ -64,6 +66,8 @@ const camoufox = new CamoufoxManager({
     const aiSettings = await aiStore.getRuntime();
     return discoverRegistrationForm(page, { aiSettings, signal, onProgress });
   },
+  checkOtpPrompt: page => detectEmailOtpPrompt(page),
+  clickOtpSubmit: page => clickOtpSubmitButton(page),
   fillPage: async (page, config, options = {}) => {
     const fullConfig = await automationStore.get(config.id);
     const aiSettings = await aiStore.getRuntime();
@@ -71,6 +75,11 @@ const camoufox = new CamoufoxManager({
   },
   submitAndClassify: async (page, config, { dialogs, initialUrl, credentialMode, signal }) => {
     if (signal?.aborted) return { aborted: true };
+    const otp = await detectEmailOtpPrompt(page);
+    if (signal?.aborted) return { aborted: true };
+    if (otp.detected && !otp.filled) {
+      return { awaitingEmailCode: true, reason: otp.reason };
+    }
     const gate = await detectPageAntiBotGate(page);
     if (signal?.aborted) return { aborted: true };
     if (gate.detected) {

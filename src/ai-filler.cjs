@@ -1386,6 +1386,26 @@ async function autofillPage(page, config, aiSettings, deps = {}) {
     await page.waitForTimeout(350).catch(() => {});
   }
 
+  // Never let AI fill a real-time email one-time verification code (OTP) prompt!
+  if (!deps.passwordsOnly && typeof page.evaluate === 'function') {
+    const otpCheck = await detectEmailOtpPrompt(page).catch(() => ({ detected: false }));
+    if (signal?.aborted) {
+      return { filledCount: 0, configCount: 0, aiCount: 0, aiProviderUsed: '', aiWarning: '', aborted: true };
+    }
+    if (otpCheck?.detected) {
+      return {
+        filledCount: 0,
+        configCount: 0,
+        aiCount: 0,
+        aiProviderUsed: '',
+        aiWarning: '',
+        awaitingEmailCode: true,
+        otpFilled: Boolean(otpCheck.filled),
+        reason: otpCheck.reason || 'Waiting for email one-time verification code (OTP).'
+      };
+    }
+  }
+
   const hasLiveFrames = typeof page.frames === 'function';
   const maxPasses = !deps.passwordsOnly && hasLiveFrames ? 2 : 1;
   let totalConfigCount = 0;
@@ -1458,7 +1478,160 @@ async function autofillPage(page, config, aiSettings, deps = {}) {
   };
 }
 
-const OUTCOME_STATUSES = ['finished', 'waiting_for_verification', 'to_be_approved', 'blocked', 'needs_attention'];
+const OUTCOME_STATUSES = ['finished', 'waiting_for_verification', 'to_be_approved', 'awaiting_email_code', 'blocked', 'needs_attention'];
+
+const EMAIL_OTP_TEXT_PATTERN = /((enter|type|input|paste|provide|submit|confirm|verify)\s+(the\s+|your\s+)?(\d[\s-]*digit\s+)?(one[\s-]*time|verification|confirmation|activation|security|email|sign[\s-]*up|auth(entication)?)\s*(code|pin|passcode|otp|token)|(one[\s-]*time\s*(code|passcode|password|pin)|\botp\b|verification\s*code|confirmation\s*code|activation\s*code|\d[\s-]*digit\s*(code|pin))[\s\S]{0,140}(sent\s*(to|via)|check\s*your\s*(e-?mail|inbox)|e-?mail|inbox|enter\s*(it|the\s*code|below))|(we\s*(have\s*)?(sent|emailed)|sent\s*(you\s*)?a)\s*(a\s*)?(\d[\s-]*digit\s+)?(one[\s-]*time\s*)?(verification|confirmation|activation|security|email)?\s*(code|pin|passcode|otp)|(zadaj(te)?|vlo[zž](te)?)\s*(jednorazov[yý]|overovac[ií]|potvrdzovac[ií]|aktiva[cč]n[yý])?\s*k[oó]d)/i;
+
+async function detectEmailOtpPrompt(page) {
+  try {
+    return await page.evaluate(() => {
+      const isVisible = el => {
+        if (!el) return false;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 1 && rect.height > 1;
+      };
+
+      const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+      const activeModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).find(isVisible) || null;
+      const scope = activeModal || document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper') || document.body;
+      if (!scope) return { detected: false, filled: false, inModal: false, reason: '' };
+
+      const visibleInputs = Array.from(scope.querySelectorAll('input'))
+        .filter(el => {
+          const type = (el.getAttribute('type') || 'text').toLowerCase();
+          if (!['text', 'number', 'tel', ''].includes(type)) return false;
+          if (el.disabled || el.readOnly) return false;
+          if (!activeModal && el.closest('header, nav, footer, [role="search"], #navbar, .navbar')) return false;
+          return isVisible(el);
+        });
+
+      if (!visibleInputs.length) return { detected: false, filled: false, inModal: Boolean(activeModal), reason: '' };
+
+      const getLabel = el => {
+        if (el.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl) return (lbl.textContent || '').replace(/\s+/g, ' ').trim();
+        }
+        const wrap = el.closest('label');
+        if (wrap) return (wrap.textContent || '').replace(/\s+/g, ' ').trim();
+        return (el.getAttribute('aria-label') || '').trim();
+      };
+
+      // Check for anti-bot / human-verify / CAPTCHA text input so we don't confuse CAPTCHA with email OTP
+      const isCaptchaInput = el => {
+        const sig = [el.name, el.id, el.placeholder, getLabel(el), el.closest('.blockrow, tr, .form-group, .field, dd, div')?.innerText || ''].join(' ').toLowerCase();
+        return /(captcha|recaptcha|hcaptcha|turnstile|human\s*verif|random\s*question|anti-?spam|not\s*a\s*robot|spell.*reverse)/i.test(sig);
+      };
+
+      const otpTextRx = /((enter|type|input|paste|provide|submit|confirm|verify)\s+(the\s+|your\s+)?(\d[\s-]*digit\s+)?(one[\s-]*time|verification|confirmation|activation|security|email|sign[\s-]*up|auth(entication)?)\s*(code|pin|passcode|otp|token)|(one[\s-]*time\s*(code|passcode|password|pin)|\botp\b|verification\s*code|confirmation\s*code|activation\s*code|\d[\s-]*digit\s*(code|pin))[\s\S]{0,140}(sent\s*(to|via)|check\s*your\s*(e-?mail|inbox)|e-?mail|inbox|enter\s*(it|the\s*code|below))|(we\s*(have\s*)?(sent|emailed)|sent\s*(you\s*)?a)\s*(a\s*)?(\d[\s-]*digit\s+)?(one[\s-]*time\s*)?(verification|confirmation|activation|security|email)?\s*(code|pin|passcode|otp)|(zadaj(te)?|vlo[zž](te)?)\s*(jednorazov[yý]|overovac[ií]|potvrdzovac[ií]|aktiva[cč]n[yý])?\s*k[oó]d)/i;
+      const otpInputRx = /\b(otp|one[\s_-]*time|verif(y|ication)[\s_-]*code|confirm(ation)?[\s_-]*code|activation[\s_-]*code|auth(entication)?[\s_-]*code|security[\s_-]*code|email[\s_-]*code|passcode|pin[\s_-]*code|2fa|mfa|code|token)\b/i;
+
+      const scopeText = (scope.innerText || '').replace(/\s+/g, ' ').trim();
+      const hasOtpCopy = otpTextRx.test(scopeText);
+
+      // 1. Explicit autocomplete="one-time-code" inputs
+      const acOtpInputs = visibleInputs.filter(el => (el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' && !isCaptchaInput(el));
+      if (acOtpInputs.length) {
+        const filled = acOtpInputs.every(el => String(el.value || '').trim().length > 0);
+        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email one-time code (OTP).' };
+      }
+
+      // 2. Multi-box digit OTP inputs (e.g. 4..8 inputs with maxlength="1")
+      const singleCharInputs = visibleInputs.filter(el => el.maxLength === 1 && !isCaptchaInput(el));
+      if (singleCharInputs.length >= 4 && singleCharInputs.length <= 8 && (hasOtpCopy || /code|otp|pin|verif/i.test(scopeText))) {
+        const filled = singleCharInputs.every(el => String(el.value || '').trim().length > 0);
+        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time multi-digit verification code.' };
+      }
+
+      // 3. Named OTP/verification code input accompanied by email code copy
+      const namedOtpInputs = visibleInputs.filter(el => {
+        if (isCaptchaInput(el)) return false;
+        const sig = [el.name, el.id, el.placeholder, getLabel(el)].filter(Boolean).join(' ');
+        return otpInputRx.test(sig);
+      });
+      if (namedOtpInputs.length && hasOtpCopy) {
+        const filled = namedOtpInputs.some(el => String(el.value || '').trim().length >= 3);
+        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email verification code (OTP).' };
+      }
+
+      // 4. Dedicated code-entry step/modal (1-2 visible text/number inputs, no password/email registration fields, explicit email OTP text)
+      const hasPasswordField = Array.from(scope.querySelectorAll('input[type="password"]')).some(isVisible);
+      const hasEmailField = Array.from(scope.querySelectorAll('input[type="email"]')).some(isVisible);
+      const nonCaptcha = visibleInputs.filter(el => !isCaptchaInput(el));
+      if (hasOtpCopy && !hasPasswordField && !hasEmailField && nonCaptcha.length >= 1 && nonCaptcha.length <= 2) {
+        const filled = nonCaptcha.some(el => String(el.value || '').trim().length >= 3);
+        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email verification code (OTP).' };
+      }
+
+      return { detected: false, filled: false, inModal: Boolean(activeModal), reason: '' };
+    });
+  } catch {
+    return { detected: false, filled: false, inModal: false, reason: '' };
+  }
+}
+
+async function clickOtpSubmitButton(page) {
+  try {
+    const label = await page.evaluate(() => {
+      document.querySelectorAll('[data-pd-otp-submit]').forEach(el => el.removeAttribute('data-pd-otp-submit'));
+      const isVisible = el => {
+        if (!el) return false;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 1 && rect.height > 1;
+      };
+      const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+      const activeModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).find(isVisible) || null;
+      const scope = activeModal || document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper') || document.body;
+      if (!scope) return '';
+
+      const buttons = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]'))
+        .filter(el => !el.disabled && isVisible(el) && (!activeModal ? !el.closest('header, nav, footer') : true));
+
+      let best = null;
+      let bestScore = -Infinity;
+      for (const btn of buttons) {
+        const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (/(resend|send\s*again|new\s*code|cancel|close|back|dismiss|change\s*email|edit\s*email)/i.test(text)) continue;
+        let s = 0;
+        const type = (btn.getAttribute('type') || (btn.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase();
+        if (type === 'submit') s += 10;
+        if (/\b(verify|confirm|apply|submit|continue|next|activate|complete|validate|check|potvrdi[tť]|overi[tť]|pou[zž]i[tť])\b/i.test(text)) s += 20;
+        if (s > bestScore) {
+          bestScore = s;
+          best = btn;
+        }
+      }
+      if (!best || bestScore <= 0) return '';
+      best.setAttribute('data-pd-otp-submit', '1');
+      return (best.innerText || best.value || 'Confirm').trim().slice(0, 60);
+    });
+
+    if (!label) return { clicked: false, label: '' };
+
+    const navWait = typeof page.waitForEvent === 'function'
+      ? page.waitForEvent('load', { timeout: 12000 }).then(() => true).catch(() => false)
+      : null;
+
+    await page.locator('[data-pd-otp-submit="1"]').first().click({ timeout: 4000 });
+
+    if (navWait) {
+      await Promise.race([
+        navWait,
+        typeof page.waitForTimeout === 'function' ? page.waitForTimeout(3500).then(() => 'timeout') : Promise.resolve('timeout')
+      ]);
+    }
+    if (typeof page.waitForTimeout === 'function') {
+      await page.waitForTimeout(1000).catch(() => {});
+    }
+    return { clicked: true, label };
+  } catch {
+    return { clicked: false, label: '' };
+  }
+}
 
 const BLOCKED_RESPONSE_PATTERN = /(registration\s*(was\s*|has\s*been\s*|is\s*)?(denied|rejected|disabled|refused|blocked|disallowed|prohibited)|not\s*(permitted|allowed)\s*to\s*register|cannot\s*register|unable\s*to\s*register|denied\s*due\s*to|policy\s*against\s*spam|stopforumspam|blacklisted|blacklist|rejected\s*as\s*spam|flagged\s*as\s*spam|\bspammer(s)?\b|\bspam\b|ip\s*(address\s*)?(is\s*|has\s*been\s*)?(banned|blocked|blacklisted|flagged)|you\s*have\s*been\s*(banned|blocked)|access\s*(is\s*)?(denied|forbidden|blocked|restricted)|403\s*forbidden|\bforbidden\b|\bblocked\b|too\s*many\s*(attempts|requests)|(proxy|vpn)\s*(is\s*)?(not\s*allowed|detected|blocked)|suspicious\s*activity|security\s*(block|policy|violation)|bot\s*(detected|blocked)|cannot\s*register\s*from\s*this\s*ip)/i;
 
@@ -1497,6 +1670,12 @@ function classifyResponseHeuristic(snapshot) {
     const snippet = extractMatchingSnippet(snapshot, BLOCKED_RESPONSE_PATTERN);
     return { status: 'blocked', reason: snippet || 'Site blocked or rejected the registration (spam/IP filter).' };
   }
+  if (snapshot?.hasOtpPrompt) {
+    return {
+      status: 'awaiting_email_code',
+      reason: snapshot.otpReason || 'Website is asking for a real-time one-time verification code (OTP) from email.'
+    };
+  }
   if (TO_BE_APPROVED_PATTERN.test(combined)) {
     const snippet = extractMatchingSnippet(snapshot, TO_BE_APPROVED_PATTERN);
     return { status: 'to_be_approved', reason: snippet || 'Registration submitted — account is awaiting moderator/admin approval.' };
@@ -1522,6 +1701,7 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
     popupDialogs: (snapshot?.dialogs ?? []).slice(0, 5).map(d => String(d).slice(0, 300)),
     highlightedNotices: (snapshot?.notices ?? []).slice(0, 15).map(n => String(n).slice(0, 350)),
     stillHasRegistrationForm: Boolean(snapshot?.stillHasRegForm),
+    hasRealTimeEmailCodeInput: Boolean(snapshot?.hasOtpPrompt),
     visiblePageText: String(snapshot?.bodyText || '').slice(0, 6000)
   };
   const heuristic = classifyResponseHeuristic({
@@ -1530,15 +1710,18 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
     notices: safeSnapshot.highlightedNotices,
     bodyText: safeSnapshot.visiblePageText,
     redirected: safeSnapshot.redirected,
-    stillHasRegForm: safeSnapshot.stillHasRegistrationForm
+    stillHasRegForm: safeSnapshot.stillHasRegistrationForm,
+    hasOtpPrompt: safeSnapshot.hasRealTimeEmailCodeInput,
+    otpReason: snapshot?.otpReason || ''
   });
 
   if (aiSettings && aiSettings.enabled !== false && aiSettings.provider && aiSettings.provider !== 'builtin') {
     const prompt = [
       'You are analyzing the web page response immediately after submitting a website registration form.',
-      'Classify the outcome into EXACTLY ONE of these 5 statuses:',
+      'Classify the outcome into EXACTLY ONE of these 6 statuses:',
       '- "finished": ONLY when the page explicitly confirms registration succeeded and the account is active / logged in without needing email verification or moderator/admin approval.',
-      '- "waiting_for_verification": registration was accepted, and the user must verify/confirm their email address via an email confirmation link, activation email, or verification code.',
+      '- "awaiting_email_code": the page or modal is actively asking the user to type/paste a real-time one-time verification/confirmation code (OTP) sent to their email RIGHT NOW into a visible code input box on the page (so the browser must stay open and wait for the user).',
+      '- "waiting_for_verification": registration was accepted, and the user only needs to click an email activation/confirmation link in their inbox later (NO visible OTP code input box waiting right now).',
       '- "to_be_approved": registration was accepted, and the account is waiting to be reviewed or manually approved by moderators, administrators, or staff (e.g. "reviewed by moderators or administrators", "awaiting moderation", "pending admin approval").',
       '- "blocked": registration was denied, rejected, or blocked due to spam/spammers policy, IP/proxy/VPN blacklist, ban, rate limit, disabled registration, or security block.',
       '- "needs_attention": form stayed on registration with a fixable validation error (username taken, password mismatch, missing field, wrong CAPTCHA/question) or the response is ambiguous/incomplete.',
@@ -1547,9 +1730,10 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
       '1. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages (like register.php?do=addmember showing a message box) ALSO redirect and hide the form.',
       '2. Generic site header text like "Welcome to <SiteName>" is NOT registration success.',
       '3. If ANY notice or body text indicates denial, rejection, spam/spammers, ban, blacklist, proxy/IP block, or "cannot register", ALWAYS classify as "blocked".',
-      '4. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
+      '4. If hasRealTimeEmailCodeInput=true (or the page clearly shows an input asking for a one-time code from email right now), ALWAYS classify as "awaiting_email_code" (NOT "waiting_for_verification").',
+      '5. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
       '',
-      'Respond ONLY with a valid JSON object: {"status": "<one of the 5 values>", "reason": "<short clear explanation max 140 chars>"}',
+      'Respond ONLY with a valid JSON object: {"status": "<one of the 6 values>", "reason": "<short clear explanation max 140 chars>"}',
       '',
       'Captured page response:',
       JSON.stringify(safeSnapshot)
@@ -1565,6 +1749,14 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
             status: 'blocked',
             reason: heuristic.reason,
             source: `${aiSettings.provider}:${aiSettings.model} (blocked-guard)`
+          };
+        }
+        // Hard safety guard: never close the browser while a real-time email OTP code input is waiting!
+        if (safeSnapshot.hasRealTimeEmailCodeInput && rawStatus !== 'blocked' && rawStatus !== 'awaiting_email_code') {
+          return {
+            status: 'awaiting_email_code',
+            reason: heuristic.reason,
+            source: `${aiSettings.provider}:${aiSettings.model} (otp-guard)`
           };
         }
         // Never allow finished if the registration form is still visible without explicit success confirmation
@@ -1935,11 +2127,15 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
     };
   });
 
+  const otp = await detectEmailOtpPrompt(page).catch(() => ({ detected: false, filled: false, reason: '' }));
   return {
     initialUrl,
     url,
     redirected: Boolean(initialUrl && url && url !== initialUrl),
     dialogs: [...dialogs],
+    hasOtpPrompt: Boolean(otp.detected),
+    otpFilled: Boolean(otp.filled),
+    otpReason: otp.reason || '',
     ...data
   };
 }
@@ -2092,6 +2288,8 @@ module.exports = {
   generateUsBioWithAi,
   autofillPage,
   checkControlResilient,
+  detectEmailOtpPrompt,
+  clickOtpSubmitButton,
   detectPageAntiBotGate,
   findUnfilledFormFields,
   clickRegistrationSubmit,
