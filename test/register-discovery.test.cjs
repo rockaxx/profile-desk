@@ -11,6 +11,7 @@ const { inferFieldRole } = require('../src/automation.cjs');
 const {
   checkControlResilient,
   buildFieldFillPlan,
+  clickRegistrationSubmit,
   classifyResponseHeuristic,
   classifyRegistrationResponse
 } = require('../src/ai-filler.cjs');
@@ -1636,4 +1637,33 @@ test('Auto-retry landing on vBulletin "Registration denied" (no Register button 
 
   assert.deepEqual(tried, ['route-0', 'direct-secondary'], 'clicked:false during auto-retry must evaluate page as blocked and rotate to Direct [Secondary]');
   await mgr.stop();
+});
+
+test('clickRegistrationSubmit waits for temporarily disabled "Complete Registration" button to enable and clicks it', async () => {
+  let evalCall = 0;
+  let clicked = false;
+  const mockPage = {
+    waitForTimeout: async () => {},
+    waitForLoadState: async () => {},
+    evaluate: async fn => {
+      const src = String(fn);
+      if (src.includes('BTN_SELECTOR')) {
+        evalCall++;
+        // First 2 checks: button is still disabled while username/password AJAX validates; 3rd check: enabled!
+        return { label: 'Complete Registration', disabled: evalCall < 3 };
+      }
+      return false;
+    },
+    locator: () => ({
+      first: () => ({
+        click: async () => { clicked = true; }
+      })
+    })
+  };
+
+  const res = await clickRegistrationSubmit(mockPage);
+  assert.equal(res.clicked, true);
+  assert.equal(res.label, 'Complete Registration');
+  assert.equal(clicked, true);
+  assert.equal(evalCall, 3);
 });

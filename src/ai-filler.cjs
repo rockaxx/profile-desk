@@ -2151,11 +2151,11 @@ async function waitWhileTemporaryChallengeLoading(page, signal = null, maxSecond
 }
 
 async function clickRegistrationSubmit(page, { signal = null } = {}) {
-  const found = await page.evaluate(() => {
+  const locateSubmitButton = () => page.evaluate(() => {
     const isVisible = el => {
       const style = getComputedStyle(el);
       const rect = el.getBoundingClientRect();
-      return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
+      return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0 && (rect.width > 0 || rect.height > 0);
     };
 
     const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
@@ -2198,41 +2198,97 @@ async function clickRegistrationSubmit(page, { signal = null } = {}) {
     }
 
     document.querySelectorAll('[data-pd-submit]').forEach(el => el.removeAttribute('data-pd-submit'));
-    const scope = (bestForm && bestScore > 0) ? bestForm : document;
-    const candidates = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"]'))
-      .filter(el => !el.disabled && isVisible(el));
 
-    let bestBtn = null;
-    let bestBtnScore = -Infinity;
-    for (const btn of candidates) {
-      if (scope === document && btn.closest('header, nav, footer')) continue;
-      const type = (btn.getAttribute('type') || (btn.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase();
-      const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-      if (/^(go|jump|search|find|filter|sort|subscribe)$/.test(text)) continue;
-      if (/(reset|cancel|clear|back|close|dismiss|login|log in|sign in|search|forum\s*jump)/i.test(text) && !/register|sign[\s-]*up|create/i.test(text)) continue;
-      const explicitRegText = /(complete\s*(registration|sign[\s-]*up)|register|sign[\s-]*up|create\s*(an?\s*)?account|join|finish|submit|continue)/i.test(text);
-      if (scope === document && !explicitRegText) continue;
-      let s = 0;
-      if (type === 'submit') s += 10;
-      if (explicitRegText) s += 15;
-      if (s > bestBtnScore) {
-        bestBtnScore = s;
-        bestBtn = btn;
+    const BTN_SELECTOR = 'button, input[type="submit"], input[type="button"], input[type="image"], [role="button"], a[class*="btn"], a[class*="button"], a[class*="submit"], div[class*="submit"], span[class*="submit"]';
+    const pickBestInScope = (scope, requireExplicitText) => {
+      const candidates = Array.from(scope.querySelectorAll(BTN_SELECTOR)).filter(isVisible);
+      let bestBtn = null;
+      let bestBtnScore = -Infinity;
+      for (const btn of candidates) {
+        if (scope === document && btn.closest('header, nav, footer, #navbar, .navbar')) continue;
+        const tag = btn.tagName.toLowerCase();
+        const type = (btn.getAttribute('type') || (tag === 'button' ? 'submit' : '')).toLowerCase();
+        const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || btn.getAttribute('alt') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (/^(go|jump|search|find|filter|sort|subscribe)$/.test(text)) continue;
+        if (/(reset|cancel|clear|back|close|dismiss|login|log in|sign in|search|forum\s*jump)/i.test(text) && !/register|sign[\s-]*up|create/i.test(text)) continue;
+        const explicitRegText = /(complete\s*(registration|sign[\s-]*up)|finish\s*(registration|sign[\s-]*up)|submit\s*registration|register(\s+now|\s+account)?|sign[\s-]*up|create\s*(an?\s*|my\s*|your\s*)?account|join(\s+now)?|finish|submit|continue)/i.test(text);
+        const isNativeBtn = tag === 'button' || (tag === 'input' && ['submit', 'button', 'image'].includes(type));
+        // For non-native elements (<a>, <div>, <span>, [role="button"]) or document-wide fallback, require explicit registration text
+        if ((!isNativeBtn || requireExplicitText) && !explicitRegText) continue;
+        // Never pick a header/nav <a> link that simply navigates to /register when we're already on /register
+        if (tag === 'a') {
+          const href = (btn.getAttribute('href') || '').trim().toLowerCase();
+          if (href && !href.startsWith('#') && !href.startsWith('javascript:') && !/complete\s*(registration|sign[\s-]*up)|submit/i.test(text)) {
+            continue;
+          }
+        }
+        let s = 0;
+        if (type === 'submit' || type === 'image') s += 12;
+        else if (isNativeBtn) s += 6;
+        if (/(complete\s*(registration|sign[\s-]*up)|submit\s*registration|create\s*(an?\s*)?account)/i.test(text)) s += 25;
+        else if (explicitRegText) s += 15;
+        const isDisabled = Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/i.test(typeof btn.className === 'string' ? btn.className : ''));
+        if (isDisabled) s -= 4; // Prefer enabled button when both exist, but still detect temporarily disabled submit buttons!
+        if (s > bestBtnScore) {
+          bestBtnScore = s;
+          bestBtn = { btn, isDisabled, label: (btn.innerText || btn.value || btn.getAttribute('aria-label') || 'Submit').replace(/\s+/g, ' ').trim().slice(0, 80) };
+        }
       }
-    }
+      return bestBtn && bestBtnScore > 0 ? bestBtn : null;
+    };
 
-    if (!bestBtn || bestBtnScore <= 0) return null;
-    bestBtn.setAttribute('data-pd-submit', '1');
-    return (bestBtn.innerText || bestBtn.value || 'Submit').trim().slice(0, 80);
+    let picked = (bestForm && bestScore > 0) ? pickBestInScope(bestForm, false) : null;
+    // Fallback: if bestForm didn't contain the submit button (e.g. button uses form="..." or sits in a sibling wrapper), search main document for an explicit registration button!
+    if (!picked) {
+      picked = pickBestInScope(document, true);
+    }
+    if (!picked) return null;
+    picked.btn.setAttribute('data-pd-submit', '1');
+    return { label: picked.label, disabled: picked.isDisabled };
   });
 
-  if (!found) return { clicked: false, label: '' };
+  // Poll briefly (up to ~3s) if the registration submit button is temporarily disabled while async
+  // username / email / password validation finishes running!
+  let found = null;
+  for (let waitTry = 0; waitTry < 10; waitTry++) {
+    if (signal?.aborted) return { clicked: false, label: '' };
+    found = await locateSubmitButton();
+    if (!found || !found.disabled) break;
+    if (typeof page.waitForTimeout !== 'function') break;
+    await page.waitForTimeout(300).catch(() => {});
+  }
+
+  if (!found || found.disabled) return { clicked: false, label: found?.label || '' };
+
+  // Blur any open <select> / input so a native dropdown never intercepts the submit click
+  if (typeof page.evaluate === 'function') {
+    await page.evaluate(() => {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+    }).catch(() => {});
+  }
 
   const navWait = typeof page.waitForEvent === 'function'
     ? page.waitForEvent('load', { timeout: 15000 }).then(() => true).catch(() => false)
     : null;
 
-  await page.locator('[data-pd-submit="1"]').first().click({ timeout: 5000 });
+  try {
+    await page.locator('[data-pd-submit="1"]').first().click({ timeout: 5000 });
+  } catch {
+    try {
+      await page.locator('[data-pd-submit="1"]').first().click({ force: true, timeout: 3000 });
+    } catch {
+      const jsClicked = await page.evaluate(() => {
+        const el = document.querySelector('[data-pd-submit="1"]');
+        if (!el) return false;
+        el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        el.click?.();
+        return true;
+      }).catch(() => false);
+      if (!jsClicked) return { clicked: false, label: found.label };
+    }
+  }
 
   if (navWait) {
     // Wait for full POST navigation (up to 8s even over slow proxies/servers), or settle once an AJAX popup/dialog appears
@@ -2252,7 +2308,7 @@ async function clickRegistrationSubmit(page, { signal = null } = {}) {
   // If submitting triggered a temporary Cloudflare / DDoS-Guard loading check ("Just a moment..."),
   // wait for it to finish redirecting instead of evaluating the loading screen as blocked!
   await waitWhileTemporaryChallengeLoading(page, signal, 20);
-  return { clicked: true, label: found };
+  return { clicked: true, label: found.label };
 }
 
 async function capturePageResponse(page, dialogs = [], initialUrl = '') {
