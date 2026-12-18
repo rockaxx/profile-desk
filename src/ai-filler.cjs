@@ -1276,26 +1276,88 @@ async function selectOptionResilient(locator, value) {
 }
 
 async function checkControlResilient(locator) {
+  // First: inspect in DOM whether this checkbox/radio is already checked, custom-styled,
+  // or sits next to/inside a label with <a> links (e.g. "Terms and Conditions" / "Privacy Policy").
+  // Using coordinate-based locator.check() on those often clicks the <a> link and redirects away!
+  if (typeof locator.evaluate === 'function') {
+    try {
+      const domRes = await locator.evaluate(el => {
+        if (!el) return { handled: false, checked: false };
+        if (el.checked) return { handled: true, checked: true };
+
+        const labelFor = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        const wrapLabel = el.closest('label');
+        const row = el.closest('.iconic, .form-check, .checkbox, .field, .formRow, .blockrow, dd, td, p, li, div');
+        const hasNearbyLink = Boolean(
+          wrapLabel?.querySelector('a[href]') ||
+          labelFor?.querySelector('a[href]') ||
+          row?.querySelector('a[href]') ||
+          el.closest('a[href]')
+        );
+
+        let directHitIsSelf = false;
+        try {
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            directHitIsSelf = hit === el;
+          }
+        } catch {
+          directHitIsSelf = false;
+        }
+
+        // If any <a> link is nearby OR the checkbox isn't directly clickable at its center
+        // (e.g. custom CSS / XenForo .iconic / Bootstrap checkbox), check the <input> directly
+        // without coordinate clicking so an overlapping Terms/Privacy <a> link is NEVER triggered.
+        if (hasNearbyLink || !directHitIsSelf) {
+          el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+          el.focus?.();
+          if (!el.closest('a[href]')) {
+            // Calling .click() directly on <input> only dispatches on the input and bubbles to ancestors,
+            // NEVER triggering sibling <a href="..."> links inside the label!
+            el.click?.();
+          }
+          if (!el.checked) {
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
+            if (setter) setter.call(el, true);
+            else el.checked = true;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return { handled: true, checked: Boolean(el.checked), avoidCoordinateClick: true };
+        }
+        return { handled: false, checked: false, avoidCoordinateClick: false };
+      });
+      if (domRes?.handled && domRes?.checked) return;
+      if (domRes?.avoidCoordinateClick) {
+        throw Error('Could not check control safely');
+      }
+    } catch (err) {
+      if (err?.message === 'Could not check control safely') throw err;
+      // Fall through to Playwright check if evaluate is a mock/unavailable
+    }
+  }
+
   try {
     await locator.check({ timeout: 1800 });
     return;
   } catch {
-    // Fallback to force or native DOM setter
-  }
-  try {
-    await locator.check({ force: true, timeout: 1200 });
-    return;
-  } catch {
-    // Fall through to DOM fallback
+    // Fallback to safe DOM setter (never force-click blindly over potential links)
   }
   if (typeof locator.evaluate === 'function') {
     const applied = await locator.evaluate(el => {
       try {
+        if (el.checked) return true;
         el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-        el.checked = true;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        el.focus?.();
+        if (!el.closest('a[href]')) el.click?.();
+        if (!el.checked) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
+          if (setter) setter.call(el, true);
+          else el.checked = true;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
         return Boolean(el.checked);
       } catch {
         return false;
@@ -2029,6 +2091,7 @@ module.exports = {
   testAiConnection,
   generateUsBioWithAi,
   autofillPage,
+  checkControlResilient,
   detectPageAntiBotGate,
   findUnfilledFormFields,
   clickRegistrationSubmit,

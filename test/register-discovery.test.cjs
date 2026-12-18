@@ -7,6 +7,7 @@ const {
   discoverRegistrationForm
 } = require('../src/register-discovery.cjs');
 const { CamoufoxManager } = require('../src/camoufox.cjs');
+const { checkControlResilient } = require('../src/ai-filler.cjs');
 
 test('classifyFormCandidate reliably separates Registration modals/forms from Login forms', () => {
   // 1. XenForo Register modal on base URL (exact modelrailroadforums.com/forum/ pattern)
@@ -514,4 +515,53 @@ test('CamoufoxManager runs discoverPage before fillPage and refuses to fill when
   assert.equal(fillCalls, 0, 'Must NEVER fill a Login form when Register was not found');
   assert.ok(states.some(s => /Login form detected/i.test(s.message || '')));
   await manager.stop();
+});
+
+test('checkControlResilient checks Terms & Conditions checkbox directly without coordinate clicking <a> links', async () => {
+  let coordinateCheckCalled = false;
+  let linkClicked = false;
+  let inputClickCount = 0;
+
+  // Simulate DOM checkbox inside a <label> that contains <a href="/terms">Terms and Conditions</a>
+  const fakeAnchor = { href: '/terms', click: () => { linkClicked = true; } };
+  const fakeLabel = {
+    querySelector: sel => (sel === 'a[href]' ? fakeAnchor : null)
+  };
+  const fakeInput = {
+    id: 'agree_terms',
+    checked: false,
+    closest: sel => (sel === 'label' ? fakeLabel : null),
+    scrollIntoView: () => {},
+    focus: () => {},
+    click: () => {
+      inputClickCount++;
+      fakeInput.checked = !fakeInput.checked;
+    },
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 16, height: 16 }),
+    dispatchEvent: () => true
+  };
+
+  const prevDoc = global.document;
+  const prevCss = global.CSS;
+  global.CSS = { escape: s => s };
+  global.document = {
+    querySelector: () => null,
+    elementFromPoint: () => fakeAnchor // Even if center point hits the <a> link!
+  };
+
+  try {
+    const locator = {
+      evaluate: async fn => fn(fakeInput),
+      check: async () => { coordinateCheckCalled = true; }
+    };
+    await checkControlResilient(locator);
+  } finally {
+    global.document = prevDoc;
+    global.CSS = prevCss;
+  }
+
+  assert.equal(fakeInput.checked, true);
+  assert.equal(inputClickCount, 1);
+  assert.equal(coordinateCheckCalled, false, 'Must NEVER call coordinate-based locator.check() when a Terms/Privacy <a> link is nearby');
+  assert.equal(linkClicked, false, 'Must NEVER click the Terms and Conditions <a> link');
 });

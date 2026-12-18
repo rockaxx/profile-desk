@@ -12,7 +12,7 @@ function normalizeText(value) {
 }
 
 // Strict negative exclusions — NEVER click these during registration discovery
-const EXCLUDED_TRIGGER_PATTERN = /(continue\s+with|sign\s*(?:in|up)\s+with|log\s*in\s+with|register\s+with|connect\s+with)\s+(google|facebook|fb|apple|twitter|x\b|github|discord|steam|microsoft|twitch|linkedin|reddit|yahoo|amazon|vk|tiktok|openid|sso)|\b(google|facebook|apple|twitter|github|discord|steam|microsoft|twitch|linkedin)\s+(login|sign\s*(?:in|up)|register|auth)\b|\b(forgot|reset|lost|recover|retrieve)\s+(?:your\s+)?(password|pass|username|login|account)|\b(privacy\s*policy|terms\s*(?:of\s*(?:use|service)|and\s*conditions|&\s*conditions)|cookie\s*(?:policy|settings|preferences)|help|faq|contact\s*us|about\s*us|advertise|advertising|donate|donation|upgrade|premium|vip|pricing|plans|subscribe|newsletter|rss|sitemap|search|log\s*out|logout|sign\s*out|signout|close|cancel|dismiss|back\s*to|go\s*back|download|app\s*store|google\s*play|dark\s*mode|light\s*mode|language)\b/i;
+const EXCLUDED_TRIGGER_PATTERN = /(continue\s+with|sign\s*(?:in|up)\s+with|log\s*in\s+with|register\s+with|connect\s+with)\s+(google|facebook|fb|apple|twitter|x\b|github|discord|steam|microsoft|twitch|linkedin|reddit|yahoo|amazon|vk|tiktok|openid|sso)|\b(google|facebook|apple|twitter|github|discord|steam|microsoft|twitch|linkedin)\s+(login|sign\s*(?:in|up)|register|auth)\b|\b(forgot|reset|lost|recover|retrieve)\s+(?:your\s+)?(password|pass|username|login|account)|\b(privacy(\s*policy)?|terms(\s*(?:of\s*(?:use|service)|and\s*conditions|&\s*conditions))?|cookie\s*(?:policy|settings|preferences)|help|faq|contact\s*us|about\s*us|advertise|advertising|donate|donation|upgrade|premium|vip|pricing|plans|subscribe|newsletter|rss|sitemap|search|log\s*out|logout|sign\s*out|signout|close|cancel|dismiss|back\s*to|go\s*back|download|app\s*store|google\s*play|dark\s*mode|light\s*mode|language)\b/i;
 
 // Tier 1: Unambiguous registration triggers (case-insensitive, normalized)
 const DIRECT_REGISTER_PATTERNS = [
@@ -716,7 +716,10 @@ async function checkPreRegCheckboxesIfNeeded(page) {
       const lbl = box.closest('label')?.textContent || document.querySelector(`label[for="${CSS.escape(box.id || '')}"]`)?.textContent || '';
       const sig = [box.name, box.id, lbl].join(' ').toLowerCase();
       if (/(agree|terms|rules|accept|coppa|13|18|age|confirm|consent)/i.test(sig)) {
-        box.checked = true;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
+        if (setter) setter.call(box, true);
+        else box.checked = true;
+        box.dispatchEvent(new Event('input', { bubbles: true }));
         box.dispatchEvent(new Event('change', { bubbles: true }));
       }
     }
