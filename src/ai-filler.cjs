@@ -1484,89 +1484,106 @@ const EMAIL_OTP_TEXT_PATTERN = /((enter|type|input|paste|provide|submit|confirm|
 
 async function detectEmailOtpPrompt(page) {
   try {
-    return await page.evaluate(() => {
-      const isVisible = el => {
-        if (!el) return false;
-        const style = getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 1 && rect.height > 1;
-      };
+    const frames = typeof page.frames === 'function' ? page.frames() : [page];
+    for (const frame of frames) {
+      const frameUrl = typeof frame.url === 'function' ? String(frame.url() || '') : '';
+      if (/(recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha)/i.test(frameUrl)) continue;
+      let res;
+      try {
+        res = await frame.evaluate(() => {
+          const isVisible = el => {
+            if (!el) return false;
+            const style = getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 1 && rect.height > 1;
+          };
 
-      const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
-      const activeModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).find(isVisible) || null;
-      const scope = activeModal || document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper') || document.body;
-      if (!scope) return { detected: false, filled: false, inModal: false, reason: '' };
+          const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+          const activeModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).find(isVisible) || null;
+          const scope = activeModal || document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper') || document.body;
+          if (!scope) return { detected: false, filled: false, inModal: false, reason: '' };
 
-      const visibleInputs = Array.from(scope.querySelectorAll('input'))
-        .filter(el => {
-          const type = (el.getAttribute('type') || 'text').toLowerCase();
-          if (!['text', 'number', 'tel', ''].includes(type)) return false;
-          if (el.disabled || el.readOnly) return false;
-          if (!activeModal && el.closest('header, nav, footer, [role="search"], #navbar, .navbar')) return false;
-          return isVisible(el);
+          const visibleInputs = Array.from(scope.querySelectorAll('input'))
+            .filter(el => {
+              const type = (el.getAttribute('type') || 'text').toLowerCase();
+              if (!['text', 'number', 'tel', ''].includes(type)) return false;
+              if (el.disabled || el.readOnly) return false;
+              if (!activeModal && el.closest('header, nav, footer, [role="search"], #navbar, .navbar')) return false;
+              return isVisible(el);
+            });
+
+          if (!visibleInputs.length) return { detected: false, filled: false, inModal: Boolean(activeModal), reason: '' };
+
+          const getLabel = el => {
+            if (el.id) {
+              const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+              if (lbl) return (lbl.textContent || '').replace(/\s+/g, ' ').trim();
+            }
+            const wrap = el.closest('label');
+            if (wrap) return (wrap.textContent || '').replace(/\s+/g, ' ').trim();
+            return (el.getAttribute('aria-label') || '').trim();
+          };
+
+          // Check for anti-bot / human-verify / CAPTCHA text input so we don't confuse CAPTCHA with email OTP
+          const isCaptchaInput = el => {
+            const sig = [el.name, el.id, el.placeholder, getLabel(el), el.closest('.blockrow, tr, .form-group, .field, dd, div')?.innerText || ''].join(' ').toLowerCase();
+            return /(captcha|recaptcha|hcaptcha|turnstile|human\s*verif|random\s*question|anti-?spam|not\s*a\s*robot|spell.*reverse)/i.test(sig);
+          };
+
+          const otpTextRx = /((enter|type|input|paste|provide|submit|confirm|verify)\s+(the\s+|your\s+)?(\d[\s-]*digit\s+)?(one[\s-]*time|verification|confirmation|activation|security|email|sign[\s-]*up|auth(entication)?)?\s*(code|pin|passcode|otp|token)|(one[\s-]*time\s*(code|passcode|password|pin)|\botp\b|verification\s*code|confirmation\s*code|activation\s*code|\d[\s-]*digit\s*(code|pin))[\s\S]{0,140}(sent\s*(to|via)|check\s*your\s*(e-?mail|inbox)|e-?mail|inbox|enter\s*(it|the\s*code|below))|(we\s*(have\s*)?(sent|emailed)|sent\s*(you\s*)?a)\s*(a\s*)?(\d[\s-]*digit\s+)?(one[\s-]*time\s*)?(verification|confirmation|activation|security|email)?\s*(code|pin|passcode|otp)|verify\s+your\s+e-?mail[\s\S]{0,120}\bcode\b|(zadaj(te)?|vlo[zž](te)?)\s*(jednorazov[yý]|overovac[ií]|potvrdzovac[ií]|aktiva[cč]n[yý])?\s*k[oó]d)/i;
+          const otpInputRx = /\b(otp|one[\s_-]*time|verif(y|ication)[\s_-]*code|confirm(ation)?[\s_-]*code|activation[\s_-]*code|auth(entication)?[\s_-]*code|security[\s_-]*code|email[\s_-]*code|passcode|pin[\s_-]*code|2fa|mfa|code|token)\b/i;
+
+          const scopeText = (scope.innerText || '').replace(/\s+/g, ' ').trim();
+          const hasOtpCopy = otpTextRx.test(scopeText);
+
+          // 1. Explicit autocomplete="one-time-code" inputs
+          const acOtpInputs = visibleInputs.filter(el => (el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' && !isCaptchaInput(el));
+          if (acOtpInputs.length) {
+            const filled = acOtpInputs.every(el => String(el.value || '').trim().length > 0);
+            return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email one-time code (OTP).' };
+          }
+
+          // 2. Multi-box digit OTP inputs (e.g. OpenPass / Auth0 4..8 boxes with maxlength="1", inputmode="numeric", or compact square boxes)
+          const boxOtpInputs = visibleInputs.filter(el => {
+            if (isCaptchaInput(el)) return false;
+            const rect = el.getBoundingClientRect();
+            const im = (el.getAttribute('inputmode') || '').toLowerCase();
+            return el.maxLength === 1 || (rect.width <= 96 && (im === 'numeric' || im === 'decimal' || el.type === 'tel' || el.type === 'number' || rect.width <= 72));
+          });
+          if (boxOtpInputs.length >= 4 && boxOtpInputs.length <= 8 && (hasOtpCopy || /\b(code|otp|pin|verif)/i.test(scopeText))) {
+            const filled = boxOtpInputs.every(el => String(el.value || '').trim().length > 0);
+            return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time multi-digit verification code.' };
+          }
+
+          // 3. Named OTP/verification code input accompanied by email code copy
+          const namedOtpInputs = visibleInputs.filter(el => {
+            if (isCaptchaInput(el)) return false;
+            const sig = [el.name, el.id, el.placeholder, getLabel(el)].filter(Boolean).join(' ');
+            return otpInputRx.test(sig);
+          });
+          if (namedOtpInputs.length && hasOtpCopy) {
+            const filled = namedOtpInputs.some(el => String(el.value || '').trim().length >= 3);
+            return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email verification code (OTP).' };
+          }
+
+          // 4. Dedicated code-entry step/modal (1-2 visible text/number inputs, no password/email registration fields, explicit email OTP text)
+          const hasPasswordField = Array.from(scope.querySelectorAll('input[type="password"]')).some(isVisible);
+          const hasEmailField = Array.from(scope.querySelectorAll('input[type="email"]')).some(isVisible);
+          const nonCaptcha = visibleInputs.filter(el => !isCaptchaInput(el));
+          if (hasOtpCopy && !hasPasswordField && !hasEmailField && nonCaptcha.length >= 1 && nonCaptcha.length <= 2) {
+            const filled = nonCaptcha.some(el => String(el.value || '').trim().length >= 3);
+            return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email verification code (OTP).' };
+          }
+
+          return { detected: false, filled: false, inModal: Boolean(activeModal), reason: '' };
         });
-
-      if (!visibleInputs.length) return { detected: false, filled: false, inModal: Boolean(activeModal), reason: '' };
-
-      const getLabel = el => {
-        if (el.id) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl) return (lbl.textContent || '').replace(/\s+/g, ' ').trim();
-        }
-        const wrap = el.closest('label');
-        if (wrap) return (wrap.textContent || '').replace(/\s+/g, ' ').trim();
-        return (el.getAttribute('aria-label') || '').trim();
-      };
-
-      // Check for anti-bot / human-verify / CAPTCHA text input so we don't confuse CAPTCHA with email OTP
-      const isCaptchaInput = el => {
-        const sig = [el.name, el.id, el.placeholder, getLabel(el), el.closest('.blockrow, tr, .form-group, .field, dd, div')?.innerText || ''].join(' ').toLowerCase();
-        return /(captcha|recaptcha|hcaptcha|turnstile|human\s*verif|random\s*question|anti-?spam|not\s*a\s*robot|spell.*reverse)/i.test(sig);
-      };
-
-      const otpTextRx = /((enter|type|input|paste|provide|submit|confirm|verify)\s+(the\s+|your\s+)?(\d[\s-]*digit\s+)?(one[\s-]*time|verification|confirmation|activation|security|email|sign[\s-]*up|auth(entication)?)\s*(code|pin|passcode|otp|token)|(one[\s-]*time\s*(code|passcode|password|pin)|\botp\b|verification\s*code|confirmation\s*code|activation\s*code|\d[\s-]*digit\s*(code|pin))[\s\S]{0,140}(sent\s*(to|via)|check\s*your\s*(e-?mail|inbox)|e-?mail|inbox|enter\s*(it|the\s*code|below))|(we\s*(have\s*)?(sent|emailed)|sent\s*(you\s*)?a)\s*(a\s*)?(\d[\s-]*digit\s+)?(one[\s-]*time\s*)?(verification|confirmation|activation|security|email)?\s*(code|pin|passcode|otp)|(zadaj(te)?|vlo[zž](te)?)\s*(jednorazov[yý]|overovac[ií]|potvrdzovac[ií]|aktiva[cč]n[yý])?\s*k[oó]d)/i;
-      const otpInputRx = /\b(otp|one[\s_-]*time|verif(y|ication)[\s_-]*code|confirm(ation)?[\s_-]*code|activation[\s_-]*code|auth(entication)?[\s_-]*code|security[\s_-]*code|email[\s_-]*code|passcode|pin[\s_-]*code|2fa|mfa|code|token)\b/i;
-
-      const scopeText = (scope.innerText || '').replace(/\s+/g, ' ').trim();
-      const hasOtpCopy = otpTextRx.test(scopeText);
-
-      // 1. Explicit autocomplete="one-time-code" inputs
-      const acOtpInputs = visibleInputs.filter(el => (el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' && !isCaptchaInput(el));
-      if (acOtpInputs.length) {
-        const filled = acOtpInputs.every(el => String(el.value || '').trim().length > 0);
-        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email one-time code (OTP).' };
+      } catch {
+        continue;
       }
-
-      // 2. Multi-box digit OTP inputs (e.g. 4..8 inputs with maxlength="1")
-      const singleCharInputs = visibleInputs.filter(el => el.maxLength === 1 && !isCaptchaInput(el));
-      if (singleCharInputs.length >= 4 && singleCharInputs.length <= 8 && (hasOtpCopy || /code|otp|pin|verif/i.test(scopeText))) {
-        const filled = singleCharInputs.every(el => String(el.value || '').trim().length > 0);
-        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time multi-digit verification code.' };
-      }
-
-      // 3. Named OTP/verification code input accompanied by email code copy
-      const namedOtpInputs = visibleInputs.filter(el => {
-        if (isCaptchaInput(el)) return false;
-        const sig = [el.name, el.id, el.placeholder, getLabel(el)].filter(Boolean).join(' ');
-        return otpInputRx.test(sig);
-      });
-      if (namedOtpInputs.length && hasOtpCopy) {
-        const filled = namedOtpInputs.some(el => String(el.value || '').trim().length >= 3);
-        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email verification code (OTP).' };
-      }
-
-      // 4. Dedicated code-entry step/modal (1-2 visible text/number inputs, no password/email registration fields, explicit email OTP text)
-      const hasPasswordField = Array.from(scope.querySelectorAll('input[type="password"]')).some(isVisible);
-      const hasEmailField = Array.from(scope.querySelectorAll('input[type="email"]')).some(isVisible);
-      const nonCaptcha = visibleInputs.filter(el => !isCaptchaInput(el));
-      if (hasOtpCopy && !hasPasswordField && !hasEmailField && nonCaptcha.length >= 1 && nonCaptcha.length <= 2) {
-        const filled = nonCaptcha.some(el => String(el.value || '').trim().length >= 3);
-        return { detected: true, filled, inModal: Boolean(activeModal), reason: 'Website is asking for a real-time email verification code (OTP).' };
-      }
-
-      return { detected: false, filled: false, inModal: Boolean(activeModal), reason: '' };
-    });
+      if (res?.detected) return res;
+    }
+    return { detected: false, filled: false, inModal: false, reason: '' };
   } catch {
     return { detected: false, filled: false, inModal: false, reason: '' };
   }
@@ -1633,7 +1650,7 @@ async function clickOtpSubmitButton(page) {
   }
 }
 
-const BLOCKED_RESPONSE_PATTERN = /(registration\s*(was\s*|has\s*been\s*|is\s*)?(denied|rejected|disabled|refused|blocked|disallowed|prohibited)|not\s*(permitted|allowed)\s*to\s*register|cannot\s*register|unable\s*to\s*register|denied\s*due\s*to|policy\s*against\s*spam|stopforumspam|blacklisted|blacklist|rejected\s*as\s*spam|flagged\s*as\s*spam|\bspammer(s)?\b|\bspam\b|ip\s*(address\s*)?(is\s*|has\s*been\s*)?(banned|blocked|blacklisted|flagged)|you\s*have\s*been\s*(banned|blocked)|access\s*(is\s*)?(denied|forbidden|blocked|restricted)|403\s*forbidden|\bforbidden\b|\bblocked\b|too\s*many\s*(attempts|requests)|(proxy|vpn)\s*(is\s*)?(not\s*allowed|detected|blocked)|suspicious\s*activity|security\s*(block|policy|violation)|bot\s*(detected|blocked)|cannot\s*register\s*from\s*this\s*ip)/i;
+const BLOCKED_RESPONSE_PATTERN = /(registration\s*(was\s*|has\s*been\s*|is\s*)?(denied|rejected|disabled|refused|blocked|disallowed|prohibited)|not\s*(permitted|allowed)\s*to\s*register|cannot\s*register|unable\s*to\s*register|denied\s*due\s*to|policy\s*against\s*spam|stopforumspam|blacklisted|blacklist|(?:rejected|flagged|detected|identified|marked|blocked)\s*(?:as|for)\s*spam|suspected\s*spam|known\s*spam|spam\s*(?:filter|protection|block|account|registration|database|bot|activity|score|check\s*failed)|\bspammer(s)?\b|ip\s*(address\s*)?(is\s*|has\s*been\s*)?(banned|blocked|blacklisted|flagged)|you\s*have\s*been\s*(banned|blocked)|access\s*(is\s*)?(denied|forbidden|blocked|restricted)|403\s*forbidden|\bforbidden\b|\bblocked\b|too\s*many\s*(attempts|requests)|(proxy|vpn)\s*(is\s*)?(not\s*allowed|detected|blocked)|suspicious\s*activity|security\s*(block|policy|violation)|bot\s*(detected|blocked)|cannot\s*register\s*from\s*this\s*ip)/i;
 
 const TO_BE_APPROVED_PATTERN = /(awaiting\s*(moderation|approval|administrator|admin|moderator|staff)|administrator(s)?\s*(must|will|needs?\s*to)\s*(approve|review|activate)|moderator(s)?\s*(must|will|needs?\s*to)\s*(approve|review|activate)|account\s*(is\s*|will\s*be\s*)?(currently\s*)?(being\s*)?(reviewed|moderated|approved|checked)\s*(by\s*(a\s*|our\s*)?(moderator|admin|administrator|staff))?|under\s*(manual\s*|moderator\s*|admin\s*)?review|pending\s*(admin|administrator|moderator|manual|staff)?\s*(approval|review|moderation)|manually\s*(approved|reviewed)|review\s*your\s*(account|registration|application)|moderation\s*queue)/i;
 
@@ -1666,15 +1683,15 @@ function classifyResponseHeuristic(snapshot) {
     snapshot.bodyText
   ].filter(Boolean).join('\n').toLowerCase();
 
-  if (BLOCKED_RESPONSE_PATTERN.test(combined)) {
-    const snippet = extractMatchingSnippet(snapshot, BLOCKED_RESPONSE_PATTERN);
-    return { status: 'blocked', reason: snippet || 'Site blocked or rejected the registration (spam/IP filter).' };
-  }
   if (snapshot?.hasOtpPrompt) {
     return {
       status: 'awaiting_email_code',
       reason: snapshot.otpReason || 'Website is asking for a real-time one-time verification code (OTP) from email.'
     };
+  }
+  if (BLOCKED_RESPONSE_PATTERN.test(combined)) {
+    const snippet = extractMatchingSnippet(snapshot, BLOCKED_RESPONSE_PATTERN);
+    return { status: 'blocked', reason: snippet || 'Site blocked or rejected the registration (spam/IP filter).' };
   }
   if (TO_BE_APPROVED_PATTERN.test(combined)) {
     const snippet = extractMatchingSnippet(snapshot, TO_BE_APPROVED_PATTERN);
@@ -1727,11 +1744,12 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
       '- "needs_attention": form stayed on registration with a fixable validation error (username taken, password mismatch, missing field, wrong CAPTCHA/question) or the response is ambiguous/incomplete.',
       '',
       'CRITICAL RULES:',
-      '1. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages (like register.php?do=addmember showing a message box) ALSO redirect and hide the form.',
-      '2. Generic site header text like "Welcome to <SiteName>" is NOT registration success.',
-      '3. If ANY notice or body text indicates denial, rejection, spam/spammers, ban, blacklist, proxy/IP block, or "cannot register", ALWAYS classify as "blocked".',
-      '4. If hasRealTimeEmailCodeInput=true (or the page clearly shows an input asking for a one-time code from email right now), ALWAYS classify as "awaiting_email_code" (NOT "waiting_for_verification").',
-      '5. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
+      '1. Judge strictly from the ACTUAL meaning and context of the page — NEVER rely on isolated words out of context.',
+      '2. NEVER classify as "blocked" for harmless hints like "be sure to check your spam folder" or "check spam/junk" on email verification / code entry pages!',
+      '3. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
+      '4. Use "blocked" ONLY when the website is actually denying, rejecting, banning, or blocking the registration (e.g. spammer policy denial, IP/proxy/VPN blacklist, ban, rate limit, disabled registration).',
+      '5. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
+      '6. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
       '',
       'Respond ONLY with a valid JSON object: {"status": "<one of the 6 values>", "reason": "<short clear explanation max 140 chars>"}',
       '',
@@ -1743,30 +1761,6 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
       const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
       const rawStatus = String(parsed?.status || '').trim().toLowerCase();
       if (OUTCOME_STATUSES.includes(rawStatus)) {
-        // Hard safety guard: never allow an explicit block/denial page to be misclassified as finished or waiting
-        if (heuristic.status === 'blocked' && rawStatus !== 'blocked') {
-          return {
-            status: 'blocked',
-            reason: heuristic.reason,
-            source: `${aiSettings.provider}:${aiSettings.model} (blocked-guard)`
-          };
-        }
-        // Hard safety guard: never close the browser while a real-time email OTP code input is waiting!
-        if (safeSnapshot.hasRealTimeEmailCodeInput && rawStatus !== 'blocked' && rawStatus !== 'awaiting_email_code') {
-          return {
-            status: 'awaiting_email_code',
-            reason: heuristic.reason,
-            source: `${aiSettings.provider}:${aiSettings.model} (otp-guard)`
-          };
-        }
-        // Never allow finished if the registration form is still visible without explicit success confirmation
-        if (rawStatus === 'finished' && safeSnapshot.stillHasRegistrationForm && heuristic.status !== 'finished') {
-          return {
-            status: 'needs_attention',
-            reason: String(parsed?.reason || '').trim().slice(0, 180) || 'Registration form is still visible after submit.',
-            source: `${aiSettings.provider}:${aiSettings.model} (form-guard)`
-          };
-        }
         return {
           status: rawStatus,
           reason: String(parsed?.reason || '').trim().slice(0, 180) || heuristic.reason,

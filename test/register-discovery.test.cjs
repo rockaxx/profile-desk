@@ -570,24 +570,24 @@ test('checkControlResilient checks Terms & Conditions checkbox directly without 
   assert.equal(linkClicked, false, 'Must NEVER click the Terms and Conditions <a> link');
 });
 
-test('real-time email OTP prompt classifies as awaiting_email_code (with LLM guard) while passive email link stays waiting_for_verification', async () => {
-  // 1. Real-time OTP input present -> awaiting_email_code
-  const otpHeuristic = classifyResponseHeuristic({
-    title: 'Verify your email',
-    notices: ['We sent a 6-digit verification code to your email. Enter the code below.'],
-    bodyText: 'Check your email and enter the one-time verification code to continue.',
+test('real-time email OTP page mentioning "check your spam" trusts AI context (never falsely blocked) and passive link stays waiting_for_verification', async () => {
+  // 1. Exact OpenPass / MTBR screen ("Verify Your Email Address ... be sure to check your spam.") -> awaiting_email_code, NOT blocked!
+  const openPassHeuristic = classifyResponseHeuristic({
+    title: 'Verify Your Email Address',
+    notices: ['Verify Your Email Address'],
+    bodyText: "We sent a code to roronoa512@proton.me. It expires in 10 minutes. Enter code Didn't get a code? It may take a few minutes — be sure to check your spam.",
     hasOtpPrompt: true,
-    otpReason: 'Website is asking for a real-time email verification code (OTP).'
+    otpReason: 'Website is asking for a real-time multi-digit verification code.'
   });
-  assert.equal(otpHeuristic.status, 'awaiting_email_code');
+  assert.equal(openPassHeuristic.status, 'awaiting_email_code');
 
-  // 2. LLM guard overrides waiting_for_verification -> awaiting_email_code whenever hasOtpPrompt is true
-  const guarded = await classifyRegistrationResponse(
+  // 2. When AI is configured, AI decides strictly from context without hardcoded regex overrides
+  const aiDecided = await classifyRegistrationResponse(
     {
-      initialUrl: 'https://example.com/register',
-      url: 'https://example.com/verify-code',
-      title: 'Enter code',
-      bodyText: 'Check your email and enter the verification code.',
+      initialUrl: 'https://mtbr.com/register',
+      url: 'https://auth.openpass.com/verify',
+      title: 'Verify Your Email Address',
+      bodyText: "We sent a code to roronoa512@proton.me. Enter code. Didn't get a code? Be sure to check your spam.",
       hasOtpPrompt: true,
       otpReason: 'Website is asking for a real-time email verification code (OTP).'
     },
@@ -596,19 +596,19 @@ test('real-time email OTP prompt classifies as awaiting_email_code (with LLM gua
       fetchFn: async () => ({
         ok: true,
         json: async () => ({
-          choices: [{ message: { content: JSON.stringify({ status: 'waiting_for_verification', reason: 'Needs email verification' }) } }]
+          choices: [{ message: { content: JSON.stringify({ status: 'awaiting_email_code', reason: 'Page is waiting for 6-digit email verification code.' }) } }]
         })
       })
     }
   );
-  assert.equal(guarded.status, 'awaiting_email_code');
-  assert.match(guarded.source, /otp-guard/);
+  assert.equal(aiDecided.status, 'awaiting_email_code');
+  assert.equal(aiDecided.source, 'openai:gpt-4o-mini');
 
-  // 3. Passive link-only email verification (no OTP input box) -> stays waiting_for_verification!
+  // 3. Passive link-only email verification mentioning "check your spam folder" -> waiting_for_verification, NOT blocked!
   const passiveLink = classifyResponseHeuristic({
     title: 'Thank you for registering',
-    notices: ['Please check your email and click the activation link we sent you.'],
-    bodyText: 'An email has been sent with an activation link.',
+    notices: ['Please check your email and click the activation link we sent you. Be sure to check your spam folder.'],
+    bodyText: 'An email has been sent with an activation link. Check your spam folder if you do not see it.',
     hasOtpPrompt: false
   });
   assert.equal(passiveLink.status, 'waiting_for_verification');
