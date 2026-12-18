@@ -571,6 +571,22 @@ function timezoneSelectCandidates(ianaTimezone) {
   return [...new Set(candidates)];
 }
 
+const US_COUNTRY_CANDIDATES = ['United States', 'United States of America', 'United States (US)', 'USA', 'US', 'U.S.A.', 'U.S.'];
+
+function looksLikeCountrySelect(field) {
+  if (!field || field.tag !== 'select') return false;
+  const sig = [field.name, field.id, field.label, field.description, field.rowContext, field.placeholder, field.autocomplete].filter(Boolean).join(' ').toLowerCase();
+  if (/\b(country|nation|jurisdiction|residence|citizenship|krajin|stat)\b/i.test(sig)) return true;
+  const opts = field.options ?? [];
+  if (opts.length >= 20) {
+    const labels = opts.map(o => String(o.label || '').trim().toLowerCase());
+    const hasUs = labels.some(l => l === 'united states' || l === 'united states of america' || l === 'usa');
+    const hasOthers = labels.some(l => l === 'canada' || l === 'united kingdom' || l === 'germany' || l === 'afghanistan' || l === 'algeria');
+    if (hasUs && hasOthers) return true;
+  }
+  return false;
+}
+
 function mapKnownFieldFromConfig(field, config) {
   const role = field.role || inferFieldRole(field);
   const subRole = classifyDetailedSubRole(field);
@@ -578,6 +594,12 @@ function mapKnownFieldFromConfig(field, config) {
   // Never touch captcha or hidden/submit/file fields
   if (['captcha', 'csrf_token', 'hidden', 'submit'].includes(role) || subRole === 'captcha') {
     return { skip: true };
+  }
+
+  // Country / legal-residence selectors MUST always pick United States (US), never random countries like Algeria/Bermuda!
+  if (field.tag === 'select' && (subRole === 'country' || looksLikeCountrySelect(field))) {
+    const matched = matchSelectOption(field.options, US_COUNTRY_CANDIDATES);
+    if (matched !== null) return { value: matched, source: 'config' };
   }
 
   if (role === 'email' || role === 'confirm_email') {
@@ -668,6 +690,29 @@ function buildLlmPrompt(unknownFields, config, pageTitle = '') {
     targetUrl: config.targetUrl || '',
     pageTitle: pageTitle || ''
   };
+  const selectOptionsForPrompt = f => {
+    if (f.tag !== 'select') return undefined;
+    const all = (f.options ?? []).map(o => ({ value: o.value, label: o.label }));
+    if (all.length <= 80) return all;
+    // Never truncate United States / US / user's state or timezone out of large dropdowns!
+    const prioritized = [];
+    const seen = new Set();
+    const push = opt => {
+      const k = `${opt.value}|${opt.label}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      prioritized.push(opt);
+    };
+    for (const opt of all) {
+      if (/(united states|\busa\b|^us$|america\/)/i.test(`${opt.value} ${opt.label}`)) push(opt);
+    }
+    for (const opt of all) {
+      push(opt);
+      if (prioritized.length >= 100) break;
+    }
+    return prioritized;
+  };
+
   const fieldDescriptors = unknownFields.map(f => ({
     key: f.key,
     tag: f.tag,
@@ -684,18 +729,19 @@ function buildLlmPrompt(unknownFields, config, pageTitle = '') {
     maxLength: f.maxLength || undefined,
     min: f.min || undefined,
     max: f.max || undefined,
-    options: f.tag === 'select' ? (f.options ?? []).slice(0, 60).map(o => ({ value: o.value, label: o.label })) : undefined
+    options: selectOptionsForPrompt(f)
   }));
 
   return [
     'You are a form-filling assistant for any website or forum. Generate a realistic, specific, coherent value for EVERY field listed below based on the page title, URL, user geography, and each field label/description/context.',
     'Rules:',
     '1. You MUST include EVERY single field "key" in the output JSON with a non-empty, tailored answer — do NOT omit any key and do NOT return null or empty strings.',
-    '2. Match the geography of the user config location/timezone and the exact topic/context of the page and field.',
-    '3. Respect minLength, maxLength, min, and max constraints on each field.',
-    '4. For <select> fields, return ONLY an exact "value" string from the provided options array.',
-    '5. For checkbox or radio fields, return a boolean (true/false). Leave marketing/promo checkboxes false.',
-    '6. Respond ONLY with a valid JSON object of the form {"fields": {"<exact key>": "<value>"}} and nothing else.',
+    '2. Match the geography of the user config location/timezone (United States) and the exact topic/context of the page and field.',
+    '3. For ANY country, region, jurisdiction, or legal/privacy/GDPR country question (dropdown, radio, checkbox, or text — e.g. "Choose your country for law reasons"), ALWAYS choose "United States" / "US" / "USA" (NEVER pick random countries like Algeria, Bermuda, Afghanistan, etc.).',
+    '4. Respect minLength, maxLength, min, and max constraints on each field.',
+    '5. For <select> fields, return ONLY an exact "value" string from the provided options array.',
+    '6. For checkbox or radio fields, return a boolean (true/false). Leave marketing/promo checkboxes false; for country/region radio groups, return true ONLY for the United States option.',
+    '7. Respond ONLY with a valid JSON object of the form {"fields": {"<exact key>": "<value>"}} and nothing else.',
     '',
     'User context (non-secret): ' + JSON.stringify(safeProfile),
     'Extra fields to fill: ' + JSON.stringify(fieldDescriptors)
@@ -1148,7 +1194,7 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
       el.setAttribute('data-pd-fill-key', key);
 
       const options = tag === 'select'
-        ? Array.from(el.options).slice(0, 120).map(opt => ({
+        ? Array.from(el.options).slice(0, 400).map(opt => ({
             value: opt.value,
             label: (opt.textContent || '').trim(),
             disabled: opt.disabled

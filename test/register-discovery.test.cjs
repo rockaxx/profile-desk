@@ -9,6 +9,7 @@ const {
 const { CamoufoxManager } = require('../src/camoufox.cjs');
 const {
   checkControlResilient,
+  buildFieldFillPlan,
   classifyResponseHeuristic,
   classifyRegistrationResponse
 } = require('../src/ai-filler.cjs');
@@ -1040,4 +1041,131 @@ test('discoverRegistrationForm lets AI evaluate EVERY page: ignores homepage new
   assert.equal(res.formIndex, 0);
   assert.equal(res.steps.length, 2);
   assert.deepEqual(page.clickedKeys, ['hdr_reg', 'p2']);
+});
+
+test('Cloudflare Error 1005 Access denied (ASN banned) is detected as blocked and rotates CamoufoxManager to next route', async () => {
+  const error1005Page = createStatefulMockPage([
+    {
+      url: 'https://corvetteforum.com/',
+      title: 'Access denied | corvetteforum.com',
+      bodySnippet: 'Error 1005 Access denied What happened? The owner of this website (corvetteforum.com) has banned the autonomous system number (ASN) your IP address is in (36352) from accessing this website. Cloudflare Ray ID: a6be69b3189b69c8',
+      containers: [],
+      clickables: [
+        { key: 'btn0', tag: 'button', text: 'Yes' },
+        { key: 'btn1', tag: 'button', text: 'No' }
+      ]
+    }
+  ]);
+
+  // 1. Offline detection classifies Error 1005 as blocked (not challenge!)
+  const offlineRes = await discoverRegistrationForm(error1005Page);
+  assert.equal(offlineRes.found, false);
+  assert.equal(offlineRes.kind, 'blocked');
+
+  // 2. AI-first path classifies Error 1005 as blocked
+  const aiRes = await discoverRegistrationForm(error1005Page, {
+    aiSettings: { enabled: true, provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini', apiKey: 'test-key' },
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ action: 'blocked', reason: 'Cloudflare Error 1005 ASN banned' }) } }]
+      })
+    })
+  });
+  assert.equal(aiRes.found, false);
+  assert.equal(aiRes.kind, 'blocked');
+  assert.equal(aiRes.viaAi, true);
+
+  // 3. CamoufoxManager rotates immediately from route #1 (Error 1005 blocked) -> route #2 (VPS Proxy)
+  const triedRoutes = [];
+  const manager = new CamoufoxManager({
+    resolveRoute: async (_cfg, _prog, { startIndex = 0 } = {}) => {
+      triedRoutes.push(startIndex);
+      return {
+        profileId: startIndex === 0 ? 'gw' : 'vps',
+        name: startIndex === 0 ? 'Gateway Proxy' : 'VPS Proxy',
+        scheme: 'socks5',
+        ip: startIndex === 0 ? '1.1.1.1' : '2.2.2.2',
+        priorityIndex: startIndex
+      };
+    },
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://corvetteforum.com/',
+          goto: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    discoverPage: async () => {
+      if (triedRoutes.length === 1) {
+        return { found: false, kind: 'blocked', reason: 'Error 1005 Access denied (ASN banned)', viaAi: true, steps: [] };
+      }
+      return { found: true, kind: 'registration', inModal: false, steps: [] };
+    },
+    fillPage: async () => ({ filledCount: 3, configCount: 3, aiCount: 0 })
+  });
+
+  await manager.start({
+    id: 'cfg-cf1005',
+    sequenceNumber: 1,
+    name: 'CorvetteForum',
+    targetUrl: 'https://corvetteforum.com/',
+    status: 'not_started',
+    connectionPriority: [
+      { profileId: 'gw', profileName: 'Gateway Proxy' },
+      { profileId: 'vps', profileName: 'VPS Proxy' }
+    ]
+  });
+
+  assert.deepEqual(triedRoutes, [0, 1], 'Error 1005 on route #1 must automatically rotate to route #2');
+  await manager.stop();
+});
+
+test('Country / legal-residence <select> with 240+ countries always chooses United States (never Algeria/Bermuda)', async () => {
+  const options = [
+    { value: '', label: 'Select country...' },
+    { value: 'AF', label: 'Afghanistan' },
+    { value: 'AL', label: 'Albania' },
+    { value: 'DZ', label: 'Algeria' },
+    { value: 'BM', label: 'Bermuda' }
+  ];
+  for (let i = 0; i < 225; i++) {
+    options.push({ value: `C${i}`, label: `Country ${i}` });
+  }
+  options.push({ value: 'US', label: 'United States' });
+  options.push({ value: 'ZW', label: 'Zimbabwe' });
+
+  const { plan } = await buildFieldFillPlan(
+    [{
+      key: 'f0_1',
+      tag: 'select',
+      type: 'select',
+      name: 'legal_country',
+      id: 'legal_country',
+      label: 'Choose your country for law reasons',
+      rowContext: 'Choose your country for law reasons',
+      required: true,
+      hasEmptySelection: true,
+      options
+    }],
+    {
+      username: 'saitama526',
+      primaryEmail: 'roronoa512@proton.me',
+      location: 'Austin, Texas',
+      timezone: 'America/Chicago',
+      targetUrl: 'https://example.com/register'
+    },
+    { enabled: true, provider: 'builtin' }
+  );
+
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].value, 'US');
 });

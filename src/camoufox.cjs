@@ -783,6 +783,14 @@ class CamoufoxManager {
             if (!this.isActionAlive(token, browser, config.id) || disc?.aborted) {
               return { filled: null, aborted: true };
             }
+            if (disc?.kind === 'blocked') {
+              const outcomeRes = await this.applyClassifiedOutcome({
+                status: 'blocked',
+                reason: disc.reason || 'Access denied / IP or ASN banned',
+                source: disc.viaAi ? 'ai-discovery' : 'page-discovery'
+              }, config, browser, label, routeTag, { inTransition, actionToken: token });
+              return { filled: null, ...outcomeRes };
+            }
             if (disc?.kind === 'awaiting_email_code') {
               this.enterAwaitingEmailCode(page, config, browser, label, routeTag, disc.reason || 'Waiting for email one-time code (OTP)');
               return { filled: { filledCount: 0 }, awaitingEmailCode: true };

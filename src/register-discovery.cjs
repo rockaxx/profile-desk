@@ -53,7 +53,9 @@ const LOGIN_HEADING_OR_SUBMIT_PATTERN = /\b(log[\s-]*in|sign[\s-]*in|member\s+lo
 
 const PRE_REG_AGREE_PATTERN = /\b(i\s+agree(\s+to\s+(these|the)\s+(terms|rules|conditions|forum\s+rules))?|i\s+have\s+read\s+and\s+agree|accept\s+(and\s+continue|terms|rules)|agree\s+(&|and)\s+(continue|proceed|register)|proceed\s+to\s+registration|continue\s+to\s+registration|i\s+am\s+(at\s+least|over)\s+\d+|over\s+\d+\s+years?\s+old|born\s+(on\s+or\s+)?before)\b/i;
 
-const CHALLENGE_PAGE_PATTERN = /(just a moment|attention required|checking your browser|verify you are human|ddos-guard|enable javascript and cookies to continue)/i;
+const CHALLENGE_PAGE_PATTERN = /(just a moment|checking your browser|verify you are human|ddos-guard|enable javascript and cookies to continue)/i;
+
+const HARD_ACCESS_BLOCKED_PATTERN = /(error\s*10(05|06|07|08|09|10|15|20)\b|has\s+banned\s+the\s+autonomous\s+system\s+number|has\s+banned\s+your\s+ip|access\s+denied[\s\S]{0,200}(banned|cloudflare|ray\s*id|error\s*10\d\d|403|forbidden|blocked)|sorry,\s*you\s+have\s+been\s+blocked|you\s+are\s+unable\s+to\s+access|403\s*forbidden)/i;
 
 /**
  * Strictly classify a candidate form / modal container as:
@@ -523,10 +525,16 @@ async function inspectPageRegistrationState(page) {
     };
   });
 
-  // Detect Cloudflare / anti-bot interstitial page (wait, don't click!)
+  // Detect permanent IP / ASN / WAF block pages (e.g. Cloudflare Error 1005 Access denied)
   const challengeText = `${raw.title} ${raw.bodySnippet}`;
+  if (HARD_ACCESS_BLOCKED_PATTERN.test(challengeText) && raw.containers.length === 0) {
+    const reason = (raw.bodySnippet || raw.title || 'Access denied / IP or ASN banned').slice(0, 180);
+    return { kind: 'blocked', inModal: false, best: null, reason, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet, containers: [] };
+  }
+
+  // Detect Cloudflare / anti-bot interstitial page (wait, don't click!)
   if (CHALLENGE_PAGE_PATTERN.test(challengeText) && raw.containers.length === 0 && raw.visibleLinksCount <= 6) {
-    return { kind: 'challenge', inModal: false, best: null, pageUrl };
+    return { kind: 'challenge', inModal: false, best: null, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet, containers: [] };
   }
 
   let bestReg = null;
@@ -741,7 +749,8 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
     '- {"action": "fill_form", "formIndex": <number>, "reason": "<short reason>"}: ONLY when visibleForms[formIndex] is a REAL NEW USER REGISTRATION form ready to be filled (e.g. asking for new account details like Username + Email + Password, or Email + Username + Terms, or Email-first account signup). NEVER choose fill_form for a newsletter box ("Receive the Latest News" / "Subscribe"), a site search bar, a Login form, a pricing table, or an email OTP code screen!',
     '- {"action": "click", "index": <number>, "reason": "<short reason>"}: Click clickableItems[index] to move closer to the FREE email registration form.',
     '- {"action": "awaiting_email_code", "reason": "<short reason>"}: The page is actively asking the user to type a real-time one-time code (OTP) sent to their email.',
-    '- {"action": "wait", "reason": "<short reason>"}: The page is a Cloudflare / anti-bot / loading interstitial.',
+    '- {"action": "blocked", "reason": "<short reason>"}: The website permanently blocked/banned access on this IP/ASN/proxy (e.g. Cloudflare Error 1005/1006/1007/1009/1020, "Access denied", "has banned the autonomous system number (ASN)", "has banned your IP", "Sorry, you have been blocked", "403 Forbidden"). Returning "blocked" triggers automatic proxy rotation!',
+    '- {"action": "wait", "reason": "<short reason>"}: ONLY for temporary loading/verification checks ("Just a moment...", "Checking your browser") that resolve by themselves.',
     '- {"action": "stop", "reason": "<short reason>"}: No registration form and no clickable path to registration exists on this page.',
     '',
     'CRITICAL RULES:',
@@ -796,7 +805,7 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
         }
       }
     }
-    if (action === 'awaiting_email_code' || action === 'wait' || action === 'stop') {
+    if (action === 'awaiting_email_code' || action === 'blocked' || action === 'wait' || action === 'stop') {
       return { action, reason };
     }
   } catch {
@@ -899,6 +908,10 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
       return { found: false, kind: 'error', inModal: false, steps };
     }
 
+    if (state.kind === 'blocked' && !hasAiProvider) {
+      return { found: false, kind: 'blocked', inModal: false, reason: state.reason || 'Access denied / IP or ASN banned', steps };
+    }
+
     if (state.kind === 'challenge') {
       return { found: false, kind: 'challenge', inModal: false, steps };
     }
@@ -936,6 +949,9 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
         if (decision.action === 'awaiting_email_code') {
           return { found: false, kind: 'awaiting_email_code', inModal: state.inModal, reason: decision.reason, viaAi: true, steps };
         }
+        if (decision.action === 'blocked') {
+          return { found: false, kind: 'blocked', inModal: false, reason: decision.reason || 'Access denied / IP or ASN banned', viaAi: true, steps };
+        }
         if (decision.action === 'wait') {
           return { found: false, kind: 'challenge', inModal: false, reason: decision.reason, viaAi: true, steps };
         }
@@ -955,6 +971,9 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
 
     // Offline fallback ONLY when no AI provider is configured (builtin) or AI call failed
     if (!chosen) {
+      if (state.kind === 'blocked') {
+        return { found: false, kind: 'blocked', inModal: false, reason: state.reason || 'Access denied / IP or ASN banned', steps };
+      }
       if (state.kind === 'registration') {
         const regIdx = state.best?.formIndex;
         if (Number.isInteger(regIdx)) await markAiSelectedRegForm(page, regIdx);
