@@ -882,3 +882,116 @@ test('CamoufoxManager passes monitor window bounds to Camoufox and autofills (ne
   assert.equal(fillCount, 1, 'Should immediately autofill the manually opened registration form');
   await manager.stop();
 });
+
+test('classifyRegistrationResponse reads overlaid popup dialogs (e.g. vBulletin 6 jQuery UI popup on top of registration form)', async () => {
+  const popupText = 'Registration Thank you for registering, saitama525. An email has been dispatched to roronoa512@proton.me with details on how to activate your account. You will receive an email in your inbox. You MUST follow the link in that email before you can post on these forums.';
+
+  // 1. Offline fallback classifies popup over still-visible form as waiting_for_verification
+  const heuristicRes = await classifyRegistrationResponse({
+    initialUrl: 'https://forums.pelicanparts.com/register',
+    url: 'https://forums.pelicanparts.com/register',
+    redirected: false,
+    title: 'Register - Pelican Parts Forums',
+    popupModals: [popupText],
+    notices: [popupText],
+    stillHasRegForm: true,
+    bodyText: `[POPUP DIALOG]\n${popupText}\n\nPassword Confirm Password Email Confirm Email Complete Signup`
+  }, null);
+  assert.equal(heuristicRes.status, 'waiting_for_verification');
+
+  // 2. AI prompt receives activePopupModals explicitly so Gemini reads the popup above the form
+  let sentPrompt = '';
+  const aiRes = await classifyRegistrationResponse(
+    {
+      initialUrl: 'https://forums.pelicanparts.com/register',
+      url: 'https://forums.pelicanparts.com/register',
+      redirected: false,
+      title: 'Register - Pelican Parts Forums',
+      popupModals: [popupText],
+      notices: [popupText],
+      stillHasRegForm: true,
+      bodyText: `[POPUP DIALOG]\n${popupText}`
+    },
+    { enabled: true, provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini', apiKey: 'test-key' },
+    {
+      fetchFn: async (_url, init) => {
+        sentPrompt = String(init?.body || '');
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: JSON.stringify({ status: 'waiting_for_verification', reason: 'Popup says activation email was dispatched.' }) } }]
+          })
+        };
+      }
+    }
+  );
+  assert.equal(aiRes.status, 'waiting_for_verification');
+  assert.match(sentPrompt, /activePopupModals/);
+  assert.match(sentPrompt, /An email has been dispatched/);
+});
+
+test('discoverRegistrationForm asks AI FIRST with surrounding card context (e.g. CorvetteForum 5x Sign Up Free vs Paid tiers)', async () => {
+  const page = createStatefulMockPage([
+    // State 0: "Choose Your Account Type" with 5 identical "Sign Up" buttons (1 Free, 4 Paid)
+    {
+      url: 'https://www.corvetteforum.com/forums/register.php',
+      title: 'CorvetteForum - Choose Your Account Type',
+      bodySnippet: 'Choose Your Account Type Existing User? Log In Sign up for a free account or choose a Premium Membership option. Basic Membership Free Silver ($25/Year) Gold ($50/Year)',
+      containers: [],
+      clickables: [
+        { key: 'p0', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=gold', context: 'Gold ($50/Year) Sign Up Gold Member', nextState: 0 },
+        { key: 'p1', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=silver', context: 'Silver ($25/Year) Sign Up Supporting Member', nextState: 0 },
+        { key: 'p2', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=free', context: 'Basic Membership Free Sign Up Custom Signature', nextState: 1 },
+        { key: 'p3', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=lifetime_silver', context: 'Lifetime Silver (One Time $100 Payment) Sign Up', nextState: 0 },
+        { key: 'p4', tag: 'a', text: 'Sign Up', href: '/forums/register.php?plan=lifetime_gold', context: 'Lifetime Gold (One Time $200 Payment) Sign Up', nextState: 0 }
+      ]
+    },
+    // State 1: Free registration form opened!
+    {
+      url: 'https://www.corvetteforum.com/forums/register.php?plan=free',
+      title: 'Register - CorvetteForum',
+      containers: [
+        {
+          inModal: false,
+          action: '/forums/register.php?do=addmember',
+          heading: 'Register',
+          submitTexts: ['Complete Registration'],
+          controls: [
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', label: 'Password' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]);
+
+  let aiCalls = 0;
+  let capturedPrompt = '';
+  const res = await discoverRegistrationForm(page, {
+    aiSettings: { enabled: true, provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini', apiKey: 'test-key' },
+    fetchFn: async (_url, init) => {
+      aiCalls++;
+      capturedPrompt = String(init?.body || '');
+      // Parse shortlist from prompt and pick the index whose context says "Basic Membership Free"
+      const bodyObj = JSON.parse(capturedPrompt);
+      const userMsg = bodyObj.messages[1].content;
+      const listStart = userMsg.indexOf('Clickable items:\n') + 'Clickable items:\n'.length;
+      const list = JSON.parse(userMsg.slice(listStart));
+      const freeItem = list.find(it => /Basic Membership Free/i.test(it.context || ''));
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: JSON.stringify({ index: freeItem.i, reason: 'Basic Membership Free plan' }) } }]
+        })
+      };
+    }
+  });
+
+  assert.equal(aiCalls, 1, 'AI must be consulted first when configured');
+  assert.equal(res.found, true);
+  assert.equal(res.steps.length, 1);
+  assert.equal(res.steps[0].viaAi, true);
+  assert.deepEqual(page.clickedKeys, ['p2']);
+});

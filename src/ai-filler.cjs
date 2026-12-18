@@ -1716,14 +1716,15 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
     redirected: Boolean(snapshot?.redirected),
     pageTitle: String(snapshot?.title || '').slice(0, 200),
     popupDialogs: (snapshot?.dialogs ?? []).slice(0, 5).map(d => String(d).slice(0, 300)),
-    highlightedNotices: (snapshot?.notices ?? []).slice(0, 15).map(n => String(n).slice(0, 350)),
+    activePopupModals: (snapshot?.popupModals ?? []).slice(0, 4).map(m => String(m).slice(0, 1200)),
+    highlightedNotices: (snapshot?.notices ?? []).slice(0, 15).map(n => String(n).slice(0, 600)),
     stillHasRegistrationForm: Boolean(snapshot?.stillHasRegForm),
     hasRealTimeEmailCodeInput: Boolean(snapshot?.hasOtpPrompt),
     visiblePageText: String(snapshot?.bodyText || '').slice(0, 6000)
   };
   const heuristic = classifyResponseHeuristic({
     title: safeSnapshot.pageTitle,
-    dialogs: safeSnapshot.popupDialogs,
+    dialogs: [...safeSnapshot.popupDialogs, ...safeSnapshot.activePopupModals],
     notices: safeSnapshot.highlightedNotices,
     bodyText: safeSnapshot.visiblePageText,
     redirected: safeSnapshot.redirected,
@@ -1745,12 +1746,13 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
       '',
       'CRITICAL RULES:',
       '1. Judge strictly from the ACTUAL meaning and context of the page — NEVER rely on isolated words out of context.',
-      '2. NEVER classify as "blocked" for harmless hints like "be sure to check your spam folder" or "check spam/junk" on email verification / code entry pages!',
-      '3. NEVER classify an open or unfilled Sign Up / Create an account / Registration form (e.g. asking for Email address, Username, Terms checkbox, Sign up button — even if there is no password field yet) as "finished"! That MUST be "needs_attention".',
-      '4. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
-      '5. Use "blocked" ONLY when the website is actually denying, rejecting, banning, or blocking the registration (e.g. spammer policy denial, IP/proxy/VPN blacklist, ban, rate limit, disabled registration).',
-      '6. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
-      '7. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
+      '2. If `activePopupModals` contains a visible popup/dialog message overlaid on top of the page (e.g. a jQuery UI / vBulletin / modal popup saying "Thank you for registering... An email has been dispatched..." or an error/block popup), treat THAT popup message as the PRIMARY registration result — even if the old registration form is still visible behind the popup!',
+      '3. NEVER classify as "blocked" for harmless hints like "be sure to check your spam folder" or "check spam/junk" on email verification / code entry pages!',
+      '4. NEVER classify an open or unfilled Sign Up / Create an account / Registration form (with NO confirmation popup on top) as "finished"! That MUST be "needs_attention".',
+      '5. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
+      '6. Use "blocked" ONLY when the website is actually denying, rejecting, banning, or blocking the registration (e.g. spammer policy denial, IP/proxy/VPN blacklist, ban, rate limit, disabled registration).',
+      '7. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
+      '8. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
       '',
       'Respond ONLY with a valid JSON object: {"status": "<one of the 6 values>", "reason": "<short clear explanation max 140 chars>"}',
       '',
@@ -2008,7 +2010,7 @@ async function clickRegistrationSubmit(page) {
       if (/(reset|cancel|clear|back|close|dismiss|login|log in|sign in|search)/i.test(text) && !/register|sign up|create/i.test(text)) continue;
       let s = 0;
       if (type === 'submit') s += 10;
-      if (/(complete\s*registration|register|sign\s*up|create\s*account|join|finish|submit|continue)/i.test(text)) s += 15;
+      if (/(complete\s*(registration|sign[\s-]*up)|register|sign[\s-]*up|create\s*(an?\s*)?account|join|finish|submit|continue)/i.test(text)) s += 15;
       if (s > bestBtnScore) {
         bestBtnScore = s;
         bestBtn = btn;
@@ -2050,12 +2052,100 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
   const url = typeof page.url === 'function' ? String(page.url() || '') : '';
   const data = await page.evaluate(() => {
     const isVisible = el => {
+      if (!el) return false;
       const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
       const rect = el.getBoundingClientRect();
-      return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
+      return rect.width > 1 && rect.height > 1;
     };
+
+    // Universal visible popup / modal / dialog collector (covers jQuery UI .ui-dialog / vBulletin 5-6,
+    // XenForo .overlay, SweetAlert .swal2-popup, Bootstrap .modal, Invision .ipsDialog, Discourse .d-modal,
+    // native <dialog>, [role="dialog"/"alertdialog"], React portals, AND floating fixed/absolute boxes with z-index)
+    const popupSelectors = [
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      '[aria-modal="true"]',
+      'dialog[open]',
+      '.ui-dialog',
+      '.ui-dialog-content',
+      '.swal2-popup',
+      '.sweet-alert',
+      '.bootbox',
+      '.vex-content',
+      '.fancybox-content',
+      '.mfp-content',
+      '.overlay-container .overlay',
+      '.overlay.is-active',
+      '.xf-overlay',
+      '.ipsDialog',
+      '.d-modal',
+      '.ModalManager .Modal',
+      '.modal.show',
+      '.modal.in',
+      '.modal.open',
+      '.modal.is-active',
+      '.modal-dialog',
+      '.popup.open',
+      '.popup.active',
+      '.vb-dialog',
+      '.dialog-container'
+    ].join(', ');
+
+    const popupCandidates = [];
+    const seenPopupEl = new Set();
+    const pushPopup = el => {
+      if (!el || seenPopupEl.has(el) || !isVisible(el)) return;
+      if (el.closest('header, nav, footer, #navbar, .navbar')) return;
+      // Skip giant full-viewport backdrop wrappers if a specific dialog child is inside
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 40) return;
+      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (text.length < 8 || text.length > 2500) return;
+      // Ignore pure cookie consent banners
+      if (/^(we use cookies|this website uses cookies|cookie (settings|preferences|consent))/i.test(text)) return;
+      seenPopupEl.add(el);
+      const st = getComputedStyle(el);
+      const z = Number.parseInt(st.zIndex, 10);
+      popupCandidates.push({ el, text, z: Number.isFinite(z) ? z : 0 });
+    };
+
+    for (const el of document.querySelectorAll(popupSelectors)) {
+      pushPopup(el);
+    }
+
+    // Fallback structural detector: catch any custom floating fixed/absolute popup box near viewport center
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    for (const el of document.querySelectorAll('body > div, body > section, body > aside, [style*="z-index"]')) {
+      if (seenPopupEl.has(el) || !isVisible(el)) continue;
+      if (el.matches('header, nav, footer, #navbar, .navbar')) continue;
+      const st = getComputedStyle(el);
+      if (st.position !== 'fixed' && st.position !== 'absolute') continue;
+      const z = Number.parseInt(st.zIndex, 10);
+      if (!Number.isFinite(z) || z < 20) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 180 || rect.height < 60) continue;
+      if (rect.width > vw * 0.96 && rect.height > vh * 0.96) continue; // skip full-screen backdrop
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const nearCenter = cx > vw * 0.15 && cx < vw * 0.85 && cy > vh * 0.1 && cy < vh * 0.9;
+      if (!nearCenter) continue;
+      pushPopup(el);
+    }
+
+    // Highest z-index popups first; deduplicate nested/subset texts
+    popupCandidates.sort((a, b) => b.z - a.z);
+    const popupModals = [];
+    for (const item of popupCandidates) {
+      if (popupModals.some(existing => existing === item.text || existing.includes(item.text))) continue;
+      popupModals.push(item.text.slice(0, 1500));
+      if (popupModals.length >= 4) break;
+    }
+
     const noticeSelectors = [
       '[role="alert"]',
+      '[role="alertdialog"]',
       '.alert',
       '.error',
       '.errors',
@@ -2068,6 +2158,9 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
       '.flashMessage',
       '.message',
       '.success',
+      '.ui-dialog',
+      '.ui-dialog-content',
+      '.swal2-popup',
       '.overlay',
       '.overlay-container .overlay',
       '.modal',
@@ -2079,11 +2172,18 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
     ].join(', ');
     const notices = [];
     const seen = new Set();
+    for (const modalText of popupModals) {
+      const clipped = modalText.slice(0, 600);
+      if (!seen.has(clipped)) {
+        seen.add(clipped);
+        notices.push(clipped);
+      }
+    }
     for (const el of document.querySelectorAll(noticeSelectors)) {
       if (!isVisible(el)) continue;
       if (el.closest('header, nav, footer, #navbar, .navbar')) continue;
       const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
-      if (text && text.length >= 4 && text.length <= 400 && !seen.has(text)) {
+      if (text && text.length >= 4 && text.length <= 600 && !seen.has(text)) {
         seen.add(text);
         notices.push(text);
         if (notices.length >= 15) break;
@@ -2103,15 +2203,8 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
       (visibleEmail && visibleRegBtn) ||
       (visiblePw && visibleUsername && visibleRegBtn)
     );
-    // Prefer open modal/overlay text first if a popup is still showing response/error, then main content
-    let bodyText = '';
-    const activeModal = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .modal.show, .xf-overlay')).find(isVisible);
-    if (activeModal) {
-      const modalText = (activeModal.innerText || '').replace(/\s+/g, ' ').trim();
-      if (modalText.length >= 12) {
-        bodyText = modalText.slice(0, 3000);
-      }
-    }
+    // Put open popup/modal text FIRST so AI always sees overlay dialogs appended to <body> outside #content!
+    let bodyText = popupModals.length ? `[POPUP DIALOG]\n${popupModals.join('\n---\n')}` : '';
     const mainRoot = document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper');
     if (mainRoot) {
       const mainText = (mainRoot.innerText || '').replace(/\s+/g, ' ').trim();
@@ -2127,6 +2220,7 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
     }
     return {
       title: document.title || '',
+      popupModals,
       notices,
       stillHasRegForm,
       bodyText

@@ -546,21 +546,21 @@ async function inspectPageRegistrationState(page) {
 
   // If an active modal is open with a Login form (even if a background form exists), modal takes precedence!
   if (bestReg && bestLogin && bestLogin.inModal && !bestReg.inModal) {
-    return { kind: 'login', inModal: true, best: bestLogin, pageUrl };
+    return { kind: 'login', inModal: true, best: bestLogin, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet };
   }
   if (bestReg) {
-    return { kind: 'registration', inModal: bestReg.inModal, best: bestReg, pageUrl };
+    return { kind: 'registration', inModal: bestReg.inModal, best: bestReg, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet };
   }
   if (bestGate) {
-    return { kind: 'pre_registration_gate', inModal: bestGate.inModal, best: bestGate, pageUrl };
+    return { kind: 'pre_registration_gate', inModal: bestGate.inModal, best: bestGate, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet };
   }
   if (bestLogin) {
-    return { kind: 'login', inModal: bestLogin.inModal, best: bestLogin, pageUrl };
+    return { kind: 'login', inModal: bestLogin.inModal, best: bestLogin, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet };
   }
   if (raw.hasLoginMethodPicker) {
-    return { kind: 'login', inModal: true, best: { kind: 'login', heading: 'Login method picker' }, pageUrl };
+    return { kind: 'login', inModal: true, best: { kind: 'login', heading: 'Login method picker' }, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet };
   }
-  return { kind: 'none', inModal: false, best: null, pageUrl };
+  return { kind: 'none', inModal: false, best: null, pageUrl, pageTitle: raw.title, pageSummary: raw.bodySnippet };
 }
 
 async function collectClickableCandidates(page) {
@@ -615,6 +615,18 @@ async function collectClickableCandidates(page) {
       const isTab = role === 'tab' || Boolean(el.closest('[role="tablist"], .tabs, .nav-tabs'));
       const isActiveTab = isTab && (el.getAttribute('aria-selected') === 'true' || el.classList.contains('is-active') || el.classList.contains('active'));
 
+      // Extract tight surrounding card/column/row context (crucial when 5 buttons all say "Sign Up" — e.g. Free vs Paid tiers!)
+      let context = '';
+      let cur = el.parentElement;
+      for (let depth = 0; depth < 5 && cur && cur !== document.body; depth++) {
+        const cText = (cur.innerText || '').replace(/\s+/g, ' ').trim();
+        if (cText.length > text.length + 3 && cText.length <= 420) {
+          context = cText.slice(0, 180);
+          if (cText.length >= 24) break;
+        }
+        cur = cur.parentElement;
+      }
+
       const key = `d${idx++}`;
       el.setAttribute('data-pd-disc', key);
 
@@ -626,6 +638,7 @@ async function collectClickableCandidates(page) {
         ariaLabel,
         title,
         href,
+        context,
         id: el.id || '',
         className: typeof el.className === 'string' ? el.className.slice(0, 120) : '',
         dataClick,
@@ -647,52 +660,100 @@ async function collectClickableCandidates(page) {
   });
 }
 
-async function pickCandidateWithAi(candidates, stateKind, pageUrl, aiSettings, { fetchFn, signal } = {}) {
+async function pickCandidateWithAi(candidates, state, aiSettings, { fetchFn, signal } = {}) {
   if (!aiSettings || aiSettings.enabled === false || !aiSettings.provider || aiSettings.provider === 'builtin') {
     return null;
   }
-  const shortlist = candidates
-    .filter(c => {
-      const lbl = normalizeText([c.text, c.ariaLabel, c.title].filter(Boolean).join(' '));
-      return (lbl || c.href) && !EXCLUDED_TRIGGER_PATTERN.test(lbl);
-    })
-    .slice(0, 45)
+  const pageUrl = state?.pageUrl || '';
+  const stateKind = state?.kind || 'none';
+  const pageTitle = String(state?.pageTitle || '').slice(0, 160);
+  const pageSummary = String(state?.pageSummary || '').slice(0, 600);
+
+  // Rank candidates so modal/auth/button/registration-relevant items always fit inside the 60-item AI window
+  const filtered = candidates.filter(c => {
+    const lbl = normalizeText([c.text, c.ariaLabel, c.title].filter(Boolean).join(' '));
+    if (!lbl && !c.href) return false;
+    if (c.isActiveTab) return false;
+    if (!isSameSiteHref(c.href, pageUrl)) return false;
+    if (EXCLUDED_TRIGGER_PATTERN.test(lbl)) return false;
+    return true;
+  });
+
+  const priorityOf = c => {
+    const sig = normalizeText([c.text, c.ariaLabel, c.title, c.href, c.context].filter(Boolean).join(' '));
+    let p = 0;
+    if (c.inModal) p += 60;
+    if (/(register|sign[\s-]*up|create\s*(an?\s*)?account|free\s*(account|membership)|basic|join|log[\s-]*in|sign[\s-]*in|e-?mail|agree|continue|proceed|account|member)/i.test(sig)) p += 40;
+    if (c.inHeader) p += 15;
+    if (c.tag === 'button' || c.type === 'submit' || c.role === 'button') p += 10;
+    if (c.inFooter || c.inMainArticle) p -= 20;
+    return p;
+  };
+
+  const shortlist = [...filtered]
+    .sort((a, b) => priorityOf(b) - priorityOf(a))
+    .slice(0, 60)
     .map((c, i) => ({
       i,
       key: c.key,
       text: c.text || c.ariaLabel || c.title,
-      href: c.href ? c.href.slice(0, 100) : '',
+      href: c.href ? c.href.slice(0, 110) : '',
+      context: c.context ? c.context.slice(0, 180) : undefined,
       inModal: c.inModal || undefined,
-      inHeader: c.inHeader || undefined
+      inHeader: c.inHeader || undefined,
+      isTab: c.isTab || undefined
     }));
 
   if (!shortlist.length) return null;
 
+  const stateDesc = stateKind === 'login'
+    ? 'A LOGIN page/modal is currently open (do NOT submit login; pick the link/tab/button that switches to new user Registration / Sign up / Create account).'
+    : stateKind === 'pre_registration_gate'
+      ? 'A pre-registration agreement / rules / age gate is open (pick the button to agree/continue to registration).'
+      : 'No registration input form is visible yet (could be homepage, account-type/plan chooser, or auth method picker).';
+
   const prompt = [
-    'You are navigating a website to open the NEW USER REGISTRATION form (either a registration page or a registration popup/modal).',
+    'You are navigating a website step-by-step to open the FREE, EMAIL-BASED NEW USER REGISTRATION form.',
     `Current URL: ${pageUrl}`,
-    `Current detected state: ${stateKind === 'login' ? 'LOGIN form/popup is currently open (do NOT submit login; find the link/tab/button that switches to Registration / Sign up / Create account)' : 'Normal webpage (no registration form visible yet)'}.`,
-    'Rules:',
-    '1. Pick the SINGLE best clickable item from the list to reach NEW USER REGISTRATION.',
-    '2. If there is a direct Register / Sign up / Create account / Join button, pick it.',
-    '3. If registration is hidden behind Log in / Sign in / Account, and we are NOT already on a login form, pick the Log in / Account button.',
-    '4. NEVER pick Google/Facebook/Apple/SSO buttons, Forgot Password, Privacy/Terms, Search, or Submit Login.',
-    '5. If NONE of the items can lead to registration, return {"index": -1, "reason": "none"}.',
-    'Respond ONLY with a valid JSON object: {"index": <number>, "reason": "<short reason>"}',
+    pageTitle ? `Page title: ${pageTitle}` : '',
+    pageSummary ? `Visible page text excerpt: ${pageSummary}` : '',
+    `Current state: ${stateDesc}`,
+    '',
+    'CRITICAL RULES:',
+    '1. Pick the SINGLE best clickable item from the list below to move closer to the FREE new user registration form.',
+    '2. READ EACH ITEM\'S "context" CAREFULLY! If the page shows membership tiers / pricing plans with multiple "Sign Up" buttons (e.g. Basic/Free vs Silver $25/yr, Gold $50/yr, Lifetime, Paid, VIP, Premium), ALWAYS pick the FREE / Basic option (or the "free account" link) — NEVER pick any paid/priced membership!',
+    '3. If the page shows auth method choices (Google, Facebook, Apple, Email, Phone), ALWAYS pick the EMAIL signup option (e.g. "Sign up using email" / "Continue with email") — NEVER Google, Facebook, Apple, or Phone/SMS!',
+    '4. If a Login modal/page is open, pick the link/tab that switches to Registration (e.g. "Sign up", "Don\'t have an account?", "Create an account", "Register"). NEVER click "Log in" or "Log in using email" while on a Login screen!',
+    '5. If no direct Register/Sign up button exists on the homepage, you may pick "Log in" / "Sign in" / "Account" / "Join" ONLY if needed to uncover a hidden Register link.',
+    '6. NEVER pick navigation links (News, Gallery, Forums, Search, Privacy, Terms, Help, Forgot Password) or unrelated content links.',
+    '7. If NONE of the items can lead to free registration, return {"index": -1, "reason": "none"}.',
+    '',
+    'Respond ONLY with a valid JSON object: {"index": <number>, "reason": "<short clear reason>"}',
     '',
     'Clickable items:',
-    JSON.stringify(shortlist.map(({ i, text, href, inModal, inHeader }) => ({ i, text, href, inModal, inHeader })))
-  ].join('\n');
+    JSON.stringify(shortlist.map(({ i, text, href, context, inModal, inHeader, isTab }) => ({
+      i,
+      text,
+      ...(href ? { href } : {}),
+      ...(context ? { context } : {}),
+      ...(inModal ? { inModal: true } : {}),
+      ...(inHeader ? { inHeader: true } : {}),
+      ...(isTab ? { isTab: true } : {})
+    })))
+  ].filter(Boolean).join('\n');
 
   try {
     const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
     const chosenIndex = Number(parsed?.index);
     if (Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < shortlist.length) {
       const pickedKey = shortlist[chosenIndex].key;
-      return candidates.find(c => c.key === pickedKey) || null;
+      const cand = candidates.find(c => c.key === pickedKey) || null;
+      if (cand) {
+        return { cand, reason: String(parsed?.reason || '').trim().slice(0, 100) };
+      }
     }
   } catch {
-    // Ignore AI fallback errors
+    // Ignore AI errors and fall back to offline heuristic
   }
   return null;
 }
@@ -762,7 +823,7 @@ async function checkPreRegCheckboxesIfNeeded(page) {
 async function discoverRegistrationForm(page, { aiSettings = null, onProgress, fetchFn, signal = null, maxSteps = 5 } = {}) {
   const steps = [];
   const clickedSignatures = new Set();
-  let usedAiFallback = false;
+  const hasAiProvider = Boolean(aiSettings && aiSettings.enabled !== false && aiSettings.provider && aiSettings.provider !== 'builtin');
 
   for (let step = 0; step <= maxSteps; step++) {
     if (signal?.aborted) {
@@ -804,26 +865,36 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
     }
 
     const currentUrl = state.pageUrl || (typeof page.url === 'function' ? String(page.url() || '') : '');
-    const sigOf = c => `${normalizeText(c.text || c.ariaLabel || c.title)}|${(c.href || '').toLowerCase()}|${c.inModal ? 'm' : 'p'}`;
+    const sigOf = c => `${normalizeText(c.text || c.ariaLabel || c.title)}|${(c.href || '').toLowerCase()}|${normalizeText(c.context || '').slice(0, 40)}|${c.inModal ? 'm' : 'p'}`;
+    const unclicked = candidates.filter(c => !clickedSignatures.has(sigOf(c)));
 
-    const scored = [];
-    for (const cand of candidates) {
-      if (clickedSignatures.has(sigOf(cand))) continue;
-      const { score, tier } = scoreDiscoveryCandidate(cand, { mode, currentUrl });
-      if (score > 0) {
-        scored.push({ cand, score, tier });
+    let chosen = null;
+    let viaAi = false;
+    let aiReason = '';
+
+    // AI-FIRST: whenever an AI provider (e.g. Gemini) is configured, ask AI to evaluate the page
+    // and choose the exact button/link by context (handles Free vs Paid tiers, auth pickers, multi-step flows, any language!)
+    if (hasAiProvider && unclicked.length) {
+      onProgress?.('Asking AI which button opens free registration…');
+      const aiPick = await pickCandidateWithAi(unclicked, { ...state, pageUrl: currentUrl }, aiSettings, { fetchFn, signal });
+      if (aiPick?.cand) {
+        chosen = aiPick.cand;
+        aiReason = aiPick.reason || '';
+        viaAi = true;
       }
     }
-    scored.sort((a, b) => b.score - a.score);
 
-    let chosen = scored[0]?.cand ?? null;
-    let viaAi = false;
-
-    if (!chosen && !usedAiFallback && aiSettings && aiSettings.provider && aiSettings.provider !== 'builtin') {
-      usedAiFallback = true;
-      const unclicked = candidates.filter(c => !clickedSignatures.has(sigOf(c)));
-      chosen = await pickCandidateWithAi(unclicked, state.kind, currentUrl, aiSettings, { fetchFn, signal });
-      viaAi = Boolean(chosen);
+    // Offline / fallback heuristic only when no AI provider is configured or AI couldn't pick
+    if (!chosen) {
+      const scored = [];
+      for (const cand of unclicked) {
+        const { score, tier } = scoreDiscoveryCandidate(cand, { mode, currentUrl });
+        if (score > 0) {
+          scored.push({ cand, score, tier });
+        }
+      }
+      scored.sort((a, b) => b.score - a.score);
+      chosen = scored[0]?.cand ?? null;
     }
 
     if (signal?.aborted) {
@@ -836,13 +907,15 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
 
     clickedSignatures.add(sigOf(chosen));
     const chosenLabel = (chosen.text || chosen.ariaLabel || chosen.title || chosen.href || 'Register').trim().slice(0, 60);
-    const stepNote = mode === 'from_login'
-      ? `Login form detected — clicking "${chosenLabel}" to switch to Register…`
-      : mode === 'pre_reg_gate'
-        ? `Passing registration agreement ("${chosenLabel}")…`
-        : `Looking for registration form — clicking "${chosenLabel}"${viaAi ? ' (AI)' : ''}…`;
+    const stepNote = viaAi
+      ? `AI selected "${chosenLabel}"${aiReason ? ` (${aiReason})` : ''}…`
+      : mode === 'from_login'
+        ? `Login form detected — clicking "${chosenLabel}" to switch to Register…`
+        : mode === 'pre_reg_gate'
+          ? `Passing registration agreement ("${chosenLabel}")…`
+          : `Looking for registration form — clicking "${chosenLabel}"…`;
     onProgress?.(stepNote);
-    steps.push({ mode, label: chosenLabel, href: chosen.href || '', viaAi });
+    steps.push({ mode, label: chosenLabel, href: chosen.href || '', viaAi, reason: aiReason });
 
     const prevUrl = currentUrl;
     let clicked = false;
