@@ -1,4 +1,4 @@
-const {app, BrowserWindow, dialog, ipcMain, safeStorage, shell} = require('electron');
+const {app, BrowserWindow, dialog, ipcMain, safeStorage, screen: electronScreen, shell} = require('electron');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const fs = require('node:fs/promises');
@@ -54,8 +54,24 @@ const busy = new Set();
 const results = new Map();
 const android = createAndroidLauncher();
 const sshManager = new SshManager();
+function getCamoucatWindowBounds() {
+  try {
+    const display = electronScreen?.getPrimaryDisplay?.();
+    const work = display?.workAreaSize;
+    const full = display?.size;
+    const screenWidth = Math.max(1024, Math.round(full?.width || 1920));
+    const screenHeight = Math.max(700, Math.round(full?.height || 1080));
+    const width = Math.max(1024, Math.min(screenWidth, Math.round(work?.width || screenWidth)));
+    const height = Math.max(700, Math.min(screenHeight, Math.round(work?.height || (screenHeight - 40))));
+    return { width, height, screenWidth, screenHeight };
+  } catch {
+    return { width: 1920, height: 1040, screenWidth: 1920, screenHeight: 1080 };
+  }
+}
+
 const camoufox = new CamoufoxManager({
   onState: () => broadcast(),
+  getWindowBounds: getCamoucatWindowBounds,
   resolveRoute: (config, onProgress, options) => resolveConfigRoute(config, {
     getProfile: id => store.get(id),
     openProxy,
@@ -361,6 +377,14 @@ async function openManualBrowser({ configId, browser, profileId }) {
     const launchArgs = { headless: false };
     if (proxy) launchArgs.proxy = proxy;
     if (config.timezone) launchArgs.config = { timezone: config.timezone };
+    const bounds = getCamoucatWindowBounds();
+    launchArgs.window = [bounds.width, bounds.height];
+    launchArgs.screen = {
+      minWidth: Math.max(800, Math.floor(bounds.screenWidth * 0.9)),
+      maxWidth: bounds.screenWidth,
+      minHeight: Math.max(600, Math.floor(bounds.screenHeight * 0.9)),
+      maxHeight: bounds.screenHeight
+    };
 
     let instance;
     try {

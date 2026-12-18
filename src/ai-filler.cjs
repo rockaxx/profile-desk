@@ -1746,10 +1746,11 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
       'CRITICAL RULES:',
       '1. Judge strictly from the ACTUAL meaning and context of the page — NEVER rely on isolated words out of context.',
       '2. NEVER classify as "blocked" for harmless hints like "be sure to check your spam folder" or "check spam/junk" on email verification / code entry pages!',
-      '3. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
-      '4. Use "blocked" ONLY when the website is actually denying, rejecting, banning, or blocking the registration (e.g. spammer policy denial, IP/proxy/VPN blacklist, ban, rate limit, disabled registration).',
-      '5. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
-      '6. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
+      '3. NEVER classify an open or unfilled Sign Up / Create an account / Registration form (e.g. asking for Email address, Username, Terms checkbox, Sign up button — even if there is no password field yet) as "finished"! That MUST be "needs_attention".',
+      '4. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
+      '5. Use "blocked" ONLY when the website is actually denying, rejecting, banning, or blocking the registration (e.g. spammer policy denial, IP/proxy/VPN blacklist, ban, rate limit, disabled registration).',
+      '6. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
+      '7. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
       '',
       'Respond ONLY with a valid JSON object: {"status": "<one of the 6 values>", "reason": "<short clear explanation max 140 chars>"}',
       '',
@@ -2089,8 +2090,19 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
       }
     }
     const visiblePw = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisible);
-    const visibleEmail = Array.from(document.querySelectorAll('input[type="email"], input[name*="email" i]')).some(isVisible);
-    const stillHasRegForm = Boolean(visiblePw && visibleEmail);
+    const visibleEmail = Array.from(document.querySelectorAll('input[type="email"], input[name*="email" i], input[placeholder*="email" i], input[autocomplete="email"]')).some(isVisible);
+    const visibleUsername = Array.from(document.querySelectorAll('input[name*="user" i], input[id*="user" i], input[placeholder*="user" i], input[autocomplete="username"]')).some(isVisible);
+    const visibleRegBtn = Array.from(document.querySelectorAll('button, input[type="submit"]')).some(btn => {
+      if (!isVisible(btn)) return false;
+      const txt = (btn.innerText || btn.value || '').trim().toLowerCase();
+      return /\b(register|sign[\s-]*up|create\s+(?:an?\s+)?account)\b/i.test(txt);
+    });
+    const stillHasRegForm = Boolean(
+      (visiblePw && visibleEmail) ||
+      (visibleEmail && visibleUsername) ||
+      (visibleEmail && visibleRegBtn) ||
+      (visiblePw && visibleUsername && visibleRegBtn)
+    );
     // Prefer open modal/overlay text first if a popup is still showing response/error, then main content
     let bodyText = '';
     const activeModal = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .modal.show, .xf-overlay')).find(isVisible);

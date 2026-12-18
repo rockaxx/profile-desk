@@ -278,7 +278,7 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
 }
 
 class CamoufoxManager {
-  constructor({ loadModule, resolveRoute, discoverPage, fillPage, submitAndClassify, classifyPage, checkOtpPrompt, clickOtpSubmit, otpWatchIntervalMs, onOutcome, onState } = {}) {
+  constructor({ loadModule, resolveRoute, getWindowBounds, discoverPage, fillPage, submitAndClassify, classifyPage, checkOtpPrompt, clickOtpSubmit, otpWatchIntervalMs, onOutcome, onState } = {}) {
     this.loadModule = loadModule ?? (() => import('camoucat'));
     this.resolveRoute = resolveRoute ?? (async () => ({
       profileId: null,
@@ -289,6 +289,7 @@ class CamoufoxManager {
       priorityIndex: 0,
       cleanup: null
     }));
+    this.getWindowBounds = typeof getWindowBounds === 'function' ? getWindowBounds : null;
     this.discoverPage = discoverPage ?? null;
     this.fillPage = fillPage ?? null;
     this.submitAndClassify = submitAndClassify ?? null;
@@ -1352,6 +1353,18 @@ class CamoufoxManager {
       const launchArgs = { headless: false };
       if (route.proxy) launchArgs.proxy = route.proxy;
       if (config.timezone) launchArgs.config = { timezone: config.timezone };
+      const bounds = this.getWindowBounds?.();
+      if (bounds && bounds.width >= 800 && bounds.height >= 600) {
+        launchArgs.window = [bounds.width, bounds.height];
+        const sw = Math.max(bounds.width, bounds.screenWidth || bounds.width);
+        const sh = Math.max(bounds.height, bounds.screenHeight || bounds.height);
+        launchArgs.screen = {
+          minWidth: Math.max(800, Math.floor(sw * 0.9)),
+          maxWidth: sw,
+          minHeight: Math.max(600, Math.floor(sh * 0.9)),
+          maxHeight: sh
+        };
+      }
 
       await prepareMacCamoucat(mod, {
         onProgress: note => {
@@ -1489,6 +1502,16 @@ class CamoufoxManager {
             const wasAwaitingOtp = this.awaitingEmailCode;
             this.awaitingEmailCode = false;
             this.waitingForManualSubmit = false;
+            // If we never even submitted a registration form yet (e.g. user manually clicked
+            // Sign up -> Sign up using email), do NOT evaluate the new empty form as "finished" — autofill it!
+            if (!this.autoSubmitAttempted && !wasAwaitingOtp && this.fillPage) {
+              void this.runAutofill(page, config, browser, label, routeTag, '', {
+                inTransition: false,
+                interrupt: true,
+                skipInitialWait: false
+              }).catch(() => {});
+              return;
+            }
             const { token: loadToken, signal: loadSignal } = this.beginAction('evaluate');
             this.filling = true;
             void (async () => {

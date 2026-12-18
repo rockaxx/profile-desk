@@ -12,12 +12,15 @@ function normalizeText(value) {
 }
 
 // Strict negative exclusions — NEVER click these during registration discovery
-const EXCLUDED_TRIGGER_PATTERN = /(continue\s+with|sign\s*(?:in|up)\s+with|log\s*in\s+with|register\s+with|connect\s+with)\s+(google|facebook|fb|apple|twitter|x\b|github|discord|steam|microsoft|twitch|linkedin|reddit|yahoo|amazon|vk|tiktok|openid|sso)|\b(google|facebook|apple|twitter|github|discord|steam|microsoft|twitch|linkedin)\s+(login|sign\s*(?:in|up)|register|auth)\b|\b(forgot|reset|lost|recover|retrieve)\s+(?:your\s+)?(password|pass|username|login|account)|\b(privacy(\s*policy)?|terms(\s*(?:of\s*(?:use|service)|and\s*conditions|&\s*conditions))?|cookie\s*(?:policy|settings|preferences)|help|faq|contact\s*us|about\s*us|advertise|advertising|donate|donation|upgrade|premium|vip|pricing|plans|subscribe|newsletter|rss|sitemap|search|log\s*out|logout|sign\s*out|signout|close|cancel|dismiss|back\s*to|go\s*back|download|app\s*store|google\s*play|dark\s*mode|light\s*mode|language)\b/i;
+const EXCLUDED_TRIGGER_PATTERN = /(continue\s+with|sign\s*(?:in|up)\s+(?:with|using)|log\s*in\s+(?:with|using)|register\s+(?:with|using)|connect\s+with|use)\s+(google|facebook|fb|apple|twitter|x\b|github|discord|steam|microsoft|twitch|linkedin|reddit|yahoo|amazon|vk|tiktok|openid|sso|phone|sms|mobile|passkey)|\b(google|facebook|apple|twitter|github|discord|steam|microsoft|twitch|linkedin)\s+(login|sign\s*(?:in|up)|register|auth)\b|\b(forgot|reset|lost|recover|retrieve)\s+(?:your\s+)?(password|pass|username|login|account)|\b(privacy(\s*policy)?|terms(\s*(?:of\s*(?:use|service)|and\s*conditions|&\s*conditions))?|cookie\s*(?:policy|settings|preferences)|help|faq|contact\s*us|about\s*us|advertise|advertising|donate|donation|upgrade|premium|vip|pricing|plans|subscribe|newsletter|rss|sitemap|search|log\s*out|logout|sign\s*out|signout|close|cancel|dismiss|back\s*to|go\s*back|download|app\s*store|google\s*play|dark\s*mode|light\s*mode|language)\b/i;
+
+const EMAIL_SIGNUP_METHOD_PATTERN = /\b((sign[\s-]*up|register|create\s+(?:an?\s+)?account|continue)\s+(?:with|using|by|via)\s+e-?mail|use\s+(?:your\s+)?e-?mail(\s+address)?)\b/i;
 
 // Tier 1: Unambiguous registration triggers (case-insensitive, normalized)
 const DIRECT_REGISTER_PATTERNS = [
+  EMAIL_SIGNUP_METHOD_PATTERN,
   /\b(register(\s+(now|here|free|today|account|an\s+account|new\s+account|for\s+free))?)\b/i,
-  /\b(sign[\s-]*up(\s+(now|here|free|today|with\s+email|by\s+email|for\s+free))?)\b/i,
+  /\b(sign[\s-]*up(\s+(now|here|free|today|with\s+email|using\s+email|by\s+email|for\s+free))?)\b/i,
   /\b(create(\s+(an?|your|my|new|free))?\s+account)\b/i,
   /\b(new\s+(account|member|user|registration))\b/i,
   /\b(open(\s+an?)?\s+account|make(\s+an?)?\s+account|set\s*up(\s+an?)?\s+account|start(\s+an?)?\s+account)\b/i,
@@ -300,13 +303,20 @@ function scoreDiscoveryCandidate(el, { mode = 'homepage', currentUrl = '' } = {}
   let score = 0;
   let tier = 0;
 
-  const matchesDirectReg = DIRECT_REGISTER_PATTERNS.some(rx => rx.test(label)) || REGISTER_URL_PATTERN.test(hrefNorm);
-  const matchesJoin = AMBIGUOUS_JOIN_PATTERNS.some(rx => rx.test(label));
+  const matchesEmailMethod = EMAIL_SIGNUP_METHOD_PATTERN.test(label);
   const matchesLogin = LOGIN_ENTRY_PATTERNS.some(rx => rx.test(label)) || LOGIN_URL_PATTERN.test(hrefNorm);
+  // "Log in using email" is LOGIN, never direct registration!
+  const matchesDirectReg = (!(/\b(log[\s-]*in|sign[\s-]*in)\b/i.test(label) && !/\b(register|sign[\s-]*up|create\s+(?:an?\s+)?account)\b/i.test(label))) &&
+    (matchesEmailMethod || DIRECT_REGISTER_PATTERNS.some(rx => rx.test(label)) || REGISTER_URL_PATTERN.test(hrefNorm));
+  const matchesJoin = AMBIGUOUS_JOIN_PATTERNS.some(rx => rx.test(label));
 
   if (matchesDirectReg) {
     tier = 1;
     score += 100;
+    // Strongly prefer "Sign up using email" / "Continue with email" on auth method pickers!
+    if (matchesEmailMethod) {
+      score += 55;
+    }
     // Exact / clean short labels like "Register", "Sign up", "Create account" get a bonus
     if (/^(register(\s+now)?|sign[\s-]*up(\s+now)?|create(\s+an?)?\s+account|new\s+account|registracia|registrovat|registrieren|s'?inscrire|registrarse)$/i.test(label)) {
       score += 25;
@@ -374,7 +384,7 @@ async function inspectPageRegistrationState(page) {
       for (let d = 0; d < 8 && cur && cur !== document.body; d++) {
         const st = getComputedStyle(cur);
         const z = Number.parseInt(st.zIndex, 10);
-        if ((st.position === 'fixed' || st.position === 'absolute') && Number.isFinite(z) && z >= 100) {
+        if ((st.position === 'fixed' || st.position === 'absolute') && Number.isFinite(z) && z >= 20) {
           const rect = cur.getBoundingClientRect();
           if (rect.height > 180 && rect.width > 240 && !cur.matches('header, nav, #navbar, .navbar')) {
             return true;
@@ -485,13 +495,19 @@ async function inspectPageRegistrationState(page) {
     }
 
     const title = document.title || '';
-    const bodySnippet = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    const bodySnippet = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 700);
     const visibleLinksCount = Array.from(document.querySelectorAll('a, button')).filter(isVisible).length;
+
+    // Detect OAuth / Auth-method-picker Login modal with NO inputs yet (e.g. "Let's get you signed in" + "Log in with Google" + "Don't have an account? Sign up")
+    const hasLoginMethodPicker = containers.length === 0 &&
+      /(let'?s\s+get\s+you\s+signed\s+in|log[\s-]*in\s+(?:with|using)\s+(?:google|facebook|email)|sign[\s-]*in\s+(?:with|using)\s+(?:google|facebook|email))/i.test(bodySnippet) &&
+      /(don'?t\s+have\s+an?\s+account|no\s+account|sign[\s-]*up|register|create\s+(?:an?\s+)?account)/i.test(bodySnippet);
 
     return {
       title,
       bodySnippet,
       visibleLinksCount,
+      hasLoginMethodPicker,
       containers
     };
   });
@@ -541,6 +557,9 @@ async function inspectPageRegistrationState(page) {
   if (bestLogin) {
     return { kind: 'login', inModal: bestLogin.inModal, best: bestLogin, pageUrl };
   }
+  if (raw.hasLoginMethodPicker) {
+    return { kind: 'login', inModal: true, best: { kind: 'login', heading: 'Login method picker' }, pageUrl };
+  }
   return { kind: 'none', inModal: false, best: null, pageUrl };
 }
 
@@ -559,7 +578,17 @@ async function collectClickableCandidates(page) {
     const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
     const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).some(isVisible);
 
-    const nodes = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="tab"], [data-xf-click]'));
+    const nodes = new Set(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="tab"], [data-xf-click]'));
+    // Also capture React/SPA clickable <span>/<div> elements (cursor: pointer) with short auth labels (e.g. "Sign up" / "Sign up using email")
+    for (const el of document.querySelectorAll('span, div, p, li')) {
+      if (nodes.has(el) || el.childElementCount > 3 || !isVisible(el)) continue;
+      const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 55) continue;
+      if (!/(register|sign[\s-]*up|create\s+(?:an?\s+)?account|using\s+e-?mail|with\s+e-?mail|join|log[\s-]*in|sign[\s-]*in)/i.test(txt)) continue;
+      if (getComputedStyle(el).cursor === 'pointer') {
+        nodes.add(el);
+      }
+    }
     const items = [];
     let idx = 0;
 
@@ -730,7 +759,7 @@ async function checkPreRegCheckboxesIfNeeded(page) {
  * Automatically locate and open the registration form/popup starting from ANY URL
  * (direct /register URL, forum base URL, popup-only Register like XenForo, or hidden behind Login/Join).
  */
-async function discoverRegistrationForm(page, { aiSettings = null, onProgress, fetchFn, signal = null, maxSteps = 4 } = {}) {
+async function discoverRegistrationForm(page, { aiSettings = null, onProgress, fetchFn, signal = null, maxSteps = 5 } = {}) {
   const steps = [];
   const clickedSignatures = new Set();
   let usedAiFallback = false;

@@ -754,3 +754,131 @@ test('CamoufoxManager Continue submits filled OTP code via Apply/Confirm and adv
   assert.equal(outcomes[0].status, 'finished');
   await manager.stop();
 });
+
+test('discoverRegistrationForm navigates auth method picker: Login -> Sign up -> Sign up using email (prefers email over phone/OAuth)', async () => {
+  const page = createStatefulMockPage([
+    // State 0: "Let's get you signed in" method picker (no inputs yet!)
+    {
+      url: 'https://thehide.tv/authenticate/login?redirect_url=%2F',
+      title: 'HideTV',
+      bodySnippet: "Let's get you signed in Log in with Google Log in with Facebook Log in using email Phone Username Don't have an account? Sign up",
+      containers: [],
+      clickables: [
+        { key: 'a0', tag: 'button', text: 'Log in with Google', inModal: true, nextState: 0 },
+        { key: 'a1', tag: 'button', text: 'Log in with Facebook', inModal: true, nextState: 0 },
+        { key: 'a2', tag: 'button', text: 'Log in using email', inModal: true, nextState: 0 },
+        { key: 'a3', tag: 'a', text: 'Sign up', href: '/authenticate/sign-up?redirect_url=%2F', inModal: true, nextState: 1 }
+      ]
+    },
+    // State 1: "Create an account" method picker -> MUST pick "Sign up using email" over Google/Facebook/Phone!
+    {
+      url: 'https://thehide.tv/authenticate/sign-up?redirect_url=%2F',
+      title: 'HideTV',
+      bodySnippet: 'Create an account Sign up with Google Sign up with Facebook Sign up using email Sign up using phone Already have an account? Log in',
+      containers: [],
+      clickables: [
+        { key: 'b0', tag: 'button', text: 'Sign up with Google', inModal: true, nextState: 1 },
+        { key: 'b1', tag: 'button', text: 'Sign up with Facebook', inModal: true, nextState: 1 },
+        { key: 'b2', tag: 'button', text: 'Sign up using phone', inModal: true, nextState: 1 },
+        { key: 'b3', tag: 'button', text: 'Sign up using email', inModal: true, nextState: 2 },
+        { key: 'b4', tag: 'a', text: 'Log in', inModal: true, nextState: 0 }
+      ]
+    },
+    // State 2: Email + Username + Terms form (no password yet because "Sign in with an emailed code" is default)
+    {
+      url: 'https://thehide.tv/authenticate/sign-up/email?redirect_url=%2F',
+      title: 'HideTV',
+      containers: [
+        {
+          inModal: true,
+          action: '/authenticate/sign-up/email',
+          heading: 'Create an account',
+          submitTexts: ['Sign up'],
+          bodyText: 'Email address Username I agree to the terms and conditions. Choose your sign-in method: Sign in with an emailed code / Enter a password',
+          controls: [
+            { tag: 'input', type: 'email', name: 'email', label: 'Email address' },
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'checkbox', name: 'terms', label: 'I agree to the terms and conditions.' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]);
+
+  const res = await discoverRegistrationForm(page);
+  assert.equal(res.found, true);
+  assert.equal(res.inModal, true);
+  assert.deepEqual(page.clickedKeys, ['a3', 'b3']);
+});
+
+test('CamoufoxManager passes monitor window bounds to Camoufox and autofills (never finishes) when user manually opens register page before submit', async () => {
+  let capturedLaunchArgs = null;
+  let loadHandler = null;
+  let fillCount = 0;
+  let classifyCount = 0;
+
+  const manager = new CamoufoxManager({
+    getWindowBounds: () => ({ width: 1920, height: 1040, screenWidth: 1920, screenHeight: 1080 }),
+    resolveRoute: async () => ({
+      profileId: 'direct',
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: 0
+    }),
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async opts => {
+        capturedLaunchArgs = opts;
+        return {
+          isConnected: () => true,
+          once: () => {},
+          contexts: () => [],
+          newPage: async () => ({
+            url: () => 'https://thehide.tv/authenticate/sign-up/email',
+            goto: async () => {},
+            on: (ev, fn) => { if (ev === 'load') loadHandler = fn; },
+            once: () => {}
+          }),
+          close: async () => {}
+        };
+      }
+    }),
+    discoverPage: async () => ({ found: false, kind: 'login', inModal: true, steps: [] }),
+    fillPage: async () => {
+      fillCount++;
+      return { filledCount: 3, configCount: 3, aiCount: 0 };
+    },
+    classifyPage: async () => {
+      classifyCount++;
+      return { status: 'finished', reason: 'Should NOT be called before any submit' };
+    }
+  });
+
+  await manager.start([{
+    id: 'cfg-hide-1',
+    sequenceNumber: 1,
+    name: 'HideTV',
+    targetUrl: 'https://thehide.tv/',
+    status: 'not_started'
+  }]);
+
+  // Verify fixed monitor window bounds were passed to Camoufox
+  assert.deepEqual(capturedLaunchArgs.window, [1920, 1040]);
+  assert.equal(capturedLaunchArgs.screen.maxWidth, 1920);
+  assert.equal(capturedLaunchArgs.screen.maxHeight, 1080);
+
+  // Suppose automation paused on Login before any submit, then user manually navigated to /sign-up/email
+  manager.waitingForManualSubmit = true;
+  manager.autoSubmitAttempted = false;
+  manager.discoverPage = async () => ({ found: true, kind: 'registration', inModal: true, steps: [] });
+  assert.equal(typeof loadHandler, 'function');
+  loadHandler();
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  assert.equal(classifyCount, 0, 'Must NOT evaluate as finished before registration was ever submitted');
+  assert.equal(fillCount, 1, 'Should immediately autofill the manually opened registration form');
+  await manager.stop();
+});

@@ -417,7 +417,7 @@ body:has(#tools[open]) { overflow: hidden; }
 .automation-start-button { background: #162a23; border-color: #162a23; color: #eff7e8; }
 .automation-start-button:hover { background: #214034; border-color: #214034; color: #fff; }
 .automation-start-button.is-running { background: #2c634a; border-color: #2c634a; color: #fff; }
-.automation-status-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-bottom: 14px; padding: 10px 14px; border: 1px solid #cce0d2; border-radius: 9px; background: #eaf3ec; color: #1e4b35; font-size: 13px; }
+.automation-status-banner { position: sticky; top: 12px; z-index: 40; display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-bottom: 14px; padding: 10px 14px; border: 1px solid #cce0d2; border-radius: 9px; background: #eaf3ec; color: #1e4b35; font-size: 13px; box-shadow: 0 6px 18px rgba(23, 40, 32, .12); }
 .automation-status-banner span { flex: 1 1 240px; min-width: 0; }
 .automation-status-banner.paused { border-color: #e4d2a6; background: #fbf5e4; color: #7a5813; }
 .automation-status-banner.failed { border-color: #ebc9c5; background: #f9ecea; color: #90352a; }
