@@ -148,3 +148,96 @@ test('exportWorkspace and importWorkspace transfer all profiles, automation conf
     await fs.rm(pc3Dir, { recursive: true, force: true });
   }
 });
+
+test('importWorkspace preserves on_hold and rejected_account config statuses', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-status-backup-'));
+  try {
+    const stores = createWorkspaceStores(dir, 'pc-status');
+    const payload = JSON.stringify({
+      format: 'profile-desk-workspace-backup',
+      version: 1,
+      encrypted: false,
+      exportedAt: new Date().toISOString(),
+      counts: { profiles: 0, automationConfigs: 2, sshConfigs: 0, sshPresets: 0 },
+      data: {
+        profiles: [],
+        automationConfigs: [
+          {
+            id: 'cfg-hold',
+            name: 'GolfWRX',
+            status: 'on_hold',
+            primaryEmail: 'a@example.com',
+            username: 'user1',
+            targetUrl: 'https://forums.golfwrx.com/register/'
+          },
+          {
+            id: 'cfg-rej',
+            name: 'Hunt Talk',
+            status: 'rejected_account',
+            primaryEmail: 'b@example.com',
+            username: 'user2',
+            targetUrl: 'https://www.hunttalk.com/register/'
+          }
+        ],
+        ssh: { configs: {}, presets: [] },
+        aiSettings: null
+      }
+    });
+
+    const res = await importWorkspace(payload, { ...stores, mode: 'replace' });
+    assert.equal(res.automationConfigs, 2);
+    const list = await stores.automationStore.list();
+    assert.equal(list[0].status, 'on_hold');
+    assert.equal(list[1].status, 'rejected_account');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('exportWorkspace and importWorkspace preserve multiple fallbackEmails with encrypted passwords and custom proxy orders', async () => {
+  const srcDir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-fb-src-'));
+  const dstDir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-fb-dst-'));
+  try {
+    const src = createWorkspaceStores(srcDir, 'pc-src');
+    const pVps = await src.store.save({ name: 'VPS Proxy', scheme: 'socks5', host: '10.0.0.2', port: 2080 });
+    const pDir = await src.store.save({ name: 'Direct', scheme: 'direct' });
+    const cfg = await src.automationStore.save({
+      name: 'Multi Fallback Site',
+      primaryEmail: 'p1@proton.me',
+      username: 'u1',
+      password: 'P1!',
+      targetUrl: 'https://site.example/register',
+      connectionPriority: [{ profileId: pVps.id }, { profileId: pDir.id }],
+      fallbackEmails: [
+        { email: 'p2@proton.me', password: 'P2!', routeMode: 'direct' },
+        { email: 'p3@proton.me', password: 'P3!', routeMode: 'all' },
+        {
+          email: 'p4@proton.me',
+          password: 'P4!',
+          routeMode: 'custom',
+          connectionPriority: [{ profileId: pDir.id }, { profileId: pVps.id }]
+        }
+      ]
+    }, await src.store.list());
+
+    const exported = await exportWorkspace(src);
+    const dst = createWorkspaceStores(dstDir, 'pc-dst');
+    await importWorkspace(exported.text, { ...dst, mode: 'replace' });
+
+    const restored = await dst.automationStore.get(cfg.id);
+    assert.equal(restored.fallbackEmails.length, 3);
+    assert.equal(restored.fallbackEmails[0].email, 'p2@proton.me');
+    assert.equal(restored.fallbackEmails[0].password, 'P2!');
+    assert.equal(restored.fallbackEmails[0].routeMode, 'direct');
+    assert.equal(restored.fallbackEmails[1].email, 'p3@proton.me');
+    assert.equal(restored.fallbackEmails[1].password, 'P3!');
+    assert.equal(restored.fallbackEmails[1].routeMode, 'all');
+    assert.equal(restored.fallbackEmails[2].email, 'p4@proton.me');
+    assert.equal(restored.fallbackEmails[2].password, 'P4!');
+    assert.equal(restored.fallbackEmails[2].routeMode, 'custom');
+    assert.deepEqual(restored.fallbackEmails[2].connectionPriority.map(c => c.profileId), [pDir.id, pVps.id]);
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+  }
+});

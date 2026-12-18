@@ -4,10 +4,12 @@ const path = require('node:path');
 const { randomUUID, randomInt } = require('node:crypto');
 
 const MAX_PRIORITY_CONNECTIONS = 5;
+const MAX_FALLBACK_EMAILS = 50;
 const MAX_HTML_LENGTH = 2_000_000;
 const MAX_OPTIONS_PER_SELECT = 100;
 const MAX_BULK_IMPORT = 500;
 const AUTOMATION_STATUSES = ['not_started', 'finished', 'waiting_for_verification', 'to_be_approved', 'on_hold', 'rejected_account', 'blocked'];
+const FALLBACK_ROUTE_MODES = ['direct', 'all', 'custom'];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_PATTERN = /^[^\x00-\x1f\x7f]{1,128}$/;
 const US_PERSONAS_PATH = path.join(__dirname, 'us-personas.json');
@@ -59,7 +61,7 @@ function extractBaseOriginUrl(rawUrl) {
 }
 
 function normalizeImportedUrl(raw) {
-  let token = String(raw || '').trim().replace(/^`|`$/g, '').replace(/[,;)]+$/, '');
+  let token = String(raw || '').trim().replace(/^[`<"']+|[`>"']+$/g, '').replace(/[,;)]+$/, '');
   if (!token) return '';
   if (!/^https?:\/\//i.test(token)) {
     // Must look like a valid hostname (optional path)
@@ -88,7 +90,7 @@ function parseBulkAccountLine(rawLine, lineNumber) {
   }
 
   // 2. Extract secondary username & primary username
-  const secUserMatch = /\b(?:secusername|secondary[\s_-]*username)\s*:\s*(\S+)/i.exec(line);
+  const secUserMatch = /\b(?:sec[\s_-]*username|secondary[\s_-]*username)\s*:\s*(\S+)/i.exec(line);
   const secondaryUsername = secUserMatch ? secUserMatch[1].trim() : '';
   const lineWithoutSec = secUserMatch
     ? line.slice(0, secUserMatch.index) + ' ' + line.slice(secUserMatch.index + secUserMatch[0].length)
@@ -96,10 +98,13 @@ function parseBulkAccountLine(rawLine, lineNumber) {
   const userMatch = /\busername\s*:\s*(\S+)/i.exec(lineWithoutSec);
   const username = userMatch ? userMatch[1].trim() : '';
 
-  // 3. Extract site name and URL/domain (prioritizing markdown columns & backticked domains!)
+  // 3. Extract site name and URL/domain (supporting markdown pipe tables and tab-separated URL rows)
   let name = '';
   let targetUrl = '';
-  if (line.includes('|')) {
+  const firstCredIndex = line.search(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}:/);
+  const prefixBeforeCreds = firstCredIndex > 0 ? line.slice(0, firstCredIndex) : line;
+  const isPipeTable = prefixBeforeCreds.includes('|');
+  if (isPipeTable) {
     const pipeParts = line.split('|').map(p => p.trim());
     // Typical table row: | 44 | Site Name | `domain.com` | notes | <tab>creds...
     const nonEmptyCells = pipeParts.filter(Boolean);
@@ -145,6 +150,34 @@ function parseBulkAccountLine(rawLine, lineNumber) {
             break;
           }
         }
+      }
+    }
+  } else if (line.includes('\t')) {
+    // Tab-separated row: <url>\t<email:pass>\tusername: <user>\t<email2:pass2>\tsecusername: <user2>
+    // (or with an optional site name column before the URL)
+    const tabCells = line.split('\t').map(c => c.trim()).filter(Boolean);
+    for (let i = 0; i < tabCells.length; i++) {
+      const cell = tabCells[i];
+      if (cell.includes('@') || /^(?:sec[\s_-]*username|secondary[\s_-]*username|username)\s*:/i.test(cell)) continue;
+      let candidate = normalizeImportedUrl(cell);
+      if (!candidate) {
+        const urlMatch = /(https?:\/\/[^\s`]+)/i.exec(cell);
+        if (urlMatch) candidate = normalizeImportedUrl(urlMatch[1]);
+      }
+      if (candidate) {
+        targetUrl = candidate;
+        if (i > 0 && !name) {
+          const prev = tabCells[i - 1];
+          if (
+            !/^\d+$/.test(prev)
+            && !prev.includes('@')
+            && !/^(?:sec[\s_-]*username|secondary[\s_-]*username|username)\s*:/i.test(prev)
+            && !normalizeImportedUrl(prev)
+          ) {
+            name = prev.replace(/^`|`$/g, '').trim().slice(0, 100);
+          }
+        }
+        break;
       }
     }
   }
@@ -758,6 +791,97 @@ function validateStatus(value, fallback = 'not_started') {
   return normalized;
 }
 
+function validateFallbackRouteMode(value, fallback = 'direct') {
+  if (value === undefined || value === null || value === '') return fallback;
+  const normalized = String(value).trim().toLowerCase();
+  if (!FALLBACK_ROUTE_MODES.includes(normalized)) {
+    throw Error('Choose a valid fallback email routing mode.');
+  }
+  return normalized;
+}
+
+function validateFallbackEmails(input, profiles = null, { requireEmail = false } = {}) {
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) {
+    throw Error('Fallback emails must be a list.');
+  }
+  if (input.length > MAX_FALLBACK_EMAILS) {
+    throw Error(`Add up to ${MAX_FALLBACK_EMAILS} fallback emails.`);
+  }
+  const normalized = [];
+  for (let i = 0; i < input.length; i++) {
+    const item = input[i];
+    if (!item || typeof item !== 'object') continue;
+    const email = typeof item.email === 'string' ? item.email.trim() : '';
+    const username = typeof item.username === 'string' ? item.username.trim() : '';
+    const password = typeof item.password === 'string' ? item.password : '';
+    const clearPassword = Boolean(item.clearPassword);
+    const hasSavedSecret = Boolean(item.hasPassword || item.secret);
+    if (!email && !username && !password && !hasSavedSecret) continue;
+
+    const labelNum = normalized.length + 2;
+    if (requireEmail && !email) {
+      throw Error(`Enter an email address for fallback Email #${labelNum}.`);
+    }
+    if (email && (email.length > 320 || !EMAIL_PATTERN.test(email))) {
+      throw Error(`Enter a valid email address for fallback Email #${labelNum}.`);
+    }
+    if (username && !USERNAME_PATTERN.test(username)) {
+      throw Error(`Enter a valid username (1–128 characters) for fallback Email #${labelNum} or leave it blank.`);
+    }
+    if (password.length > 2048) {
+      throw Error(`Password for fallback Email #${labelNum} can contain up to 2048 characters.`);
+    }
+    const routeMode = validateFallbackRouteMode(item.routeMode, 'direct');
+    const connectionPriority = routeMode === 'custom'
+      ? validateConnectionPriority(item.connectionPriority, profiles)
+      : [];
+    if (routeMode === 'custom' && !connectionPriority.length) {
+      throw Error(`Select at least 1 connection route for fallback Email #${labelNum} custom proxy order.`);
+    }
+    const id = typeof item.id === 'string' && item.id.trim()
+      ? item.id.trim().slice(0, 80)
+      : randomUUID();
+    normalized.push({
+      id,
+      email,
+      username,
+      password,
+      clearPassword,
+      routeMode,
+      connectionPriority
+    });
+  }
+  return normalized;
+}
+
+function normalizeStoredFallbackEmails(entry) {
+  if (Array.isArray(entry?.fallbackEmails)) {
+    return entry.fallbackEmails
+      .filter(item => item && typeof item === 'object')
+      .map(item => ({
+        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID(),
+        email: typeof item.email === 'string' ? item.email.trim() : '',
+        username: typeof item.username === 'string' ? item.username.trim() : '',
+        routeMode: FALLBACK_ROUTE_MODES.includes(item.routeMode) ? item.routeMode : 'direct',
+        connectionPriority: Array.isArray(item.connectionPriority) ? item.connectionPriority : [],
+        secret: item.secret
+      }))
+      .filter(item => item.email || item.username || item.secret);
+  }
+  if (entry?.secondaryEmail || entry?.secondaryUsername || entry?.secondarySecret) {
+    return [{
+      id: 'secondary',
+      email: typeof entry.secondaryEmail === 'string' ? entry.secondaryEmail.trim() : '',
+      username: typeof entry.secondaryUsername === 'string' ? entry.secondaryUsername.trim() : '',
+      routeMode: 'direct',
+      connectionPriority: [],
+      secret: entry.secondarySecret
+    }];
+  }
+  return [];
+}
+
 function validateAutomationConfig(input = {}, profiles = null) {
   const primaryEmail = typeof input.primaryEmail === 'string' ? input.primaryEmail.trim() : '';
   if (!primaryEmail || primaryEmail.length > 320 || !EMAIL_PATTERN.test(primaryEmail)) {
@@ -788,6 +912,11 @@ function validateAutomationConfig(input = {}, profiles = null) {
   if (secondaryPassword.length > 2048) {
     throw Error('Secondary password can contain up to 2048 characters.');
   }
+
+  const hasExplicitFallbackEmails = Array.isArray(input.fallbackEmails);
+  const fallbackEmails = hasExplicitFallbackEmails
+    ? validateFallbackEmails(input.fallbackEmails, profiles)
+    : null;
 
   const targetUrlRaw = typeof input.targetUrl === 'string' ? input.targetUrl.trim() : '';
   const parsedUrl = targetUrlRaw ? URL.parse(targetUrlRaw) : null;
@@ -837,17 +966,21 @@ function validateAutomationConfig(input = {}, profiles = null) {
     throw Error('Config name can contain up to 100 characters.');
   }
 
+  const firstFallback = hasExplicitFallbackEmails ? (fallbackEmails[0] ?? null) : null;
+
   return {
     name,
     status,
     primaryEmail,
-    secondaryEmail,
+    secondaryEmail: hasExplicitFallbackEmails ? (firstFallback?.email || '') : secondaryEmail,
     username,
-    secondaryUsername,
+    secondaryUsername: hasExplicitFallbackEmails ? (firstFallback?.username || '') : secondaryUsername,
     password,
     clearPassword: Boolean(input.clearPassword),
-    secondaryPassword,
-    clearSecondaryPassword: Boolean(input.clearSecondaryPassword),
+    secondaryPassword: hasExplicitFallbackEmails ? (firstFallback?.password || '') : secondaryPassword,
+    clearSecondaryPassword: hasExplicitFallbackEmails ? Boolean(firstFallback?.clearPassword) : Boolean(input.clearSecondaryPassword),
+    hasExplicitFallbackEmails,
+    fallbackEmails,
     targetUrl,
     rawHtml,
     parsedHtml,
@@ -861,7 +994,14 @@ function validateAutomationConfig(input = {}, profiles = null) {
 }
 
 function publicConfig(entry, sequenceNumber = 1) {
-  const { secret, secondarySecret, ...rest } = entry;
+  const { secret, secondarySecret, fallbackEmails: _rawFb, ...rest } = entry;
+  const storedFallbacks = normalizeStoredFallbackEmails(entry);
+  const publicFallbacks = storedFallbacks.map(({ secret: fbSecret, ...fb }) => ({
+    ...fb,
+    hasPassword: Boolean(fbSecret)
+  }));
+  const firstFallback = storedFallbacks[0] ?? null;
+  const hasSecondaryPassword = firstFallback ? Boolean(firstFallback.secret) : Boolean(secondarySecret);
   return {
     name: '',
     status: 'not_started',
@@ -880,10 +1020,13 @@ function publicConfig(entry, sequenceNumber = 1) {
     customReport: '',
     lastResult: null,
     ...rest,
+    secondaryEmail: firstFallback ? firstFallback.email : (rest.secondaryEmail || ''),
+    secondaryUsername: firstFallback ? firstFallback.username : (rest.secondaryUsername || ''),
+    fallbackEmails: publicFallbacks,
     status: AUTOMATION_STATUSES.includes(rest.status) ? rest.status : 'not_started',
     sequenceNumber,
     hasPassword: Boolean(secret),
-    hasSecondaryPassword: Boolean(secondarySecret)
+    hasSecondaryPassword
   };
 }
 
@@ -921,29 +1064,108 @@ class AutomationStore {
     if (index === -1) throw Error('Automation config not found.');
     const row = rows[index];
     const password = row.secret ? await this.crypto.decrypt(Buffer.from(row.secret, 'base64')) : '';
-    const secondaryPassword = row.secondarySecret ? await this.crypto.decrypt(Buffer.from(row.secondarySecret, 'base64')) : '';
-    return { ...publicConfig(row, index + 1), password, secondaryPassword };
+    const storedFallbacks = normalizeStoredFallbackEmails(row);
+    const decryptedFallbacks = [];
+    for (const fb of storedFallbacks) {
+      const fbPassword = fb.secret ? await this.crypto.decrypt(Buffer.from(fb.secret, 'base64')) : '';
+      decryptedFallbacks.push({
+        id: fb.id,
+        email: fb.email,
+        username: fb.username,
+        routeMode: fb.routeMode,
+        connectionPriority: fb.connectionPriority,
+        hasPassword: Boolean(fb.secret),
+        password: fbPassword
+      });
+    }
+    const secondaryPassword = decryptedFallbacks[0]?.password
+      ?? (row.secondarySecret ? await this.crypto.decrypt(Buffer.from(row.secondarySecret, 'base64')) : '');
+    return {
+      ...publicConfig(row, index + 1),
+      password,
+      secondaryPassword,
+      fallbackEmails: decryptedFallbacks
+    };
   }
 
   save(input, profiles = null) {
     return this.change(async rows => {
-      const { password, clearPassword, secondaryPassword, clearSecondaryPassword, ...data } = validateAutomationConfig(input, profiles);
+      const {
+        password,
+        clearPassword,
+        secondaryPassword,
+        clearSecondaryPassword,
+        hasExplicitFallbackEmails,
+        fallbackEmails,
+        ...data
+      } = validateAutomationConfig(input, profiles);
       const index = input?.id ? rows.findIndex(item => item.id === input.id) : -1;
       if (input?.id && index === -1) throw Error('Automation config not found.');
       const previous = index >= 0 ? rows[index] : null;
       const swapSaved = Boolean(input?.swapSavedPasswords);
-      const basePrimarySecret = swapSaved ? previous?.secondarySecret : previous?.secret;
-      const baseSecondarySecret = swapSaved ? previous?.secret : previous?.secondarySecret;
+      const prevFallbacks = previous ? normalizeStoredFallbackEmails(previous) : [];
+      const prevFallbackById = new Map(prevFallbacks.map(fb => [fb.id, fb]));
+      const basePrimarySecret = swapSaved
+        ? (prevFallbacks[0]?.secret ?? previous?.secondarySecret)
+        : previous?.secret;
+      const baseSecondarySecret = swapSaved
+        ? previous?.secret
+        : (prevFallbacks[0]?.secret ?? previous?.secondarySecret);
       const secret = password
         ? (await this.crypto.encrypt(password)).toString('base64')
         : (clearPassword ? undefined : basePrimarySecret);
-      const secondarySecret = secondaryPassword
-        ? (await this.crypto.encrypt(secondaryPassword)).toString('base64')
-        : (clearSecondaryPassword ? undefined : baseSecondarySecret);
+
+      let storedFallbacks;
+      if (hasExplicitFallbackEmails) {
+        storedFallbacks = [];
+        for (let i = 0; i < fallbackEmails.length; i++) {
+          const fb = fallbackEmails[i];
+          const prevFb = prevFallbackById.get(fb.id) ?? (i === 0 ? prevFallbacks[0] : null);
+          const prevSecret = i === 0 ? baseSecondarySecret : prevFb?.secret;
+          const fbSecret = fb.password
+            ? (await this.crypto.encrypt(fb.password)).toString('base64')
+            : (fb.clearPassword ? undefined : prevSecret);
+          if (!fb.email && !fb.username && !fbSecret) continue;
+          storedFallbacks.push({
+            id: fb.id,
+            email: fb.email,
+            username: fb.username,
+            routeMode: fb.routeMode,
+            connectionPriority: fb.connectionPriority,
+            secret: fbSecret
+          });
+        }
+      } else {
+        const legacySecSecret = secondaryPassword
+          ? (await this.crypto.encrypt(secondaryPassword)).toString('base64')
+          : (clearSecondaryPassword ? undefined : baseSecondarySecret);
+        const extraFallbacks = prevFallbacks.slice(1);
+        if (data.secondaryEmail || data.secondaryUsername || legacySecSecret) {
+          storedFallbacks = [
+            {
+              id: prevFallbacks[0]?.id || randomUUID(),
+              email: data.secondaryEmail,
+              username: data.secondaryUsername,
+              routeMode: prevFallbacks[0]?.routeMode || 'direct',
+              connectionPriority: prevFallbacks[0]?.connectionPriority || [],
+              secret: legacySecSecret
+            },
+            ...extraFallbacks
+          ];
+        } else {
+          storedFallbacks = extraFallbacks;
+        }
+      }
+
+      const firstFallback = storedFallbacks[0] ?? null;
+      const secondarySecret = firstFallback?.secret;
       const now = new Date().toISOString();
       const status = input?.status !== undefined ? data.status : (previous?.status ?? 'not_started');
       const record = {
         ...data,
+        secondaryEmail: firstFallback?.email || '',
+        secondaryUsername: firstFallback?.username || '',
+        fallbackEmails: storedFallbacks,
         htmlFetchError: data.rawHtml ? '' : (input?.htmlFetchError !== undefined ? data.htmlFetchError : (previous?.htmlFetchError || '')),
         status,
         customReport: input?.customReport !== undefined ? data.customReport : (previous?.customReport || ''),
@@ -963,6 +1185,92 @@ class AutomationStore {
         seqIndex = rows.length - 1;
       }
       return publicConfig(record, seqIndex + 1);
+    });
+  }
+
+  async bulkReplaceEmails(options = {}, profiles = null) {
+    const rawStatuses = Array.isArray(options.statuses) ? options.statuses : [];
+    const targetStatuses = [...new Set(rawStatuses.map(s => validateStatus(s)))];
+    if (!targetStatuses.length) {
+      throw Error('Select at least one config status to update.');
+    }
+    const statusSet = new Set(targetStatuses);
+
+    const replacePrimary = options.replacePrimary !== false;
+    const primaryEmail = replacePrimary && typeof options.primaryEmail === 'string' ? options.primaryEmail.trim() : '';
+    if (primaryEmail && (primaryEmail.length > 320 || !EMAIL_PATTERN.test(primaryEmail))) {
+      throw Error('Enter a valid primary email address or leave it blank.');
+    }
+    const primaryPassword = replacePrimary && typeof options.primaryPassword === 'string' ? options.primaryPassword : '';
+    if (primaryPassword.length > 2048) {
+      throw Error('Primary password can contain up to 2048 characters.');
+    }
+
+    const replaceFallbacks = Boolean(options.replaceFallbacks);
+    const clearFallbacks = Boolean(options.clearFallbacks);
+    const validatedFallbacks = replaceFallbacks
+      ? validateFallbackEmails(options.fallbackEmails ?? [], profiles, { requireEmail: true })
+      : [];
+
+    const hasPrimaryChange = Boolean(primaryEmail || primaryPassword);
+    const hasFallbackChange = replaceFallbacks && (validatedFallbacks.length > 0 || clearFallbacks);
+    if (!hasPrimaryChange && !hasFallbackChange) {
+      throw Error('Enter at least one email or password change to apply.');
+    }
+
+    const encryptedPrimary = primaryPassword
+      ? (await this.crypto.encrypt(primaryPassword)).toString('base64')
+      : undefined;
+    const encryptedFallbackSecrets = [];
+    for (const fb of validatedFallbacks) {
+      encryptedFallbackSecrets.push(
+        fb.password ? (await this.crypto.encrypt(fb.password)).toString('base64') : undefined
+      );
+    }
+
+    return this.change(rows => {
+      const now = new Date().toISOString();
+      let updatedCount = 0;
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        const rowStatus = AUTOMATION_STATUSES.includes(row.status) ? row.status : 'not_started';
+        if (!statusSet.has(rowStatus)) continue;
+
+        const next = { ...row, updatedAt: now };
+        if (primaryEmail) next.primaryEmail = primaryEmail;
+        if (encryptedPrimary !== undefined) next.secret = encryptedPrimary;
+
+        if (hasFallbackChange) {
+          const prevFallbacks = normalizeStoredFallbackEmails(row);
+          const nextFallbacks = validatedFallbacks.map((fb, idx) => {
+            const prevFb = prevFallbacks[idx] ?? null;
+            const preservedUsername = fb.username || prevFb?.username || (idx === 0 ? (row.secondaryUsername || '') : '');
+            const secret = encryptedFallbackSecrets[idx] !== undefined
+              ? encryptedFallbackSecrets[idx]
+              : (prevFb?.secret ?? (idx === 0 ? row.secondarySecret : undefined));
+            return {
+              id: randomUUID(),
+              email: fb.email,
+              username: preservedUsername,
+              routeMode: fb.routeMode,
+              connectionPriority: fb.connectionPriority.map(c => ({ ...c })),
+              secret
+            };
+          });
+          next.fallbackEmails = nextFallbacks;
+          next.secondaryEmail = nextFallbacks[0]?.email || '';
+          next.secondaryUsername = nextFallbacks[0]?.username || '';
+          next.secondarySecret = nextFallbacks[0]?.secret;
+        }
+
+        rows[r] = next;
+        updatedCount++;
+      }
+      return {
+        updatedCount,
+        totalConfigs: rows.length,
+        statuses: targetStatuses
+      };
     });
   }
 
@@ -1108,12 +1416,31 @@ class AutomationStore {
           connectionPriority: defaultPriority
         }, profiles);
 
-        const { password, clearPassword: _cp, secondaryPassword, clearSecondaryPassword: _csp, ...data } = validated;
+        const {
+          password,
+          clearPassword: _cp,
+          secondaryPassword,
+          clearSecondaryPassword: _csp,
+          hasExplicitFallbackEmails: _hef,
+          fallbackEmails: _fb,
+          ...data
+        } = validated;
         const secret = password ? (await this.crypto.encrypt(password)).toString('base64') : undefined;
         const secondarySecret = secondaryPassword ? (await this.crypto.encrypt(secondaryPassword)).toString('base64') : undefined;
+        const fallbackEmails = (data.secondaryEmail || data.secondaryUsername || secondarySecret)
+          ? [{
+              id: randomUUID(),
+              email: data.secondaryEmail,
+              username: data.secondaryUsername,
+              routeMode: 'direct',
+              connectionPriority: [],
+              secret: secondarySecret
+            }]
+          : [];
         const now = new Date().toISOString();
         const record = {
           ...data,
+          fallbackEmails,
           lastResult: null,
           id: randomUUID(),
           createdAt: now,
@@ -1180,9 +1507,11 @@ class AutomationStore {
 
 module.exports = {
   MAX_PRIORITY_CONNECTIONS,
+  MAX_FALLBACK_EMAILS,
   MAX_HTML_LENGTH,
   MAX_BULK_IMPORT,
   AUTOMATION_STATUSES,
+  FALLBACK_ROUTE_MODES,
   loadUsPersonas,
   pickRandomUsPersona,
   extractBaseOriginUrl,
@@ -1192,6 +1521,9 @@ module.exports = {
   parseRegistrationHtml,
   defaultConnectionPriority,
   validateStatus,
+  validateFallbackRouteMode,
+  validateFallbackEmails,
+  normalizeStoredFallbackEmails,
   validateAutomationConfig,
   findNextRunnableConfig,
   AutomationStore

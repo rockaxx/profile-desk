@@ -892,13 +892,33 @@ async function testAiConnection(aiSettings, fetchFn = globalThis.fetch) {
   };
 }
 
+function parseFallbackCredentialIndex(credentialMode) {
+  if (credentialMode === 'secondary') return 0;
+  if (typeof credentialMode === 'string' && credentialMode.startsWith('fallback:')) {
+    const idx = Number.parseInt(credentialMode.slice('fallback:'.length), 10);
+    if (Number.isInteger(idx) && idx >= 0) return idx;
+  }
+  return -1;
+}
+
 function resolveCredentialsForMode(config, credentialMode = 'primary') {
-  if (!config || credentialMode !== 'secondary') return config;
+  if (!config || credentialMode === 'primary') return config;
+  const idx = parseFallbackCredentialIndex(credentialMode);
+  if (idx < 0) return config;
+  const fallbacks = Array.isArray(config.fallbackEmails) ? config.fallbackEmails : [];
+  const entry = fallbacks[idx] ?? (idx === 0
+    ? {
+        email: config.secondaryEmail,
+        username: config.secondaryUsername,
+        password: config.secondaryPassword
+      }
+    : null);
+  if (!entry) return config;
   return {
     ...config,
-    primaryEmail: config.secondaryEmail || config.primaryEmail,
-    username: config.secondaryUsername || config.username,
-    password: config.secondaryPassword || config.password
+    primaryEmail: entry.email || config.primaryEmail,
+    username: entry.username || config.secondaryUsername || config.username,
+    password: entry.password || config.password
   };
 }
 

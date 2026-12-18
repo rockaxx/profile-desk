@@ -679,6 +679,57 @@ test('parseBulkAccountsText and AutomationStore.importBulk parse pasted table, a
   }
 });
 
+test('parseBulkAccountsText and AutomationStore.importBulk support tab-separated direct URL rows', async () => {
+  const sample = [
+    'https://canadianrodder.com/forum/index.php?register/\tanarchymaster@proton.me:Avalanche151515.#-\tusername: saitama540\troronoa512@proton.me:y4Bsnjda152#-\tsecusername: saitama840',
+    'https://hardwarecanucks.com/forum/register/\tanarchymaster@proton.me:Avalanche151515.#-\tusername: saitama541\troronoa512@proton.me:y4Bsnjda152#-\tsecusername: saitama841',
+    'Custom Forum\thttps://example.org/signup?ref=1\tuser@example.com:Pass|With|Pipes1!\tusername: alice1\tbackup@example.com:SecPass2#\tsec_username: alice2'
+  ].join('\n');
+
+  const parsed = parseBulkAccountsText(sample);
+  assert.equal(parsed.summary.total, 3);
+  assert.equal(parsed.summary.valid, 3);
+  assert.equal(parsed.summary.invalid, 0);
+
+  assert.equal(parsed.entries[0].name, 'canadianrodder.com');
+  assert.equal(parsed.entries[0].targetUrl, 'https://canadianrodder.com/forum/index.php?register/');
+  assert.equal(parsed.entries[0].primaryEmail, 'anarchymaster@proton.me');
+  assert.equal(parsed.entries[0].password, 'Avalanche151515.#-');
+  assert.equal(parsed.entries[0].username, 'saitama540');
+  assert.equal(parsed.entries[0].secondaryEmail, 'roronoa512@proton.me');
+  assert.equal(parsed.entries[0].secondaryPassword, 'y4Bsnjda152#-');
+  assert.equal(parsed.entries[0].secondaryUsername, 'saitama840');
+
+  assert.equal(parsed.entries[1].name, 'hardwarecanucks.com');
+  assert.equal(parsed.entries[1].targetUrl, 'https://hardwarecanucks.com/forum/register/');
+  assert.equal(parsed.entries[1].username, 'saitama541');
+  assert.equal(parsed.entries[1].secondaryUsername, 'saitama841');
+
+  assert.equal(parsed.entries[2].name, 'Custom Forum');
+  assert.equal(parsed.entries[2].targetUrl, 'https://example.org/signup?ref=1');
+  assert.equal(parsed.entries[2].password, 'Pass|With|Pipes1!');
+  assert.equal(parsed.entries[2].secondaryUsername, 'alice2');
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-tsv-'));
+  try {
+    const store = new AutomationStore(dir, fakeCrypto);
+    const report = await store.importBulk(sample, [], { skipDuplicates: true, fetchSource: false });
+    assert.equal(report.importedCount, 3);
+    const saved = await store.list();
+    assert.equal(saved.length, 3);
+    assert.equal(saved[0].targetUrl, 'https://canadianrodder.com/forum/index.php?register/');
+    assert.equal(saved[0].primaryEmail, 'anarchymaster@proton.me');
+    assert.equal(saved[0].secondaryEmail, 'roronoa512@proton.me');
+    assert.equal(saved[0].username, 'saitama540');
+    assert.equal(saved[0].secondaryUsername, 'saitama840');
+    const full0 = await store.get(saved[0].id);
+    assert.equal(full0.password, 'Avalanche151515.#-');
+    assert.equal(full0.secondaryPassword, 'y4Bsnjda152#-');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('extractBaseOriginUrl strips register/login subpaths down to base website origin', () => {
   assert.equal(extractBaseOriginUrl('https://forums.macrumors.com/login/register'), 'https://forums.macrumors.com/');
   assert.equal(extractBaseOriginUrl('https://www.woodworkforums.com/register.php?do=addmember'), 'https://www.woodworkforums.com/');
@@ -827,4 +878,289 @@ test('camoucat package loads cleanly and exports Camoufox launcher and macOS ins
   assert.equal(typeof mod.listInstalled, 'function');
   assert.equal(typeof mod.installedVerStr, 'function');
   assert.equal(typeof mod.INSTALL_DIR, 'string');
+});
+
+test('AutomationStore persists unlimited fallback emails with encrypted passwords and per-email proxy routing, and bulkReplaceEmails targets only selected statuses', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-fallbacks-'));
+  try {
+    const store = new AutomationStore(dir, fakeCrypto);
+    const profiles = [
+      { id: 'gw', name: 'Gateway Proxy', scheme: 'socks5' },
+      { id: 'vps', name: 'VPS Proxy', scheme: 'socks5' },
+      { id: 'dir', name: 'Direct Route', scheme: 'direct' }
+    ];
+
+    // 1. Save config with 4 fallback emails (#2..#5) using direct, all, and custom proxy orders
+    const saved1 = await store.save({
+      name: 'Forum One',
+      status: 'not_started',
+      primaryEmail: 'primary1@example.com',
+      username: 'user_one',
+      password: 'PrimaryPass1!',
+      targetUrl: 'https://forum1.example/register',
+      connectionPriority: [
+        { profileId: 'gw', profileName: 'Gateway Proxy' },
+        { profileId: 'vps', profileName: 'VPS Proxy' },
+        { profileId: 'dir', profileName: 'Direct Route' }
+      ],
+      fallbackEmails: [
+        { email: 'mail2@example.com', username: 'user_one_alt', password: 'Pass2!', routeMode: 'direct' },
+        { email: 'mail3@example.com', password: 'Pass3!', routeMode: 'all' },
+        {
+          email: 'mail4@example.com',
+          password: 'Pass4!',
+          routeMode: 'custom',
+          connectionPriority: [
+            { profileId: 'vps', profileName: 'VPS Proxy' },
+            { profileId: 'gw', profileName: 'Gateway Proxy' },
+            { profileId: 'dir', profileName: 'Direct Route' }
+          ]
+        },
+        {
+          email: 'mail5@example.com',
+          password: 'Pass5!',
+          routeMode: 'custom',
+          connectionPriority: [{ profileId: 'dir', profileName: 'Direct Route' }]
+        }
+      ]
+    }, profiles);
+
+    assert.equal(saved1.fallbackEmails.length, 4);
+    assert.equal(saved1.secondaryEmail, 'mail2@example.com');
+    assert.equal(saved1.secondaryUsername, 'user_one_alt');
+    assert.equal(saved1.hasSecondaryPassword, true);
+    assert.equal('password' in saved1.fallbackEmails[0], false);
+    assert.equal(saved1.fallbackEmails[2].routeMode, 'custom');
+    assert.deepEqual(saved1.fallbackEmails[2].connectionPriority.map(p => p.profileId), ['vps', 'gw', 'dir']);
+
+    const full1 = await store.get(saved1.id);
+    assert.equal(full1.fallbackEmails[0].password, 'Pass2!');
+    assert.equal(full1.fallbackEmails[1].password, 'Pass3!');
+    assert.equal(full1.fallbackEmails[2].password, 'Pass4!');
+    assert.equal(full1.fallbackEmails[3].password, 'Pass5!');
+
+    // Reject custom mode with 0 routes
+    await assert.rejects(() => store.save({
+      name: 'Invalid Custom',
+      primaryEmail: 'a@example.com',
+      username: 'u1',
+      targetUrl: 'https://bad.example/register',
+      fallbackEmails: [{ email: 'b@example.com', routeMode: 'custom', connectionPriority: [] }]
+    }, profiles), /at least 1 connection route/i);
+
+    // 2. Add additional configs with different statuses (not_started, finished, blocked)
+    const saved2 = await store.save({
+      name: 'Forum Two',
+      status: 'not_started',
+      primaryEmail: 'old2@example.com',
+      secondaryEmail: 'oldsec2@example.com',
+      username: 'saitama540',
+      secondaryUsername: 'saitama840',
+      password: 'OldPass2!',
+      secondaryPassword: 'OldSecPass2!',
+      targetUrl: 'https://forum2.example/register'
+    }, profiles);
+    const savedFin = await store.save({
+      name: 'Forum Finished',
+      status: 'finished',
+      primaryEmail: 'keep-fin@example.com',
+      secondaryEmail: 'keep-fin-sec@example.com',
+      username: 'fin_user',
+      password: 'FinPass!',
+      targetUrl: 'https://fin.example/register'
+    }, profiles);
+    const savedBlocked = await store.save({
+      name: 'Forum Blocked',
+      status: 'blocked',
+      primaryEmail: 'keep-blk@example.com',
+      username: 'blk_user',
+      password: 'BlkPass!',
+      targetUrl: 'https://blk.example/register'
+    }, profiles);
+
+    // 3. Bulk replace ONLY for NOT STARTED configs (with 3 fallback emails & custom routes)
+    const rep = await store.bulkReplaceEmails({
+      statuses: ['not_started'],
+      replacePrimary: true,
+      primaryEmail: 'new-primary@proton.me',
+      primaryPassword: 'NewPrimaryPass!99',
+      replaceFallbacks: true,
+      fallbackEmails: [
+        { email: 'new-sec@proton.me', password: 'NewSecPass!2', routeMode: 'direct' },
+        { email: 'new-third@proton.me', password: 'NewThirdPass!3', routeMode: 'all' },
+        {
+          email: 'new-fourth@proton.me',
+          password: 'NewFourthPass!4',
+          routeMode: 'custom',
+          connectionPriority: [
+            { profileId: 'vps', profileName: 'VPS Proxy' },
+            { profileId: 'gw', profileName: 'Gateway Proxy' }
+          ]
+        }
+      ]
+    }, profiles);
+
+    assert.equal(rep.updatedCount, 2);
+    assert.equal(rep.totalConfigs, 4);
+
+    // NOT STARTED configs updated, AND per-config secondaryUsername preserved!
+    const after2 = await store.get(saved2.id);
+    assert.equal(after2.primaryEmail, 'new-primary@proton.me');
+    assert.equal(after2.password, 'NewPrimaryPass!99');
+    assert.equal(after2.username, 'saitama540');
+    assert.equal(after2.secondaryUsername, 'saitama840');
+    assert.equal(after2.fallbackEmails.length, 3);
+    assert.equal(after2.fallbackEmails[0].email, 'new-sec@proton.me');
+    assert.equal(after2.fallbackEmails[0].username, 'saitama840');
+    assert.equal(after2.fallbackEmails[0].password, 'NewSecPass!2');
+    assert.equal(after2.fallbackEmails[0].routeMode, 'direct');
+    assert.equal(after2.fallbackEmails[1].email, 'new-third@proton.me');
+    assert.equal(after2.fallbackEmails[1].routeMode, 'all');
+    assert.equal(after2.fallbackEmails[2].email, 'new-fourth@proton.me');
+    assert.equal(after2.fallbackEmails[2].routeMode, 'custom');
+    assert.deepEqual(after2.fallbackEmails[2].connectionPriority.map(p => p.profileId), ['vps', 'gw']);
+
+    // FINISHED and BLOCKED configs completely untouched!
+    const afterFin = await store.get(savedFin.id);
+    assert.equal(afterFin.primaryEmail, 'keep-fin@example.com');
+    assert.equal(afterFin.secondaryEmail, 'keep-fin-sec@example.com');
+    assert.equal(afterFin.password, 'FinPass!');
+
+    const afterBlk = await store.get(savedBlocked.id);
+    assert.equal(afterBlk.primaryEmail, 'keep-blk@example.com');
+    assert.equal(afterBlk.password, 'BlkPass!');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CamoufoxManager rotates across multiple fallback emails (#2, #3, #4) respecting each email routeMode and custom proxy order', async () => {
+  const { buildFieldFillPlan } = require('../src/ai-filler.cjs');
+
+  const profilesById = {
+    gw: { id: 'gw', name: 'Gateway Proxy', scheme: 'socks5', host: '10.0.0.1', port: 1080 },
+    vps: { id: 'vps', name: 'VPS Proxy', scheme: 'socks5', host: '10.0.0.2', port: 2080 },
+    dir: { id: 'dir', name: 'Direct Route', scheme: 'direct' }
+  };
+
+  const config = {
+    id: 'multi-1',
+    sequenceNumber: 1,
+    name: 'Multi Email Forum',
+    status: 'not_started',
+    primaryEmail: 'mail1@proton.me',
+    username: 'user1',
+    secondaryUsername: 'user1_alt',
+    password: 'Pass1!',
+    targetUrl: 'https://multi.example/register',
+    connectionPriority: [
+      { profileId: 'gw', profileName: 'Gateway Proxy' },
+      { profileId: 'vps', profileName: 'VPS Proxy' },
+      { profileId: 'dir', profileName: 'Direct Route' }
+    ],
+    fallbackEmails: [
+      { id: 'f2', email: 'mail2@proton.me', password: 'Pass2!', hasPassword: true, routeMode: 'direct', connectionPriority: [] },
+      { id: 'f3', email: 'mail3@proton.me', password: 'Pass3!', hasPassword: true, routeMode: 'all', connectionPriority: [] },
+      {
+        id: 'f4',
+        email: 'mail4@proton.me',
+        username: 'user4_special',
+        password: 'Pass4!',
+        hasPassword: true,
+        routeMode: 'custom',
+        connectionPriority: [
+          { profileId: 'vps', profileName: 'VPS Proxy' },
+          { profileId: 'gw', profileName: 'Gateway Proxy' },
+          { profileId: 'dir', profileName: 'Direct Route' }
+        ]
+      }
+    ]
+  };
+
+  // Verify buildFieldFillPlan picks the right email/username/password for Email #3 (fallback:1) and Email #4 (fallback:2)
+  const fields = [
+    { key: 'e', tag: 'input', type: 'email', name: 'email' },
+    { key: 'u', tag: 'input', type: 'text', name: 'username' },
+    { key: 'p', tag: 'input', type: 'password', name: 'password' }
+  ];
+  const plan3 = await buildFieldFillPlan(fields, config, null, { credentialMode: 'fallback:1' });
+  const map3 = new Map(plan3.plan.map(item => [item.key, item.value]));
+  assert.equal(map3.get('e'), 'mail3@proton.me');
+  assert.equal(map3.get('u'), 'user1_alt');
+  assert.equal(map3.get('p'), 'Pass3!');
+
+  const plan4 = await buildFieldFillPlan(fields, config, null, { credentialMode: 'fallback:2' });
+  const map4 = new Map(plan4.plan.map(item => [item.key, item.value]));
+  assert.equal(map4.get('e'), 'mail4@proton.me');
+  assert.equal(map4.get('u'), 'user4_special');
+  assert.equal(map4.get('p'), 'Pass4!');
+
+  // Now trace full CamoufoxManager rotation:
+  // Email #1 (primary): gw -> vps -> dir (all blocked)
+  // Email #2 (secondary, direct): dir (blocked)
+  // Email #3 (fallback:1, all): gw -> vps -> dir (all blocked)
+  // Email #4 (fallback:2, custom [vps, gw, dir]): vps (blocked) -> gw (SUCCEEDS!)
+  const attempts = [];
+  const outcomes = [];
+  const manager = new CamoufoxManager({
+    loadModule: async () => ({
+      installedVerStr: () => '1.0',
+      Camoufox: async opts => {
+        attempts.push({ proxy: opts.proxy?.server ?? 'direct', credentialMode: null });
+        return {
+          isConnected: () => true,
+          once: () => {},
+          close: async () => {},
+          newPage: async () => ({
+            once: () => {},
+            on: () => {},
+            goto: async () => {},
+            url: () => config.targetUrl
+          })
+        };
+      }
+    }),
+    resolveRoute: (cfg, onProgress, opts) => resolveConfigRoute(cfg, {
+      getProfile: async id => profilesById[id],
+      openProxy: async p => ({ url: `http://127.0.0.1:${p.port}`, close: async () => {} }),
+      checkIp: async () => ({ ip: '1.2.3.4' }),
+      startTor: async () => { throw Error('unexpected'); }
+    }, onProgress, opts),
+    fillPage: async (_page, _cfg, opts) => {
+      attempts[attempts.length - 1].credentialMode = opts.credentialMode;
+      return { filledCount: 3, configCount: 3, aiCount: 0 };
+    },
+    submitAndClassify: async () => {
+      // Succeed on attempt #9 (Email #4 on Gateway Proxy!)
+      if (attempts.length === 9) {
+        return {
+          clicked: true,
+          outcome: { status: 'finished', reason: 'Welcome!' }
+        };
+      }
+      return {
+        clicked: true,
+        outcome: { status: 'blocked', reason: 'Spam filter blocked.' }
+      };
+    },
+    onOutcome: async (id, status, result) => {
+      outcomes.push({ id, status, result });
+    }
+  });
+
+  await manager.start(config);
+  assert.deepEqual(attempts, [
+    { proxy: 'socks5://10.0.0.1:1080', credentialMode: 'primary' },
+    { proxy: 'socks5://10.0.0.2:2080', credentialMode: 'primary' },
+    { proxy: 'direct', credentialMode: 'primary' },
+    { proxy: 'direct', credentialMode: 'secondary' },
+    { proxy: 'socks5://10.0.0.1:1080', credentialMode: 'fallback:1' },
+    { proxy: 'socks5://10.0.0.2:2080', credentialMode: 'fallback:1' },
+    { proxy: 'direct', credentialMode: 'fallback:1' },
+    { proxy: 'socks5://10.0.0.2:2080', credentialMode: 'fallback:2' },
+    { proxy: 'socks5://10.0.0.1:1080', credentialMode: 'fallback:2' }
+  ]);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].status, 'finished');
+  assert.equal(outcomes[0].result.credentialMode, 'fallback:2');
 });

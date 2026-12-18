@@ -346,6 +346,19 @@ body:has(#tools[open]) { overflow: hidden; }
 .automation-toolbar-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .automation-toolbar-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .automation-toolbar-controls .search { max-width: none; }
+.automation-status-counter { display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 99px; background: #f8faf7; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.automation-counter-group { display: inline-flex; align-items: center; gap: 2px; font-weight: 750; }
+.automation-counter-sep { color: #b5bfb8; font-weight: 500; user-select: none; }
+.automation-counter-num { cursor: default; padding: 0 1px; }
+.automation-counter-num[data-status="finished"] { color: #18794e; }
+.automation-counter-num[data-status="waiting_for_verification"] { color: #b4690e; }
+.automation-counter-num[data-status="to_be_approved"] { color: #5b3cc4; }
+.automation-counter-num[data-status="on_hold"] { color: #0369a1; }
+.automation-counter-num[data-status="rejected_account"] { color: #b91c1c; }
+.automation-counter-num[data-status="blocked"] { color: #161917; }
+.automation-counter-divider { width: 1px; height: 13px; background: #d5ddd7; }
+.automation-counter-ns { color: #505c55; font-size: 11.5px; font-weight: 600; }
+.automation-counter-ns strong { color: #2b3530; font-weight: 750; }
 .automation-draft-pill { padding: 2px 9px; border-radius: 99px; background: #fbf0df; border: 1px solid #eddfcb; color: #7b4e1e; font-size: 11px; font-weight: 650; }
 .automation-list { display: grid; gap: 12px; padding: 14px 17px 18px; }
 .automation-list:empty { display: none; }
@@ -469,6 +482,32 @@ body:has(#tools[open]) { overflow: hidden; }
 .automation-parsed-table code { font-size: 11px; background: #f2f5f0; color: #284635; padding: 1px 5px; border-radius: 4px; }
 .automation-form-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
 .automation-form-footer-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.fallback-emails-section { display: grid; gap: 10px; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--line); }
+.fallback-emails-list { display: grid; gap: 10px; }
+.fallback-email-card { display: grid; gap: 10px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
+.fallback-email-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.fallback-email-title { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: var(--ink); }
+.fallback-email-badge { display: inline-grid; place-items: center; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 99px; background: #e7efe1; color: #264835; font-size: 11px; font-weight: 750; }
+.fallback-email-route-box { display: grid; gap: 8px; padding: 9px 10px; border: 1px solid #e3e9e3; border-radius: 8px; background: #f8fbf7; }
+.fallback-email-route-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.fallback-email-route-top .form-label { margin: 0; font-size: 11.5px; font-weight: 650; color: #365242; display: inline-flex; align-items: center; gap: 5px; }
+.fallback-email-route-top .form-select { width: auto; min-width: 220px; font-size: 12px; padding: 4px 28px 4px 10px; }
+.fallback-email-custom-routes { display: grid; gap: 7px; padding-top: 6px; border-top: 1px dashed #d5dfd5; }
+.fallback-email-custom-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+#replace-emails-dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 36px); }
+.replace-emails-body { display: grid; gap: 12px; max-height: calc(100vh - 200px); overflow-y: auto; }
+.replace-status-grid { display: flex; flex-wrap: wrap; gap: 7px; }
+.replace-status-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 99px; background: #fff; cursor: pointer; font-size: 11px; font-weight: 700; letter-spacing: .02em; user-select: none; transition: border-color .15s, background .15s; }
+.replace-status-chip input { margin: 0; cursor: pointer; }
+.replace-status-chip .replace-status-count { padding: 1px 6px; border-radius: 99px; background: #eef2ee; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.replace-status-chip.is-checked[data-status="not_started"] { background: #ecefed; border-color: #9ba79f; color: #303a34; }
+.replace-status-chip.is-checked[data-status="finished"] { background: #dff3e6; border-color: #69b886; color: #18643b; }
+.replace-status-chip.is-checked[data-status="waiting_for_verification"] { background: #fef3cc; border-color: #dfb037; color: #8a5904; }
+.replace-status-chip.is-checked[data-status="to_be_approved"] { background: #e9e4fc; border-color: #9e8ce6; color: #4a3599; }
+.replace-status-chip.is-checked[data-status="on_hold"] { background: #e3f0fb; border-color: #77b1dc; color: #1b527c; }
+.replace-status-chip.is-checked[data-status="rejected_account"] { background: #fde8e8; border-color: #e48484; color: #9b1c1c; }
+.replace-status-chip.is-checked[data-status="blocked"] { background: #232825; border-color: #232825; color: #fff; }
+.replace-status-chip.is-checked[data-status="blocked"] .replace-status-count { background: #3b443f; color: #e2ebe5; }
 @media (max-width: 900px) {
   body { grid-template-columns: 173px minmax(0, 1fr); }
   .content { padding: 25px 18px; }

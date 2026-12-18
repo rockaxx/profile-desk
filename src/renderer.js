@@ -252,7 +252,6 @@ function render() {
   $('import-proxies').hidden = nonProfiles;
   $('new-profile').hidden = nonProfiles;
   $('automation-start').hidden = !automation;
-  $('import-automation-accounts').hidden = !automation;
   $('add-automation-config').hidden = !automation;
   $('profiles-overview').hidden = nonProfiles;
   $('automation-overview').hidden = !automation;
@@ -1598,6 +1597,12 @@ api.onSshRunDone(payload => {
 });
 
 const AUTOMATION_MAX_PRIORITY = 5;
+const AUTOMATION_MAX_FALLBACK_EMAILS = 50;
+const FALLBACK_ROUTE_MODE_OPTIONS = [
+  ['direct', 'Direct only'],
+  ['all', 'Rotate all routes (primary order)'],
+  ['custom', 'Custom proxy order']
+];
 const AUTOMATION_STATUS_OPTIONS = [
   ['not_started', 'NOT STARTED'],
   ['finished', 'FINISHED'],
@@ -1608,6 +1613,69 @@ const AUTOMATION_STATUS_OPTIONS = [
   ['blocked', 'BLOCKED']
 ];
 const AUTOMATION_STATUS_LABELS = Object.fromEntries(AUTOMATION_STATUS_OPTIONS);
+
+function formatActiveCredentialLabel(mode) {
+  if (!mode || mode === 'primary') return '';
+  if (mode === 'secondary') return ' · Secondary';
+  if (typeof mode === 'string' && mode.startsWith('fallback:')) {
+    const idx = Number.parseInt(mode.slice('fallback:'.length), 10);
+    if (Number.isInteger(idx) && idx >= 0) return ` · Email #${idx + 2}`;
+  }
+  return '';
+}
+
+let fallbackEmailLocalSeq = 0;
+
+function createEmptyFallbackEmail(routeMode = 'direct') {
+  return {
+    id: `fb-local-${++fallbackEmailLocalSeq}`,
+    email: '',
+    username: '',
+    password: '',
+    hasPassword: false,
+    clearPassword: false,
+    routeMode,
+    connectionPriority: []
+  };
+}
+
+function defaultCustomFallbackPriority() {
+  const profiles = workspace.profiles ?? [];
+  const direct = profiles.find(p => p.scheme === 'direct');
+  const first = direct ?? profiles[0] ?? null;
+  return first ? [{ profileId: first.id, profileName: first.name }] : [];
+}
+
+function cloneFallbackEmailsForEdit(source = null, { includeBlankSlot = false, keepPasswordFlags = false } = {}) {
+  const rawList = Array.isArray(source?.fallbackEmails) && source.fallbackEmails.length > 0
+    ? source.fallbackEmails
+    : (source?.secondaryEmail || source?.secondaryUsername || (keepPasswordFlags && source?.hasSecondaryPassword))
+      ? [{
+          id: 'secondary',
+          email: source.secondaryEmail ?? '',
+          username: source.secondaryUsername ?? '',
+          routeMode: 'direct',
+          connectionPriority: [],
+          hasPassword: Boolean(source.hasSecondaryPassword)
+        }]
+      : [];
+  const cloned = rawList.map(item => ({
+    id: item.id || `fb-local-${++fallbackEmailLocalSeq}`,
+    email: item.email ?? '',
+    username: item.username ?? '',
+    password: '',
+    hasPassword: keepPasswordFlags ? Boolean(item.hasPassword) : false,
+    clearPassword: false,
+    routeMode: ['direct', 'all', 'custom'].includes(item.routeMode) ? item.routeMode : 'direct',
+    connectionPriority: Array.isArray(item.connectionPriority)
+      ? item.connectionPriority.map(c => ({ profileId: c.profileId, profileName: c.profileName }))
+      : []
+  }));
+  if (includeBlankSlot && !cloned.length) {
+    cloned.push(createEmptyFallbackEmail('direct'));
+  }
+  return cloned;
+}
 const AUTOMATION_MONTHS = [
   [1, '01 · January'], [2, '02 · February'], [3, '03 · March'], [4, '04 · April'],
   [5, '05 · May'], [6, '06 · June'], [7, '07 · July'], [8, '08 · August'],
@@ -1677,6 +1745,7 @@ function createAutomationDraft(source = null) {
   const priority = source?.connectionPriority
     ? source.connectionPriority.map(item => ({profileId: item.profileId, profileName: item.profileName}))
     : defaultAutomationPriority();
+  const fallbackEmails = cloneFallbackEmailsForEdit(source, { includeBlankSlot: true, keepPasswordFlags: false });
   return {
     key: localId,
     id: null,
@@ -1686,9 +1755,9 @@ function createAutomationDraft(source = null) {
     sequenceNumber: null,
     name: source?.name ? (source.name + ' (copy)').slice(0, 100) : '',
     primaryEmail: source?.primaryEmail ?? '',
-    secondaryEmail: source?.secondaryEmail ?? '',
+    secondaryEmail: fallbackEmails[0]?.email ?? '',
     username: source?.username ?? '',
-    secondaryUsername: source?.secondaryUsername ?? '',
+    secondaryUsername: fallbackEmails[0]?.username ?? '',
     password: '',
     hasPassword: false,
     clearPassword: false,
@@ -1696,6 +1765,7 @@ function createAutomationDraft(source = null) {
     hasSecondaryPassword: false,
     clearSecondaryPassword: false,
     swapSavedPasswords: false,
+    fallbackEmails,
     targetUrl: source?.targetUrl ?? '',
     rawHtml: source?.rawHtml ?? '',
     parsedHtml: source?.parsedHtml ? structuredClone(source.parsedHtml) : emptyParsedHtml(),
@@ -1713,6 +1783,7 @@ function createAutomationDraft(source = null) {
 }
 
 function cloneSavedForEdit(config) {
+  const fallbackEmails = cloneFallbackEmailsForEdit(config, { includeBlankSlot: false, keepPasswordFlags: true });
   return {
     key: config.id,
     id: config.id,
@@ -1722,16 +1793,17 @@ function cloneSavedForEdit(config) {
     sequenceNumber: config.sequenceNumber ?? null,
     name: config.name ?? '',
     primaryEmail: config.primaryEmail ?? '',
-    secondaryEmail: config.secondaryEmail ?? '',
+    secondaryEmail: fallbackEmails[0]?.email ?? (config.secondaryEmail ?? ''),
     username: config.username ?? '',
-    secondaryUsername: config.secondaryUsername ?? '',
+    secondaryUsername: fallbackEmails[0]?.username ?? (config.secondaryUsername ?? ''),
     password: '',
     hasPassword: Boolean(config.hasPassword),
     clearPassword: false,
     secondaryPassword: '',
-    hasSecondaryPassword: Boolean(config.hasSecondaryPassword),
+    hasSecondaryPassword: Boolean(fallbackEmails[0]?.hasPassword ?? config.hasSecondaryPassword),
     clearSecondaryPassword: false,
     swapSavedPasswords: false,
+    fallbackEmails,
     targetUrl: config.targetUrl ?? '',
     rawHtml: config.rawHtml ?? '',
     parsedHtml: config.parsedHtml ? structuredClone(config.parsedHtml) : emptyParsedHtml(),
@@ -1953,19 +2025,30 @@ async function saveAutomationEntry(entry, errorNode) {
   if (errorNode) errorNode.hidden = true;
   renderAutomationSaveButtons(entry.key, true);
   try {
+    const normalizedFallbacks = (entry.fallbackEmails ?? []).map(fb => ({
+      id: fb.id,
+      email: fb.email,
+      username: fb.username,
+      password: fb.password,
+      hasPassword: Boolean(fb.hasPassword),
+      clearPassword: Boolean(fb.clearPassword),
+      routeMode: fb.routeMode || 'direct',
+      connectionPriority: fb.routeMode === 'custom' ? (fb.connectionPriority ?? []) : []
+    }));
     await api.automationSave({
       id: entry.id ?? undefined,
       name: entry.name,
       status: entry.status,
       primaryEmail: entry.primaryEmail,
-      secondaryEmail: entry.secondaryEmail,
+      secondaryEmail: normalizedFallbacks[0]?.email ?? entry.secondaryEmail,
       username: entry.username,
-      secondaryUsername: entry.secondaryUsername,
+      secondaryUsername: normalizedFallbacks[0]?.username ?? entry.secondaryUsername,
       password: entry.password,
       clearPassword: entry.clearPassword,
-      secondaryPassword: entry.secondaryPassword,
-      clearSecondaryPassword: entry.clearSecondaryPassword,
+      secondaryPassword: normalizedFallbacks[0]?.password ?? entry.secondaryPassword,
+      clearSecondaryPassword: normalizedFallbacks[0]?.clearPassword ?? entry.clearSecondaryPassword,
       swapSavedPasswords: Boolean(entry.swapSavedPasswords),
+      fallbackEmails: normalizedFallbacks,
       targetUrl: entry.targetUrl,
       rawHtml: entry.rawHtml,
       dob: {
@@ -2128,6 +2211,289 @@ function buildPriorityEditor(entry, chainPreview, onDirty) {
   return box;
 }
 
+function renderFallbackEmailsList(container, fallbackList, { showUsername = true, allowClearSavedPassword = true, emptyMessage = 'No fallback emails added. Click "+ Add email" to add Email #2, #3, #4, … with custom proxy routing.', onChange } = {}) {
+  const rerender = () => {
+    renderFallbackEmailsList(container, fallbackList, { showUsername, allowClearSavedPassword, emptyMessage, onChange });
+  };
+
+  if (!fallbackList.length) {
+    container.replaceChildren(element('p', 'meta', emptyMessage));
+    return;
+  }
+
+  const cards = fallbackList.map((fb, idx) => {
+    const emailNum = idx + 2;
+    const card = element('div', 'fallback-email-card');
+    card.dataset.fallbackIndex = String(idx);
+
+    const head = element('div', 'fallback-email-head');
+    const title = element('div', 'fallback-email-title');
+    title.append(
+      element('span', 'fallback-email-badge', `#${emailNum}`),
+      document.createTextNode(idx === 0 ? `Email #2 (Secondary)` : `Fallback Email #${emailNum}`)
+    );
+
+    const headBtns = element('div', 'automation-priority-btns');
+    headBtns.append(
+      action('Move up', 'arrow-up', () => {
+        if (idx === 0) return;
+        [fallbackList[idx - 1], fallbackList[idx]] = [fallbackList[idx], fallbackList[idx - 1]];
+        onChange?.();
+        rerender();
+      }, idx === 0),
+      action('Move down', 'arrow-down', () => {
+        if (idx === fallbackList.length - 1) return;
+        [fallbackList[idx + 1], fallbackList[idx]] = [fallbackList[idx], fallbackList[idx + 1]];
+        onChange?.();
+        rerender();
+      }, idx === fallbackList.length - 1),
+      action(`Remove Email #${emailNum}`, 'x', () => {
+        fallbackList.splice(idx, 1);
+        onChange?.();
+        rerender();
+      }, false)
+    );
+    head.append(title, headBtns);
+
+    const grid = element('div', showUsername ? 'automation-grid-3' : 'automation-grid-2');
+
+    const makeLabeled = (labelText, control, hint = '') => {
+      const wrap = element('div', 'automation-field');
+      const lbl = element('label', 'form-label', labelText);
+      if (hint) lbl.append(element('small', '', hint));
+      wrap.append(lbl, control);
+      return wrap;
+    };
+
+    const emailInput = element('input', 'form-control');
+    emailInput.type = 'email';
+    emailInput.maxLength = 320;
+    emailInput.autocomplete = 'off';
+    emailInput.placeholder = idx === 0 ? 'fallback@example.com' : `fallback${emailNum}@example.com`;
+    emailInput.value = fb.email ?? '';
+    if (showUsername && idx === 0) emailInput.dataset.autoField = 'secondaryEmail';
+    emailInput.addEventListener('input', () => {
+      fb.email = emailInput.value;
+      onChange?.();
+    });
+    grid.append(makeLabeled(`Email #${emailNum}`, emailInput, idx === 0 && showUsername ? 'Optional' : ''));
+
+    if (showUsername) {
+      const userInput = element('input', 'form-control');
+      userInput.maxLength = 128;
+      userInput.autocomplete = 'off';
+      userInput.placeholder = idx === 0 ? 'Optional fallback username' : 'Blank = reuse secondary/primary';
+      userInput.value = fb.username ?? '';
+      if (idx === 0) userInput.dataset.autoField = 'secondaryUsername';
+      userInput.addEventListener('input', () => {
+        fb.username = userInput.value;
+        onChange?.();
+      });
+      grid.append(makeLabeled('Username', userInput, 'Optional'));
+    }
+
+    const passWrap = element('div', 'automation-pass-wrap');
+    const passInput = element('input', 'form-control');
+    passInput.type = 'password';
+    passInput.maxLength = 2048;
+    passInput.autocomplete = 'new-password';
+    passInput.placeholder = allowClearSavedPassword && fb.hasPassword
+      ? 'Saved password (leave blank to keep)'
+      : 'Optional password (blank = keep / primary)';
+    passInput.value = fb.password ?? '';
+    if (showUsername && idx === 0) passInput.dataset.autoField = 'secondaryPassword';
+    passInput.addEventListener('input', () => {
+      fb.password = passInput.value;
+      onChange?.();
+    });
+
+    const passToggle = element('button', 'icon-button automation-pass-toggle');
+    passToggle.type = 'button';
+    passToggle.title = 'Show password';
+    passToggle.setAttribute('aria-label', 'Show password');
+    passToggle.append(icon('eye'));
+    passToggle.addEventListener('click', () => {
+      const reveal = passInput.type === 'password';
+      passInput.type = reveal ? 'text' : 'password';
+      passToggle.firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
+      passToggle.title = reveal ? 'Hide password' : 'Show password';
+      passToggle.setAttribute('aria-label', passToggle.title);
+    });
+    passWrap.append(passInput, passToggle);
+
+    const passField = makeLabeled('Password', passWrap, allowClearSavedPassword && fb.hasPassword ? 'Saved encrypted' : 'Optional');
+    if (allowClearSavedPassword && fb.hasPassword) {
+      const clearLbl = element('label', 'form-check');
+      const clearBox = element('input', 'form-check-input');
+      clearBox.type = 'checkbox';
+      clearBox.checked = Boolean(fb.clearPassword);
+      clearBox.addEventListener('change', () => {
+        fb.clearPassword = clearBox.checked;
+        onChange?.();
+      });
+      clearLbl.append(clearBox, element('span', 'form-check-label', 'Remove saved password'));
+      passField.append(clearLbl);
+    }
+    grid.append(passField);
+
+    // Per-email proxy routing selector
+    const routeBox = element('div', 'fallback-email-route-box');
+    const routeTop = element('div', 'fallback-email-route-top');
+    const routeLabel = element('label', 'form-label');
+    routeLabel.append(icon('route'), document.createTextNode(`Proxy routing for Email #${emailNum}`));
+
+    const routeSelect = element('select', 'form-select');
+    routeSelect.setAttribute('aria-label', `Proxy routing mode for Email #${emailNum}`);
+    for (const [val, lbl] of FALLBACK_ROUTE_MODE_OPTIONS) {
+      const opt = element('option', '', lbl);
+      opt.value = val;
+      if ((fb.routeMode || 'direct') === val) opt.selected = true;
+      routeSelect.append(opt);
+    }
+    routeTop.append(routeLabel, routeSelect);
+    routeBox.append(routeTop);
+
+    const routeHint = element('small', 'meta');
+    const customWrap = element('div', 'fallback-email-custom-routes');
+
+    const renderCustomRoutes = () => {
+      const mode = fb.routeMode || 'direct';
+      if (mode === 'direct') {
+        routeHint.textContent = 'Tries Direct connection only for this email.';
+        routeHint.hidden = false;
+        customWrap.hidden = true;
+        customWrap.replaceChildren();
+        return;
+      }
+      if (mode === 'all') {
+        routeHint.textContent = 'Rotates through all proxy routes in the config priority order.';
+        routeHint.hidden = false;
+        customWrap.hidden = true;
+        customWrap.replaceChildren();
+        return;
+      }
+
+      routeHint.hidden = true;
+      customWrap.hidden = false;
+      const profiles = workspace.profiles ?? [];
+      if (!Array.isArray(fb.connectionPriority)) fb.connectionPriority = [];
+      const list = fb.connectionPriority;
+      const usedIds = new Set(list.map(item => item.profileId));
+      const availableToAdd = profiles.filter(p => !usedIds.has(p.id));
+
+      const customHead = element('div', 'fallback-email-custom-head');
+      const countPill = element('span', 'automation-priority-count', `${list.length} / ${AUTOMATION_MAX_PRIORITY} routes`);
+      const customActions = element('div', 'automation-priority-actions');
+
+      const fillAllBtn = element('button', 'btn btn-sm');
+      fillAllBtn.type = 'button';
+      fillAllBtn.textContent = 'Default all';
+      fillAllBtn.disabled = !profiles.length;
+      fillAllBtn.addEventListener('click', () => {
+        fb.connectionPriority = defaultAutomationPriority();
+        onChange?.();
+        renderCustomRoutes();
+      });
+
+      const addProxyBtn = element('button', 'btn btn-sm btn-outline-primary');
+      addProxyBtn.type = 'button';
+      addProxyBtn.disabled = list.length >= AUTOMATION_MAX_PRIORITY || !availableToAdd.length;
+      addProxyBtn.append(icon('plus'), document.createTextNode('Add proxy'));
+      addProxyBtn.addEventListener('click', () => {
+        const next = profiles.find(p => !usedIds.has(p.id));
+        if (!next || list.length >= AUTOMATION_MAX_PRIORITY) return;
+        list.push({ profileId: next.id, profileName: next.name });
+        onChange?.();
+        renderCustomRoutes();
+      });
+
+      customActions.append(fillAllBtn, addProxyBtn);
+      customHead.append(countPill, customActions);
+
+      const listHost = element('div', 'automation-priority-list');
+      for (let rIdx = 0; rIdx < list.length; rIdx++) {
+        const item = list[rIdx];
+        const row = element('div', 'automation-priority-row');
+        row.append(element('span', 'automation-priority-badge', '#' + (rIdx + 1)));
+
+        const sel = element('select', 'form-select');
+        sel.setAttribute('aria-label', `Email #${emailNum} proxy #${rIdx + 1}`);
+        const existsLive = profiles.some(p => p.id === item.profileId);
+        if (!existsLive && item.profileId) {
+          const missOpt = element('option', '', (item.profileName || item.profileId) + ' (removed)');
+          missOpt.value = item.profileId;
+          missOpt.selected = true;
+          sel.append(missOpt);
+        }
+        for (const profile of profiles) {
+          const opt = element('option', '', `${profile.name} · ${profileSchemeLabel(profile)}`);
+          opt.value = profile.id;
+          opt.selected = profile.id === item.profileId;
+          if (profile.id !== item.profileId && usedIds.has(profile.id)) opt.disabled = true;
+          sel.append(opt);
+        }
+        sel.addEventListener('change', () => {
+          const picked = profiles.find(p => p.id === sel.value);
+          list[rIdx] = { profileId: sel.value, profileName: picked?.name ?? sel.value };
+          onChange?.();
+          renderCustomRoutes();
+        });
+
+        const rowBtns = element('div', 'automation-priority-btns');
+        rowBtns.append(
+          action('Move up', 'arrow-up', () => {
+            if (rIdx === 0) return;
+            [list[rIdx - 1], list[rIdx]] = [list[rIdx], list[rIdx - 1]];
+            onChange?.();
+            renderCustomRoutes();
+          }, rIdx === 0),
+          action('Move down', 'arrow-down', () => {
+            if (rIdx === list.length - 1) return;
+            [list[rIdx + 1], list[rIdx]] = [list[rIdx], list[rIdx + 1]];
+            onChange?.();
+            renderCustomRoutes();
+          }, rIdx === list.length - 1),
+          action('Remove route', 'x', () => {
+            list.splice(rIdx, 1);
+            onChange?.();
+            renderCustomRoutes();
+          }, false)
+        );
+
+        row.append(sel, rowBtns);
+        listHost.append(row);
+      }
+
+      const children = [customHead];
+      if (list.length) {
+        children.push(renderPriorityChain(list), listHost);
+      } else {
+        children.push(element('p', 'meta', profiles.length
+          ? 'Select at least 1 proxy or Direct profile for this email.'
+          : 'Create profiles in Profiles or Connections first.'));
+      }
+      customWrap.replaceChildren(...children);
+    };
+
+    routeSelect.addEventListener('change', () => {
+      fb.routeMode = routeSelect.value;
+      if (fb.routeMode === 'custom' && (!Array.isArray(fb.connectionPriority) || !fb.connectionPriority.length)) {
+        fb.connectionPriority = defaultCustomFallbackPriority();
+      }
+      onChange?.();
+      renderCustomRoutes();
+    });
+
+    routeBox.append(routeHint, customWrap);
+    renderCustomRoutes();
+
+    card.append(head, grid, routeBox);
+    return card;
+  });
+
+  container.replaceChildren(...cards);
+}
+
 function buildAvatarColumn(contentNode, sequenceNumber, isDraft = false) {
   const col = element('div', 'automation-avatar-col');
   const mark = element('span', 'avatar-mark');
@@ -2183,7 +2549,7 @@ function buildExpandedAutomationCard(entry) {
   if (activeTask) {
     const prefix = workspace.camoufox?.paused ? 'PAUSED' : workspace.camoufox?.status === 'starting' ? 'STARTING' : 'RUNNING';
     const routeLabel = workspace.camoufox?.activeRouteName ? ' · ' + workspace.camoufox.activeRouteName : '';
-    const credLabel = workspace.camoufox?.activeCredentialMode === 'secondary' ? ' · Secondary' : '';
+    const credLabel = formatActiveCredentialLabel(workspace.camoufox?.activeCredentialMode);
     titleRow.append(element('span', 'automation-active-pill', prefix + routeLabel + credLabel));
   }
   const headChainHost = element('div');
@@ -2251,21 +2617,49 @@ function buildExpandedAutomationCard(entry) {
   swapCredsBtn.dataset.autoSwapCreds = '1';
   swapCredsBtn.append(icon('arrows-exchange'), document.createTextNode('Swap Primary ↔ Secondary'));
   swapCredsBtn.addEventListener('click', () => {
+    if (!Array.isArray(entry.fallbackEmails)) entry.fallbackEmails = [];
+    const firstFb = entry.fallbackEmails[0] ?? null;
+    const secEmail = firstFb ? firstFb.email : entry.secondaryEmail;
+    const secUser = firstFb ? firstFb.username : entry.secondaryUsername;
+    const secPass = firstFb ? firstFb.password : entry.secondaryPassword;
+    const secHasPass = firstFb ? firstFb.hasPassword : entry.hasSecondaryPassword;
+    const secClearPass = firstFb ? firstFb.clearPassword : entry.clearSecondaryPassword;
     const hasAnySecondary = Boolean(
-      (entry.secondaryEmail || '').trim() ||
-      (entry.secondaryUsername || '').trim() ||
-      entry.secondaryPassword ||
-      entry.hasSecondaryPassword
+      (secEmail || '').trim() ||
+      (secUser || '').trim() ||
+      secPass ||
+      secHasPass
     );
     if (!hasAnySecondary) {
       notify('No secondary credentials to swap.', true);
       return;
     }
-    [entry.primaryEmail, entry.secondaryEmail] = [entry.secondaryEmail, entry.primaryEmail];
-    [entry.username, entry.secondaryUsername] = [entry.secondaryUsername, entry.username];
-    [entry.password, entry.secondaryPassword] = [entry.secondaryPassword, entry.password];
-    [entry.hasPassword, entry.hasSecondaryPassword] = [entry.hasSecondaryPassword, entry.hasPassword];
-    [entry.clearPassword, entry.clearSecondaryPassword] = [entry.clearSecondaryPassword, entry.clearPassword];
+    const nextFirstFb = firstFb ?? createEmptyFallbackEmail('direct');
+    const prevPrimary = {
+      email: entry.primaryEmail,
+      username: entry.username,
+      password: entry.password,
+      hasPassword: entry.hasPassword,
+      clearPassword: entry.clearPassword
+    };
+    entry.primaryEmail = secEmail || '';
+    entry.username = secUser || '';
+    entry.password = secPass || '';
+    entry.hasPassword = Boolean(secHasPass);
+    entry.clearPassword = Boolean(secClearPass);
+
+    nextFirstFb.email = prevPrimary.email || '';
+    nextFirstFb.username = prevPrimary.username || '';
+    nextFirstFb.password = prevPrimary.password || '';
+    nextFirstFb.hasPassword = Boolean(prevPrimary.hasPassword);
+    nextFirstFb.clearPassword = Boolean(prevPrimary.clearPassword);
+    if (!firstFb) entry.fallbackEmails.unshift(nextFirstFb);
+
+    entry.secondaryEmail = nextFirstFb.email;
+    entry.secondaryUsername = nextFirstFb.username;
+    entry.secondaryPassword = nextFirstFb.password;
+    entry.hasSecondaryPassword = nextFirstFb.hasPassword;
+    entry.clearSecondaryPassword = nextFirstFb.clearPassword;
     entry.swapSavedPasswords = !entry.swapSavedPasswords;
     markDirty();
     renderAutomation(true);
@@ -2300,14 +2694,6 @@ function buildExpandedAutomationCard(entry) {
   primaryEmailInput.value = entry.primaryEmail;
   primaryEmailInput.dataset.autoField = 'primaryEmail';
   primaryEmailInput.addEventListener('input', () => { entry.primaryEmail = primaryEmailInput.value; markDirty(); });
-
-  const secondaryEmailInput = element('input', 'form-control');
-  secondaryEmailInput.type = 'email';
-  secondaryEmailInput.maxLength = 320;
-  secondaryEmailInput.placeholder = 'fallback@example.com';
-  secondaryEmailInput.value = entry.secondaryEmail;
-  secondaryEmailInput.dataset.autoField = 'secondaryEmail';
-  secondaryEmailInput.addEventListener('input', () => { entry.secondaryEmail = secondaryEmailInput.value; markDirty(); });
 
   const usernameInput = element('input', 'form-control');
   usernameInput.maxLength = 128;
@@ -2352,49 +2738,6 @@ function buildExpandedAutomationCard(entry) {
     passFieldWrap.append(clearLbl);
   }
 
-  const secondaryUsernameInput = element('input', 'form-control');
-  secondaryUsernameInput.maxLength = 128;
-  secondaryUsernameInput.autocomplete = 'off';
-  secondaryUsernameInput.placeholder = 'Optional fallback username';
-  secondaryUsernameInput.value = entry.secondaryUsername;
-  secondaryUsernameInput.dataset.autoField = 'secondaryUsername';
-  secondaryUsernameInput.addEventListener('input', () => { entry.secondaryUsername = secondaryUsernameInput.value; markDirty(); });
-
-  const secPassWrap = element('div', 'automation-pass-wrap');
-  const secPassInput = element('input', 'form-control');
-  secPassInput.type = 'password';
-  secPassInput.maxLength = 2048;
-  secPassInput.autocomplete = 'new-password';
-  secPassInput.placeholder = entry.hasSecondaryPassword ? 'Saved secondary password (leave blank to keep)' : 'Optional fallback password';
-  secPassInput.value = entry.secondaryPassword;
-  secPassInput.dataset.autoField = 'secondaryPassword';
-  secPassInput.addEventListener('input', () => { entry.secondaryPassword = secPassInput.value; markDirty(); });
-
-  const secPassToggle = element('button', 'icon-button automation-pass-toggle');
-  secPassToggle.type = 'button';
-  secPassToggle.title = 'Show secondary password';
-  secPassToggle.setAttribute('aria-label', 'Show secondary password');
-  secPassToggle.append(icon('eye'));
-  secPassToggle.addEventListener('click', () => {
-    const reveal = secPassInput.type === 'password';
-    secPassInput.type = reveal ? 'text' : 'password';
-    secPassToggle.firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
-    secPassToggle.title = reveal ? 'Hide secondary password' : 'Show secondary password';
-    secPassToggle.setAttribute('aria-label', secPassToggle.title);
-  });
-  secPassWrap.append(secPassInput, secPassToggle);
-
-  const secPassFieldWrap = makeField('Secondary password', secPassWrap, entry.hasSecondaryPassword ? 'Saved encrypted' : 'Optional');
-  if (entry.hasSecondaryPassword) {
-    const clearSecLbl = element('label', 'form-check');
-    const clearSecBox = element('input', 'form-check-input');
-    clearSecBox.type = 'checkbox';
-    clearSecBox.checked = Boolean(entry.clearSecondaryPassword);
-    clearSecBox.addEventListener('change', () => { entry.clearSecondaryPassword = clearSecBox.checked; markDirty(); });
-    clearSecLbl.append(clearSecBox, element('span', 'form-check-label', 'Remove saved secondary password'));
-    secPassFieldWrap.append(clearSecLbl);
-  }
-
   const customReportInput = element('input', 'form-control');
   customReportInput.maxLength = 1000;
   customReportInput.placeholder = 'Optional note / custom status (e.g. reCAPTCHA broken on proxy, retry later…)';
@@ -2406,15 +2749,54 @@ function buildExpandedAutomationCard(entry) {
     makeField('Config name', nameInput, 'Optional'),
     makeField('Target website or registration URL', urlInput, 'Required'),
     makeField('Primary email', primaryEmailInput, 'Required'),
-    makeField('Secondary fallback email', secondaryEmailInput, 'Optional'),
     makeField('Username', usernameInput, 'Required'),
-    passFieldWrap,
-    makeField('Secondary username', secondaryUsernameInput, 'Optional'),
-    secPassFieldWrap
+    passFieldWrap
   );
+
+  // Fallback emails (#2, #3, #4, ...) with per-email proxy routing
+  if (!Array.isArray(entry.fallbackEmails)) entry.fallbackEmails = [];
+  const fbSection = element('div', 'fallback-emails-section');
+  const fbHead = element('div', 'automation-section-head');
+  const fbTitle = element('h3');
+  fbTitle.append(icon('mail-forward'), document.createTextNode('Fallback emails (Email #2, #3, …)'));
+  const fbActions = element('div', 'automation-priority-actions');
+  const fbCountBadge = element('span', 'automation-priority-count');
+  const addFbBtn = element('button', 'btn btn-sm btn-outline-primary');
+  addFbBtn.type = 'button';
+  addFbBtn.append(icon('plus'), document.createTextNode('Add email'));
+  fbActions.append(fbCountBadge, addFbBtn);
+  fbHead.append(fbTitle, fbActions);
+
+  const fbListHost = element('div', 'fallback-emails-list');
+  const syncFallbackHeader = () => {
+    fbCountBadge.textContent = `${entry.fallbackEmails.length} fallback${entry.fallbackEmails.length === 1 ? '' : 's'}`;
+    addFbBtn.disabled = entry.fallbackEmails.length >= AUTOMATION_MAX_FALLBACK_EMAILS;
+    entry.secondaryEmail = entry.fallbackEmails[0]?.email ?? '';
+    entry.secondaryUsername = entry.fallbackEmails[0]?.username ?? '';
+  };
+  const refreshFallbackEditor = () => {
+    syncFallbackHeader();
+    renderFallbackEmailsList(fbListHost, entry.fallbackEmails, {
+      showUsername: true,
+      allowClearSavedPassword: true,
+      onChange: () => {
+        syncFallbackHeader();
+        markDirty();
+      }
+    });
+  };
+  addFbBtn.addEventListener('click', () => {
+    if (entry.fallbackEmails.length >= AUTOMATION_MAX_FALLBACK_EMAILS) return;
+    entry.fallbackEmails.push(createEmptyFallbackEmail('direct'));
+    markDirty();
+    refreshFallbackEditor();
+  });
+  refreshFallbackEditor();
+  fbSection.append(fbHead, fbListHost);
+
   const reportFieldWrap = makeField('Custom report / note', customReportInput, 'Optional');
   reportFieldWrap.style.marginTop = '10px';
-  secIdentity.append(gridId, reportFieldWrap);
+  secIdentity.append(gridId, fbSection, reportFieldWrap);
 
   // Section 2: Date of birth & Location / Timezone
   const secBio = element('div', 'automation-section-box');
@@ -2686,21 +3068,24 @@ function buildCollapsedAutomationCard(config) {
       || (/secondary credentials/i.test(config.lastResult?.reason || '') ? 'secondary' : (config.lastResult ? 'primary' : '')))
     : '';
   if (usedCredMode) {
-    const isSecondary = usedCredMode === 'secondary';
+    const isFallback = usedCredMode !== 'primary';
+    const fbIdx = usedCredMode === 'secondary'
+      ? 0
+      : (typeof usedCredMode === 'string' && usedCredMode.startsWith('fallback:')
+          ? Number.parseInt(usedCredMode.slice('fallback:'.length), 10)
+          : -1);
+    const fbEntry = fbIdx >= 0 ? (config.fallbackEmails ?? [])[fbIdx] : null;
+    const modeTitle = !isFallback ? 'Primary' : (fbIdx === 0 ? 'Secondary' : `Email #${fbIdx + 2}`);
     const usedEmail = config.lastResult?.registeredEmail
-      || (isSecondary ? (config.secondaryEmail || config.primaryEmail) : config.primaryEmail)
+      || fbEntry?.email
+      || (fbIdx === 0 ? config.secondaryEmail : '')
+      || config.primaryEmail
       || '';
-    const credPill = element('span', 'automation-cred-pill ' + (isSecondary ? 'is-secondary' : 'is-primary'));
-    credPill.title = isSecondary
-      ? `Registered with Secondary email: ${usedEmail}`
-      : `Registered with Primary email: ${usedEmail}`;
+    const credPill = element('span', 'automation-cred-pill ' + (isFallback ? 'is-secondary' : 'is-primary'));
+    credPill.title = `Registered with ${modeTitle} email: ${usedEmail}`;
     credPill.append(
       icon('mail'),
-      document.createTextNode(
-        isSecondary
-          ? (usedEmail ? `Secondary · ${usedEmail}` : 'Secondary email')
-          : (usedEmail ? `Primary · ${usedEmail}` : 'Primary email')
-      )
+      document.createTextNode(usedEmail ? `${modeTitle} · ${usedEmail}` : `${modeTitle} email`)
     );
     titleRow.append(credPill);
   }
@@ -2708,7 +3093,7 @@ function buildCollapsedAutomationCard(config) {
   if (activeTask) {
     const prefix = workspace.camoufox?.paused ? 'PAUSED' : workspace.camoufox?.status === 'starting' ? 'STARTING' : 'RUNNING';
     const routeLabel = workspace.camoufox?.activeRouteName ? ' · ' + workspace.camoufox.activeRouteName : '';
-    const credLabel = workspace.camoufox?.activeCredentialMode === 'secondary' ? ' · Secondary' : '';
+    const credLabel = formatActiveCredentialLabel(workspace.camoufox?.activeCredentialMode);
     titleRow.append(element('span', 'automation-active-pill', prefix + routeLabel + credLabel));
   }
 
@@ -2716,14 +3101,40 @@ function buildCollapsedAutomationCard(config) {
   if (fieldCount) {
     titleRow.append(element('span', 'automation-status-pill saved', `${fieldCount} HTML field${fieldCount === 1 ? '' : 's'}`));
   }
-  if (config.hasPassword || config.hasSecondaryPassword) {
-    const hasBothPasswords = Boolean(config.hasPassword && config.hasSecondaryPassword);
+  const savedPasswordEntries = [];
+  if (config.hasPassword) {
+    savedPasswordEntries.push({ mode: 'primary', label: 'Primary', email: config.primaryEmail || 'Primary account' });
+  }
+  const fbListForCopy = Array.isArray(config.fallbackEmails) ? config.fallbackEmails : [];
+  if (fbListForCopy.length > 0) {
+    fbListForCopy.forEach((fb, idx) => {
+      if (!fb?.hasPassword) return;
+      savedPasswordEntries.push({
+        mode: idx === 0 ? 'secondary' : `fallback:${idx}`,
+        label: idx === 0 ? 'Secondary' : `Email #${idx + 2}`,
+        email: fb.email || (idx === 0 ? 'Secondary account' : `Fallback Email #${idx + 2}`)
+      });
+    });
+  } else if (config.hasSecondaryPassword) {
+    savedPasswordEntries.push({ mode: 'secondary', label: 'Secondary', email: config.secondaryEmail || 'Secondary account' });
+  }
+  if (savedPasswordEntries.length > 0) {
+    const hasMultiplePasswords = savedPasswordEntries.length > 1;
     const passWrap = element('span', 'automation-copy-pass-wrap');
+
+    const formatCopyModeLabel = mode => {
+      if (mode === 'secondary') return 'Secondary';
+      if (typeof mode === 'string' && mode.startsWith('fallback:')) {
+        const idx = Number.parseInt(mode.slice('fallback:'.length), 10);
+        if (Number.isInteger(idx) && idx >= 0) return `Email #${idx + 2}`;
+      }
+      return 'Primary';
+    };
 
     const doCopyPassword = async mode => {
       try {
         const res = await api.automationCopyPassword(config.id, mode);
-        const modeLabel = res?.mode === 'secondary' ? 'Secondary' : 'Primary';
+        const modeLabel = formatCopyModeLabel(res?.mode);
         const suffix = res?.email ? ` (${res.email})` : '';
         notify(`Copied ${modeLabel} password${suffix}`);
       } catch (error) {
@@ -2736,42 +3147,30 @@ function buildCollapsedAutomationCard(config) {
     };
 
     let menuEl = null;
-    if (hasBothPasswords) {
+    if (hasMultiplePasswords) {
       menuEl = element('div', 'automation-copy-pass-menu');
-      const primaryOpt = element('button', 'automation-copy-pass-option');
-      primaryOpt.type = 'button';
-      primaryOpt.append(
-        icon('copy'),
-        element('span', 'automation-copy-pass-opt-title', 'Copy Primary'),
-        element('small', '', config.primaryEmail || 'Primary account')
-      );
-      primaryOpt.addEventListener('click', event => {
-        event.stopPropagation();
-        menuEl.classList.remove('is-open');
-        void doCopyPassword('primary');
-      });
-
-      const secondaryOpt = element('button', 'automation-copy-pass-option');
-      secondaryOpt.type = 'button';
-      secondaryOpt.append(
-        icon('copy'),
-        element('span', 'automation-copy-pass-opt-title', 'Copy Secondary'),
-        element('small', '', config.secondaryEmail || 'Secondary account')
-      );
-      secondaryOpt.addEventListener('click', event => {
-        event.stopPropagation();
-        menuEl.classList.remove('is-open');
-        void doCopyPassword('secondary');
-      });
-
-      menuEl.append(primaryOpt, secondaryOpt);
+      for (const optInfo of savedPasswordEntries) {
+        const optBtn = element('button', 'automation-copy-pass-option');
+        optBtn.type = 'button';
+        optBtn.append(
+          icon('copy'),
+          element('span', 'automation-copy-pass-opt-title', `Copy ${optInfo.label}`),
+          element('small', '', optInfo.email)
+        );
+        optBtn.addEventListener('click', event => {
+          event.stopPropagation();
+          menuEl.classList.remove('is-open');
+          void doCopyPassword(optInfo.mode);
+        });
+        menuEl.append(optBtn);
+      }
     }
 
     const copyBtn = element('button', 'automation-copy-pass-btn');
     copyBtn.type = 'button';
     if (usedCredMode) {
-      const targetMode = usedCredMode === 'secondary' ? 'secondary' : 'primary';
-      copyBtn.title = `Copy ${targetMode === 'secondary' ? 'Secondary' : 'Primary'} password used for registration`;
+      const targetMode = usedCredMode;
+      copyBtn.title = `Copy ${formatCopyModeLabel(targetMode)} password used for registration`;
       copyBtn.append(icon('copy'), document.createTextNode('Copy Password'));
       copyBtn.addEventListener('click', event => {
         event.stopPropagation();
@@ -2779,11 +3178,11 @@ function buildCollapsedAutomationCard(config) {
         void doCopyPassword(targetMode);
       });
       passWrap.append(copyBtn);
-      if (hasBothPasswords && menuEl) {
+      if (hasMultiplePasswords && menuEl) {
         const caretBtn = element('button', 'automation-copy-pass-caret');
         caretBtn.type = 'button';
-        caretBtn.title = 'Choose Primary or Secondary password to copy';
-        caretBtn.setAttribute('aria-label', 'Choose Primary or Secondary password');
+        caretBtn.title = 'Choose which account password to copy';
+        caretBtn.setAttribute('aria-label', 'Choose account password');
         caretBtn.append(icon('chevron-down'));
         caretBtn.addEventListener('click', event => {
           event.stopPropagation();
@@ -2793,8 +3192,8 @@ function buildCollapsedAutomationCard(config) {
         });
         passWrap.append(caretBtn, menuEl);
       }
-    } else if (hasBothPasswords && menuEl) {
-      copyBtn.title = 'Choose Primary or Secondary password to copy';
+    } else if (hasMultiplePasswords && menuEl) {
+      copyBtn.title = 'Choose which account password to copy';
       copyBtn.append(icon('copy'), document.createTextNode('Copy Password'), icon('chevron-down'));
       copyBtn.addEventListener('click', event => {
         event.stopPropagation();
@@ -2804,12 +3203,12 @@ function buildCollapsedAutomationCard(config) {
       });
       passWrap.append(copyBtn, menuEl);
     } else {
-      const singleMode = config.hasPassword ? 'primary' : 'secondary';
-      copyBtn.title = `Copy ${singleMode === 'secondary' ? 'Secondary' : 'Primary'} password`;
+      const single = savedPasswordEntries[0];
+      copyBtn.title = `Copy ${single.label} password`;
       copyBtn.append(icon('copy'), document.createTextNode('Copy Password'));
       copyBtn.addEventListener('click', event => {
         event.stopPropagation();
-        void doCopyPassword(singleMode);
+        void doCopyPassword(single.mode);
       });
       passWrap.append(copyBtn);
     }
@@ -2839,7 +3238,10 @@ function buildCollapsedAutomationCard(config) {
     meta.append(item);
   };
   addMeta('link', config.targetUrl);
-  addMeta('mail', config.secondaryEmail ? `${config.primaryEmail} (+1 fallback)` : config.primaryEmail);
+  const fbEmailCount = Array.isArray(config.fallbackEmails)
+    ? config.fallbackEmails.filter(fb => fb?.email).length
+    : (config.secondaryEmail ? 1 : 0);
+  addMeta('mail', fbEmailCount > 0 ? `${config.primaryEmail} (+${fbEmailCount} fallback${fbEmailCount === 1 ? '' : 's'})` : config.primaryEmail);
   addMeta('user', config.secondaryUsername ? `${config.username} (+1 fallback)` : config.username);
   addMeta('calendar', formatDobDisplay(config.dob));
   addMeta('world', [config.location, config.timezone].filter(Boolean).join(' · '));
@@ -3038,6 +3440,42 @@ function renderCamoufoxControls() {
   $('automation-camoufox-stop').hidden = !(running || busy);
 }
 
+const AUTOMATION_COUNTER_STATUSES = [
+  ['finished', 'Finished'],
+  ['waiting_for_verification', 'Waiting for verification'],
+  ['to_be_approved', 'To be approved'],
+  ['on_hold', 'On hold'],
+  ['rejected_account', 'Rejected account'],
+  ['blocked', 'Blocked']
+];
+
+function renderAutomationStatusCounter(saved) {
+  const host = $('automation-status-counter');
+  if (!host) return;
+  const counts = Object.create(null);
+  for (const cfg of saved) {
+    const st = cfg.status || 'not_started';
+    counts[st] = (counts[st] ?? 0) + 1;
+  }
+
+  const group = element('span', 'automation-counter-group');
+  AUTOMATION_COUNTER_STATUSES.forEach(([key, label], idx) => {
+    if (idx > 0) group.append(element('span', 'automation-counter-sep', '/'));
+    const count = counts[key] ?? 0;
+    const num = element('span', 'automation-counter-num', String(count));
+    num.dataset.status = key;
+    num.title = `${label}: ${count}`;
+    group.append(num);
+  });
+
+  const notStartedCount = counts.not_started ?? 0;
+  const ns = element('span', 'automation-counter-ns');
+  ns.title = `Not Started: ${notStartedCount}`;
+  ns.append(document.createTextNode('Not Started: '), element('strong', '', String(notStartedCount)));
+
+  host.replaceChildren(group, element('span', 'automation-counter-divider'), ns);
+}
+
 function renderAutomation(force = false) {
   const saved = workspace.automationConfigs ?? [];
   const parsedCount = saved.filter(c => (c.parsedHtml?.summary?.total ?? 0) > 0).length;
@@ -3046,6 +3484,7 @@ function renderAutomation(force = false) {
   $('count-auto-configs').textContent = String(saved.length);
   $('count-auto-parsed').textContent = String(parsedCount);
   $('count-auto-routes').textContent = String(routesCount);
+  renderAutomationStatusCounter(saved);
   renderCamoufoxControls();
 
   const draftPill = $('automation-draft-count');
@@ -3064,7 +3503,8 @@ function renderAutomation(force = false) {
     const priorityNames = (item.connectionPriority ?? []).map(p => resolvePriorityEntry(p).name).join(' ');
     const seqText = item.sequenceNumber ? `#${item.sequenceNumber} ${item.sequenceNumber}` : '';
     const statusLabel = AUTOMATION_STATUS_LABELS[item.status] ?? '';
-    return [item.name, item.primaryEmail, item.secondaryEmail, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, priorityNames, seqText, statusLabel]
+    const fallbackText = (item.fallbackEmails ?? []).map(fb => [fb.email, fb.username].filter(Boolean).join(' ')).join(' ');
+    return [item.name, item.primaryEmail, item.secondaryEmail, fallbackText, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, priorityNames, seqText, statusLabel]
       .some(value => value?.toLowerCase().includes(query));
   };
 
@@ -3278,9 +3718,7 @@ function openAccountImportDialog() {
   $('account-import-text').focus();
 }
 
-for (const id of ['import-automation-accounts', 'automation-toolbar-import']) {
-  $(id).addEventListener('click', () => openAccountImportDialog());
-}
+$('automation-toolbar-import').addEventListener('click', () => openAccountImportDialog());
 for (const id of ['account-import-dismiss', 'account-import-cancel']) {
   $(id).addEventListener('click', () => $('account-import').close());
 }
@@ -3315,6 +3753,178 @@ $('account-import-form').addEventListener('submit', async event => {
   } finally {
     saveBtn.disabled = false;
     saveBtn.replaceChildren(icon('plus'), document.createTextNode(' Import accounts'));
+  }
+});
+
+// --- Bulk Replace Emails Dialog ---
+let replaceEmailsStatuses = new Set(['not_started']);
+let replaceEmailsFallbacks = [];
+
+function getMatchedConfigsForReplace() {
+  const saved = workspace.automationConfigs ?? [];
+  return saved.filter(c => replaceEmailsStatuses.has(c.status || 'not_started'));
+}
+
+function updateReplaceEmailsUI() {
+  const saved = workspace.automationConfigs ?? [];
+  const countsByStatus = Object.create(null);
+  for (const [key] of AUTOMATION_STATUS_OPTIONS) countsByStatus[key] = 0;
+  for (const cfg of saved) {
+    const st = cfg.status || 'not_started';
+    countsByStatus[st] = (countsByStatus[st] ?? 0) + 1;
+  }
+
+  const statusHost = $('replace-emails-statuses');
+  const chips = AUTOMATION_STATUS_OPTIONS.map(([val, lbl]) => {
+    const checked = replaceEmailsStatuses.has(val);
+    const chip = element('label', 'replace-status-chip' + (checked ? ' is-checked' : ''));
+    chip.dataset.status = val;
+    const box = element('input');
+    box.type = 'checkbox';
+    box.checked = checked;
+    box.addEventListener('change', () => {
+      if (box.checked) replaceEmailsStatuses.add(val);
+      else replaceEmailsStatuses.delete(val);
+      updateReplaceEmailsUI();
+    });
+    chip.append(box, document.createTextNode(lbl), element('span', 'replace-status-count', String(countsByStatus[val] ?? 0)));
+    return chip;
+  });
+  statusHost.replaceChildren(...chips);
+
+  const matched = getMatchedConfigsForReplace();
+  const selectedLabels = AUTOMATION_STATUS_OPTIONS
+    .filter(([val]) => replaceEmailsStatuses.has(val))
+    .map(([, lbl]) => lbl);
+  $('replace-emails-match-summary').textContent = !selectedLabels.length
+    ? 'Select at least one status above.'
+    : matched.length
+      ? `Will update ${matched.length} of ${saved.length} config${saved.length === 1 ? '' : 's'} (${selectedLabels.join(', ')}).`
+      : `0 configs match the selected status${selectedLabels.length === 1 ? '' : 'es'} (${selectedLabels.join(', ')}).`;
+
+  const primaryEnabled = $('replace-emails-primary-enabled').checked;
+  $('replace-emails-primary-fields').hidden = !primaryEnabled;
+  const fallbacksEnabled = $('replace-emails-fallbacks-enabled').checked;
+  $('replace-emails-fallback-wrap').hidden = !fallbacksEnabled;
+  $('replace-emails-add-fallback').disabled = !fallbacksEnabled || replaceEmailsFallbacks.length >= AUTOMATION_MAX_FALLBACK_EMAILS;
+
+  const hasAnyFilledFallback = replaceEmailsFallbacks.some(fb => Boolean((fb.email || '').trim()));
+  $('replace-emails-clear-wrap').hidden = !fallbacksEnabled || hasAnyFilledFallback;
+  if (hasAnyFilledFallback) $('replace-emails-clear-fallbacks').checked = false;
+
+  const hasPrimaryInput = primaryEnabled && Boolean(
+    $('replace-emails-primary-email').value.trim() || $('replace-emails-primary-password').value
+  );
+  const hasFallbackInput = fallbacksEnabled && (hasAnyFilledFallback || $('replace-emails-clear-fallbacks').checked);
+  const canSubmit = matched.length > 0 && (hasPrimaryInput || hasFallbackInput);
+
+  const saveBtn = $('replace-emails-save');
+  saveBtn.disabled = !canSubmit;
+  saveBtn.replaceChildren(
+    icon('check'),
+    document.createTextNode(matched.length ? ` Replace emails (${matched.length})` : ' Replace emails')
+  );
+}
+
+function renderReplaceEmailsFallbacks() {
+  renderFallbackEmailsList($('replace-emails-fallback-list'), replaceEmailsFallbacks, {
+    showUsername: false,
+    allowClearSavedPassword: false,
+    emptyMessage: 'No fallback emails configured. Click "+ Add email" to add Email #2, #3, #4, …',
+    onChange: () => updateReplaceEmailsUI()
+  });
+  updateReplaceEmailsUI();
+}
+
+function openReplaceEmailsDialog() {
+  $('replace-emails-form').reset();
+  replaceEmailsStatuses = new Set(['not_started']);
+  replaceEmailsFallbacks = [createEmptyFallbackEmail('direct')];
+  $('replace-emails-primary-enabled').checked = true;
+  $('replace-emails-fallbacks-enabled').checked = true;
+  $('replace-emails-clear-fallbacks').checked = false;
+  $('replace-emails-primary-password').type = 'password';
+  $('replace-emails-primary-pass-toggle').firstElementChild.className = 'ti ti-eye';
+  $('replace-emails-error').hidden = true;
+  renderReplaceEmailsFallbacks();
+  $('replace-emails-dialog').showModal();
+  $('replace-emails-primary-email').focus();
+}
+
+$('automation-toolbar-replace-emails').addEventListener('click', () => openReplaceEmailsDialog());
+for (const id of ['replace-emails-dismiss', 'replace-emails-cancel']) {
+  $(id).addEventListener('click', () => $('replace-emails-dialog').close());
+}
+$('replace-emails-only-not-started').addEventListener('click', () => {
+  replaceEmailsStatuses = new Set(['not_started']);
+  updateReplaceEmailsUI();
+});
+$('replace-emails-select-all').addEventListener('click', () => {
+  replaceEmailsStatuses = new Set(AUTOMATION_STATUS_OPTIONS.map(([val]) => val));
+  updateReplaceEmailsUI();
+});
+$('replace-emails-select-none').addEventListener('click', () => {
+  replaceEmailsStatuses = new Set();
+  updateReplaceEmailsUI();
+});
+$('replace-emails-primary-enabled').addEventListener('change', () => updateReplaceEmailsUI());
+$('replace-emails-fallbacks-enabled').addEventListener('change', () => updateReplaceEmailsUI());
+$('replace-emails-clear-fallbacks').addEventListener('change', () => updateReplaceEmailsUI());
+$('replace-emails-primary-email').addEventListener('input', () => updateReplaceEmailsUI());
+$('replace-emails-primary-password').addEventListener('input', () => updateReplaceEmailsUI());
+$('replace-emails-primary-pass-toggle').addEventListener('click', () => {
+  const input = $('replace-emails-primary-password');
+  const btn = $('replace-emails-primary-pass-toggle');
+  const reveal = input.type === 'password';
+  input.type = reveal ? 'text' : 'password';
+  btn.firstElementChild.className = reveal ? 'ti ti-eye-off' : 'ti ti-eye';
+  btn.title = reveal ? 'Hide password' : 'Show password';
+  btn.setAttribute('aria-label', btn.title);
+});
+$('replace-emails-add-fallback').addEventListener('click', () => {
+  if (replaceEmailsFallbacks.length >= AUTOMATION_MAX_FALLBACK_EMAILS) return;
+  replaceEmailsFallbacks.push(createEmptyFallbackEmail('direct'));
+  renderReplaceEmailsFallbacks();
+});
+$('replace-emails-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const saveBtn = $('replace-emails-save');
+  if (saveBtn.disabled) return;
+  const errEl = $('replace-emails-error');
+  errEl.hidden = true;
+  saveBtn.disabled = true;
+  saveBtn.replaceChildren(icon('sparkles'), document.createTextNode(' Replacing…'));
+  try {
+    const report = await api.automationReplaceEmails({
+      statuses: [...replaceEmailsStatuses],
+      replacePrimary: $('replace-emails-primary-enabled').checked,
+      primaryEmail: $('replace-emails-primary-email').value,
+      primaryPassword: $('replace-emails-primary-password').value,
+      replaceFallbacks: $('replace-emails-fallbacks-enabled').checked,
+      clearFallbacks: $('replace-emails-clear-fallbacks').checked,
+      fallbackEmails: replaceEmailsFallbacks.map(fb => ({
+        email: fb.email,
+        password: fb.password,
+        routeMode: fb.routeMode || 'direct',
+        connectionPriority: fb.routeMode === 'custom' ? (fb.connectionPriority ?? []) : []
+      }))
+    });
+    // Drop open edit clones for updated configs so reloaded emails display immediately
+    for (const cfg of workspace.automationConfigs ?? []) {
+      if (replaceEmailsStatuses.has(cfg.status || 'not_started')) {
+        automationEdits.delete(cfg.id);
+      }
+    }
+    await refresh();
+    renderAutomation(true);
+    $('replace-emails-dialog').close();
+    notify(`Replaced emails on ${report.updatedCount} config${report.updatedCount === 1 ? '' : 's'}`);
+  } catch (error) {
+    errEl.textContent = error.message;
+    errEl.hidden = false;
+    notify(error.message, true);
+  } finally {
+    updateReplaceEmailsUI();
   }
 });
 $('automation-search').addEventListener('input', () => renderAutomation(true));

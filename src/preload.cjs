@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld('desk', {
   automationParseHtml: rawHtml => invoke('automation:parse-html', rawHtml),
   automationPreviewImport: text => invoke('automation:preview-import', {text}),
   automationImportAccounts: options => invoke('automation:import-accounts', options),
+  automationReplaceEmails: options => invoke('automation:replace-emails', options),
   automationFetchSource: url => invoke('automation:fetch-source', {url}),
   automationStartCamoufox: () => invoke('automation:start-camoufox'),
   automationStopCamoufox: () => invoke('automation:stop-camoufox'),

@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const { randomUUID } = crypto;
 const { validateProfile } = require('./core.cjs');
-const { validateAutomationConfig, validateStatus, parseRegistrationHtml } = require('./automation.cjs');
+const { validateAutomationConfig, validateStatus, parseRegistrationHtml, normalizeStoredFallbackEmails } = require('./automation.cjs');
 const { validateAiSettings } = require('./ai-filler.cjs');
 
 const BACKUP_FORMAT = 'profile-desk-workspace-backup';
@@ -68,11 +68,21 @@ async function exportWorkspace({ store, automationStore, sshStore, aiStore, pass
   const rawConfigs = await automationStore.read();
   const automationConfigs = [];
   for (const row of rawConfigs) {
-    const { secret, secondarySecret, ...rest } = row;
+    const { secret, secondarySecret, fallbackEmails: _rawFb, ...rest } = row;
+    const storedFallbacks = normalizeStoredFallbackEmails(row);
+    const fallbackEmails = [];
+    for (const fb of storedFallbacks) {
+      const { secret: fbSecret, ...fbRest } = fb;
+      fallbackEmails.push({
+        ...fbRest,
+        password: await decryptOpt(automationStore.crypto, fbSecret)
+      });
+    }
     automationConfigs.push({
       ...rest,
+      fallbackEmails,
       password: await decryptOpt(automationStore.crypto, secret),
-      secondaryPassword: await decryptOpt(automationStore.crypto, secondarySecret)
+      secondaryPassword: fallbackEmails[0]?.password ?? (await decryptOpt(automationStore.crypto, secondarySecret))
     });
   }
 
@@ -220,11 +230,51 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
     for (const item of incomingConfigs) {
       if (!item || typeof item !== 'object') continue;
       const validated = validateAutomationConfig(item, liveProfiles);
-      const { password, clearPassword: _cp, secondaryPassword, clearSecondaryPassword: _csp, ...cleanData } = validated;
+      const {
+        password,
+        clearPassword: _cp,
+        secondaryPassword,
+        clearSecondaryPassword: _csp,
+        hasExplicitFallbackEmails,
+        fallbackEmails,
+        ...cleanData
+      } = validated;
+      let storedFallbacks;
+      if (hasExplicitFallbackEmails) {
+        storedFallbacks = [];
+        for (const fb of fallbackEmails) {
+          const fbSecret = await encryptOpt(automationStore.crypto, fb.password);
+          if (!fb.email && !fb.username && !fbSecret) continue;
+          storedFallbacks.push({
+            id: fb.id,
+            email: fb.email,
+            username: fb.username,
+            routeMode: fb.routeMode,
+            connectionPriority: fb.connectionPriority,
+            secret: fbSecret
+          });
+        }
+      } else {
+        const legacySecSecret = await encryptOpt(automationStore.crypto, secondaryPassword);
+        storedFallbacks = (cleanData.secondaryEmail || cleanData.secondaryUsername || legacySecSecret)
+          ? [{
+              id: randomUUID(),
+              email: cleanData.secondaryEmail,
+              username: cleanData.secondaryUsername,
+              routeMode: 'direct',
+              connectionPriority: [],
+              secret: legacySecSecret
+            }]
+          : [];
+      }
+      const firstFallback = storedFallbacks[0] ?? null;
       const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID();
       const now = new Date().toISOString();
       const record = {
         ...cleanData,
+        secondaryEmail: firstFallback?.email || '',
+        secondaryUsername: firstFallback?.username || '',
+        fallbackEmails: storedFallbacks,
         parsedHtml: parseRegistrationHtml(cleanData.rawHtml || ''),
         status: validateStatus(item.status, 'not_started'),
         lastResult: item.lastResult && typeof item.lastResult === 'object' ? { ...item.lastResult } : null,
@@ -232,7 +282,7 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
         createdAt: typeof item.createdAt === 'string' ? item.createdAt : now,
         updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : now,
         secret: await encryptOpt(automationStore.crypto, password),
-        secondarySecret: await encryptOpt(automationStore.crypto, secondaryPassword)
+        secondarySecret: firstFallback?.secret
       };
       if (indexById.has(id)) {
         nextRows[indexById.get(id)] = record;

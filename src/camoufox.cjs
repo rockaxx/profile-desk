@@ -117,14 +117,102 @@ async function prepareMacCamoucat(mod, { platform = process.platform, run = exec
   return { prepared: true, signedBundles };
 }
 
-function hasSecondaryCredentials(config) {
-  if (!config || typeof config !== 'object') return false;
-  return Boolean(
+function getFallbackCredentialsList(config) {
+  if (!config || typeof config !== 'object') return [];
+  if (Array.isArray(config.fallbackEmails) && config.fallbackEmails.length > 0) {
+    return config.fallbackEmails
+      .filter(item => item && typeof item === 'object')
+      .filter(item => Boolean(
+        (typeof item.email === 'string' && item.email.trim()) ||
+        (typeof item.username === 'string' && item.username.trim()) ||
+        item.hasPassword ||
+        (typeof item.password === 'string' && item.password.length > 0)
+      ))
+      .map(item => ({
+        email: typeof item.email === 'string' ? item.email.trim() : '',
+        username: typeof item.username === 'string' ? item.username.trim() : '',
+        routeMode: ['direct', 'all', 'custom'].includes(item.routeMode) ? item.routeMode : 'direct',
+        connectionPriority: Array.isArray(item.connectionPriority) ? item.connectionPriority : []
+      }));
+  }
+  if (
     (typeof config.secondaryEmail === 'string' && config.secondaryEmail.trim()) ||
     (typeof config.secondaryUsername === 'string' && config.secondaryUsername.trim()) ||
     config.hasSecondaryPassword ||
     (typeof config.secondaryPassword === 'string' && config.secondaryPassword.length > 0)
-  );
+  ) {
+    return [{
+      email: typeof config.secondaryEmail === 'string' ? config.secondaryEmail.trim() : '',
+      username: typeof config.secondaryUsername === 'string' ? config.secondaryUsername.trim() : '',
+      routeMode: 'direct',
+      connectionPriority: []
+    }];
+  }
+  return [];
+}
+
+function credentialModeToFallbackIndex(credentialMode) {
+  if (credentialMode === 'secondary') return 0;
+  if (typeof credentialMode === 'string' && credentialMode.startsWith('fallback:')) {
+    const idx = Number.parseInt(credentialMode.slice('fallback:'.length), 10);
+    if (Number.isInteger(idx) && idx >= 0) return idx;
+  }
+  return -1;
+}
+
+function fallbackIndexToCredentialMode(index) {
+  if (index < 0) return 'primary';
+  if (index === 0) return 'secondary';
+  return `fallback:${index}`;
+}
+
+function normalizeCredentialMode(mode) {
+  if (mode === 'secondary') return 'secondary';
+  const idx = credentialModeToFallbackIndex(mode);
+  if (idx >= 0) return fallbackIndexToCredentialMode(idx);
+  return 'primary';
+}
+
+function formatCredentialTag(credentialMode) {
+  const idx = credentialModeToFallbackIndex(credentialMode);
+  if (idx < 0) return '';
+  if (idx === 0) return ' [Secondary]';
+  return ` [Email #${idx + 2}]`;
+}
+
+function formatCredentialLabel(credentialMode) {
+  const idx = credentialModeToFallbackIndex(credentialMode);
+  if (idx < 0) return 'Primary';
+  if (idx === 0) return 'Secondary';
+  return `Email #${idx + 2}`;
+}
+
+function getRoutesSpecForCredentialMode(config, credentialMode) {
+  const idx = credentialModeToFallbackIndex(credentialMode);
+  if (idx < 0) {
+    return {
+      directOnly: false,
+      priorityOverride: null,
+      routeList: Array.isArray(config?.connectionPriority) ? config.connectionPriority : []
+    };
+  }
+  const fallbacks = getFallbackCredentialsList(config);
+  const fb = fallbacks[idx];
+  if (!fb) {
+    return { directOnly: true, priorityOverride: null, routeList: [] };
+  }
+  if (fb.routeMode === 'all') {
+    const primaryRoutes = Array.isArray(config?.connectionPriority) ? config.connectionPriority : [];
+    return { directOnly: false, priorityOverride: null, routeList: primaryRoutes };
+  }
+  if (fb.routeMode === 'custom' && Array.isArray(fb.connectionPriority) && fb.connectionPriority.length > 0) {
+    return { directOnly: false, priorityOverride: fb.connectionPriority, routeList: fb.connectionPriority };
+  }
+  return { directOnly: true, priorityOverride: null, routeList: [] };
+}
+
+function hasSecondaryCredentials(config) {
+  return getFallbackCredentialsList(config).length > 0;
 }
 
 function buildCamoufoxProxy(profile) {
@@ -175,8 +263,10 @@ async function resolveDirectIpInfo(deps) {
   }
 }
 
-async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, directOnly = false } = {}) {
-  const priority = Array.isArray(config?.connectionPriority) ? config.connectionPriority : [];
+async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, directOnly = false, priorityOverride = null } = {}) {
+  const priority = Array.isArray(priorityOverride)
+    ? priorityOverride
+    : (Array.isArray(config?.connectionPriority) ? config.connectionPriority : []);
 
   if (directOnly) {
     for (let i = 0; i < priority.length; i++) {
@@ -415,7 +505,7 @@ class CamoufoxManager {
     this.awaitingEmailCode = true;
     this.waitingForManualSubmit = true;
     this.phase = 'waiting_manual';
-    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(this.activeCredentialMode);
     const detail = reason ? `${reason} — ` : '';
     this.setState({
       status: 'running',
@@ -488,7 +578,7 @@ class CamoufoxManager {
     if (this.classifyPage) {
       const { token, signal } = this.beginAction('evaluate');
       this.filling = true;
-      const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+      const credTag = formatCredentialTag(this.activeCredentialMode);
       let shouldAutofillNextStep = false;
       try {
         this.setState({
@@ -551,7 +641,7 @@ class CamoufoxManager {
     const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
     const label = `#${seq} · ${config.name || config.targetUrl}`;
     const routeTag = this.activeRouteTag;
-    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(this.activeCredentialMode);
 
     this.stopOtpWatcher();
     this.paused = false;
@@ -616,24 +706,31 @@ class CamoufoxManager {
   }
 
   getNextBlockedFallback(config, currentRouteIndex, currentCredentialMode) {
-    const priority = Array.isArray(config?.connectionPriority) ? config.connectionPriority : [];
-    if (currentCredentialMode !== 'secondary') {
+    const currentMode = normalizeCredentialMode(currentCredentialMode);
+    const currentSpec = getRoutesSpecForCredentialMode(config, currentMode);
+    if (!currentSpec.directOnly) {
       const nextStartIndex = Math.max(0, Number.isInteger(currentRouteIndex) ? currentRouteIndex + 1 : 1);
-      if (priority.length > 0 && nextStartIndex < priority.length) {
+      if (currentSpec.routeList.length > 0 && nextStartIndex < currentSpec.routeList.length) {
         return {
           startIndex: nextStartIndex,
           directOnly: false,
-          credentialMode: 'primary'
+          priorityOverride: currentSpec.priorityOverride,
+          credentialMode: currentMode
         };
       }
-      if (hasSecondaryCredentials(config)) {
-        return {
-          startIndex: 0,
-          directOnly: true,
-          credentialMode: 'secondary'
-        };
-      }
-      return null;
+    }
+
+    const fallbacks = getFallbackCredentialsList(config);
+    const nextFallbackIdx = credentialModeToFallbackIndex(currentMode) + 1;
+    if (nextFallbackIdx < fallbacks.length) {
+      const nextMode = fallbackIndexToCredentialMode(nextFallbackIdx);
+      const nextSpec = getRoutesSpecForCredentialMode(config, nextMode);
+      return {
+        startIndex: 0,
+        directOnly: nextSpec.directOnly,
+        priorityOverride: nextSpec.priorityOverride,
+        credentialMode: nextMode
+      };
     }
     return null;
   }
@@ -642,7 +739,7 @@ class CamoufoxManager {
     const base = String(lastOutcome?.reason || '').trim() || 'Registration blocked on all routes.';
     if (this.blockedAttempts.length <= 1 && !extraNote) return base;
     const tried = this.blockedAttempts
-      .map(a => a.credentialMode === 'secondary' ? `${a.routeTag} [Secondary]` : a.routeTag)
+      .map(a => `${a.routeTag}${formatCredentialTag(a.credentialMode)}`)
       .join(' → ');
     const parts = [base];
     if (tried) parts.push(`Tried: ${tried}`);
@@ -719,9 +816,13 @@ class CamoufoxManager {
         // duplicate classify calls from the dying browser can NEVER double-rotate or clobber Direct!
         this.rotating = true;
         this.abortActiveAction();
-        const rotationMsg = nextFallback.credentialMode === 'secondary'
-          ? `${label} blocked on ${routeTag} — all routes blocked, retrying on Direct with secondary credentials…`
-          : `${label} blocked on ${routeTag} — rotating to next route (#${nextFallback.startIndex + 1})…`;
+        const switchingCreds = nextFallback.credentialMode !== credMode;
+        const nextCredLabel = formatCredentialLabel(nextFallback.credentialMode);
+        const rotationMsg = switchingCreds
+          ? (nextFallback.directOnly
+              ? `${label} blocked on ${routeTag} — switching to ${nextCredLabel} credentials on Direct…`
+              : `${label} blocked on ${routeTag} — switching to ${nextCredLabel} credentials (route #${nextFallback.startIndex + 1})…`)
+          : `${label} blocked on ${routeTag} — rotating to next route (#${nextFallback.startIndex + 1})${formatCredentialTag(nextFallback.credentialMode)}…`;
         this.setState({
           status: 'starting',
           message: rotationMsg
@@ -753,7 +854,7 @@ class CamoufoxManager {
     if (outcome.status === 'challenge_pending') {
       this.waitingForManualSubmit = true;
       this.phase = 'waiting_manual';
-      const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+      const credTag = formatCredentialTag(this.activeCredentialMode);
       this.setState({
         status: 'running',
         paused: false,
@@ -772,10 +873,14 @@ class CamoufoxManager {
     const successStatuses = ['finished', 'waiting_for_verification', 'to_be_approved'];
     if (successStatuses.includes(outcome.status)) {
       const statusTitle = outcome.status.toUpperCase().replace(/_/g, ' ');
-      const isSecondary = this.activeCredentialMode === 'secondary';
-      const usedEmail = isSecondary ? (config.secondaryEmail || config.primaryEmail || '') : (config.primaryEmail || '');
-      const usedUsername = isSecondary ? (config.secondaryUsername || config.username || '') : (config.username || '');
-      const suffix = isSecondary ? ' (Direct · Secondary credentials)' : '';
+      const fallbackIdx = credentialModeToFallbackIndex(this.activeCredentialMode);
+      const activeFallback = fallbackIdx >= 0 ? getFallbackCredentialsList(config)[fallbackIdx] : null;
+      const usedEmail = activeFallback?.email || config.primaryEmail || '';
+      const usedUsername = activeFallback?.username
+        || (fallbackIdx >= 0 ? (config.secondaryUsername || config.username || '') : (config.username || ''));
+      const suffix = this.activeCredentialMode !== 'primary'
+        ? ` (${routeTag} · ${formatCredentialLabel(this.activeCredentialMode)} credentials)`
+        : '';
       const reason = outcome.reason || '';
       this.setState({
         status: 'running',
@@ -798,7 +903,7 @@ class CamoufoxManager {
     }
 
     if (outcome.reason) {
-      const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+      const credTag = formatCredentialTag(this.activeCredentialMode);
       this.setState({
         status: 'running',
         message: `Running ${label} via ${routeTag}${credTag} — Needs attention: ${outcome.reason}`
@@ -814,7 +919,7 @@ class CamoufoxManager {
 
     const { token, signal } = this.beginAction('fill');
     this.filling = true;
-    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(this.activeCredentialMode);
     const MAX_AUTO_RETRIES = 2;
 
     try {
@@ -1093,7 +1198,7 @@ class CamoufoxManager {
     }
     const { token, signal } = this.beginAction('submit');
     this.filling = true;
-    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(this.activeCredentialMode);
 
     try {
       this.autoSubmitAttempted = true;
@@ -1185,7 +1290,7 @@ class CamoufoxManager {
     const config = this.activeConfig;
     const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
     const label = `#${seq} · ${config.name || config.targetUrl}`;
-    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(this.activeCredentialMode);
     const checkpoint = (this.phase && !['idle', 'paused'].includes(this.phase))
       ? this.phase
       : (this.waitingForManualSubmit ? 'waiting_manual' : 'fill');
@@ -1284,7 +1389,7 @@ class CamoufoxManager {
     const seq = config.sequenceNumber ?? this.state.activeSequenceNumber ?? 1;
     const label = `#${seq} · ${config.name || config.targetUrl}`;
     const routeTag = this.activeRouteTag;
-    const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(this.activeCredentialMode);
 
     this.paused = false;
     this.pausedPhase = '';
@@ -1363,9 +1468,10 @@ class CamoufoxManager {
     const label = `#${seq} · ${config.name || config.targetUrl}`;
     const startIndex = attempt?.startIndex ?? 0;
     const directOnly = Boolean(attempt?.directOnly);
-    const credentialMode = attempt?.credentialMode === 'secondary' ? 'secondary' : 'primary';
+    const priorityOverride = Array.isArray(attempt?.priorityOverride) ? attempt.priorityOverride : null;
+    const credentialMode = normalizeCredentialMode(attempt?.credentialMode);
     const isRotation = Boolean(attempt?.isRotation);
-    const credTag = credentialMode === 'secondary' ? ' [Secondary]' : '';
+    const credTag = formatCredentialTag(credentialMode);
 
     let route = null;
     try {
@@ -1387,8 +1493,10 @@ class CamoufoxManager {
         activeRouteIp: '',
         activeCredentialMode: credentialMode,
         activeRouteIndex: startIndex,
-        message: credentialMode === 'secondary'
-          ? `Switching ${label} to Direct with secondary credentials…`
+        message: credentialMode !== 'primary'
+          ? (directOnly
+              ? `Switching ${label} to Direct with ${formatCredentialLabel(credentialMode)} credentials…`
+              : `Switching ${label} to route #${startIndex + 1} with ${formatCredentialLabel(credentialMode)} credentials…`)
           : isRotation
             ? `Rotating ${label} to connection route #${startIndex + 1}…`
             : `Selecting connection route for ${label}…`
@@ -1400,17 +1508,26 @@ class CamoufoxManager {
             status: 'starting',
             message: `${label}: ${note}`
           });
-        }, { startIndex, directOnly });
+        }, { startIndex, directOnly, priorityOverride });
       } catch (routeError) {
         if (isRotation) {
-          if (credentialMode !== 'secondary' && hasSecondaryCredentials(config)) {
+          const fallbacks = getFallbackCredentialsList(config);
+          const nextFallbackIdx = credentialModeToFallbackIndex(credentialMode) + 1;
+          if (nextFallbackIdx < fallbacks.length) {
+            const nextMode = fallbackIndexToCredentialMode(nextFallbackIdx);
+            const nextSpec = getRoutesSpecForCredentialMode(config, nextMode);
             this.blockedAttempts.push({
               routeTag: `Remaining routes (#${startIndex + 1}+)`,
-              credentialMode: 'primary',
+              credentialMode,
               reason: routeError.message
             });
             return {
-              nextFallback: { startIndex: 0, directOnly: true, credentialMode: 'secondary' },
+              nextFallback: {
+                startIndex: 0,
+                directOnly: nextSpec.directOnly,
+                priorityOverride: nextSpec.priorityOverride,
+                credentialMode: nextMode
+              },
               lastBlockedOutcome: attempt?.lastBlockedOutcome ?? { status: 'blocked', reason: routeError.message }
             };
           }
@@ -1869,7 +1986,7 @@ class CamoufoxManager {
               scheme: this.state.activeRouteScheme || 'direct',
               ip: this.state.activeRouteIp || ''
             });
-            const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+            const credTag = formatCredentialTag(this.activeCredentialMode);
             this.setState({
               activeSequenceNumber: seq,
               activeConfigName: current.name || '',

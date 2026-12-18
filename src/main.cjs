@@ -798,26 +798,50 @@ if (!app.requestSingleInstanceLock()) {
       const usedCredMode = full.lastResult?.credentialMode
         || (/secondary credentials/i.test(full.lastResult?.reason || '') ? 'secondary' : (full.lastResult ? 'primary' : ''));
 
+      const fallbacks = Array.isArray(full.fallbackEmails) ? full.fallbackEmails : [];
+      const parseFbIdx = m => {
+        if (m === 'secondary') return 0;
+        if (typeof m === 'string' && m.startsWith('fallback:')) {
+          const n = Number.parseInt(m.slice('fallback:'.length), 10);
+          return Number.isInteger(n) && n >= 0 ? n : -1;
+        }
+        return -1;
+      };
+
       let mode = requested;
       if (mode === 'auto') {
-        mode = usedCredMode === 'secondary' ? 'secondary' : 'primary';
+        mode = usedCredMode || 'primary';
       }
       let secret = '';
-      if (mode === 'secondary') {
-        secret = full.secondaryPassword || full.password || '';
-        if (!full.secondaryPassword && full.password) mode = 'primary';
+      let email = full.primaryEmail || '';
+      const fbIdx = parseFbIdx(mode);
+      if (fbIdx >= 0) {
+        const fb = fallbacks[fbIdx];
+        const fbPass = fb?.password || (fbIdx === 0 ? full.secondaryPassword : '') || '';
+        secret = fbPass || full.password || '';
+        email = fb?.email || (fbIdx === 0 ? full.secondaryEmail : '') || full.primaryEmail || '';
+        if (!fbPass && full.password) {
+          mode = 'primary';
+          email = full.primaryEmail || '';
+        }
       } else {
         mode = 'primary';
-        secret = full.password || full.secondaryPassword || '';
-        if (!full.password && full.secondaryPassword) mode = 'secondary';
+        secret = full.password || full.secondaryPassword || fallbacks.find(f => f?.password)?.password || '';
+        if (!full.password) {
+          const firstWithPassIdx = fallbacks.findIndex(f => Boolean(f?.password));
+          if (firstWithPassIdx >= 0) {
+            mode = firstWithPassIdx === 0 ? 'secondary' : `fallback:${firstWithPassIdx}`;
+            email = fallbacks[firstWithPassIdx].email || full.primaryEmail || '';
+          } else if (full.secondaryPassword) {
+            mode = 'secondary';
+            email = full.secondaryEmail || full.primaryEmail || '';
+          }
+        }
       }
       if (!secret) {
-        throw Error(requested === 'secondary' ? 'No secondary password saved for this config.' : 'No password saved for this config.');
+        throw Error(fbIdx >= 0 ? 'No fallback password saved for this config.' : 'No password saved for this config.');
       }
       clipboard.writeText(secret);
-      const email = mode === 'secondary'
-        ? (full.secondaryEmail || full.primaryEmail || '')
-        : (full.primaryEmail || '');
       return { ok: true, mode, email };
     });
     register('automation:remove', async id => {
@@ -841,6 +865,14 @@ if (!app.requestSingleInstanceLock()) {
       const skipDuplicates = input?.skipDuplicates !== false;
       const fetchSource = input?.fetchSource === true;
       const report = await automationStore.importBulk(text, await store.list(), { skipDuplicates, fetchSource });
+      broadcast();
+      if (camoufox.isActive()) {
+        await camoufox.syncSequence(await automationStore.list());
+      }
+      return report;
+    });
+    register('automation:replace-emails', async input => {
+      const report = await automationStore.bulkReplaceEmails(input || {}, await store.list());
       broadcast();
       if (camoufox.isActive()) {
         await camoufox.syncSequence(await automationStore.list());

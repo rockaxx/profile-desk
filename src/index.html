@@ -37,7 +37,6 @@
           <button type="button" class="btn new-button" id="import-proxies"><i class="ti ti-list-details" aria-hidden="true"></i> Import proxies</button>
           <button type="button" class="btn btn-primary new-button" id="new-profile"><i class="ti ti-plus" aria-hidden="true"></i> New profile</button>
           <button type="button" class="btn new-button automation-start-button" id="automation-start" hidden><i class="ti ti-player-play" aria-hidden="true"></i> START</button>
-          <button type="button" class="btn new-button" id="import-automation-accounts" hidden><i class="ti ti-list-details" aria-hidden="true"></i> Import accounts</button>
           <button type="button" class="btn btn-primary new-button" id="add-automation-config" hidden><i class="ti ti-plus" aria-hidden="true"></i> Add config</button>
         </div>
       </div>
@@ -89,7 +88,9 @@
             <span class="automation-draft-pill" id="automation-draft-count" hidden></span>
           </div>
           <div class="automation-toolbar-controls">
+            <div class="automation-status-counter" id="automation-status-counter" aria-label="Config status counts"></div>
             <label class="search"><i class="ti ti-search" aria-hidden="true"></i><input type="search" placeholder="Search configs" id="automation-search" aria-label="Search automation configs"></label>
+            <button type="button" class="btn btn-sm" id="automation-toolbar-replace-emails"><i class="ti ti-mail-forward" aria-hidden="true"></i> Replace emails</button>
             <button type="button" class="btn btn-sm" id="automation-toolbar-import"><i class="ti ti-list-details" aria-hidden="true"></i> Import accounts</button>
             <button type="button" class="btn btn-sm btn-primary" id="automation-toolbar-add"><i class="ti ti-plus" aria-hidden="true"></i> Add config</button>
           </div>
@@ -390,7 +391,7 @@
           <label class="form-check"><input class="form-check-input" type="checkbox" id="account-import-duplicates" checked><span class="form-check-label">Skip duplicates</span></label>
         </div>
         <label class="form-label" for="account-import-text">Accounts list</label>
-        <textarea class="form-control import-text" id="account-import-text" rows="7" maxlength="1000000" spellcheck="false" autocomplete="off" placeholder="| 44 | Forum Name | `example.com` | notes | primary@mail.com:pass username: user1 secondary@mail.com:pass2 secusername: user2"></textarea>
+        <textarea class="form-control import-text" id="account-import-text" rows="7" maxlength="1000000" spellcheck="false" autocomplete="off" placeholder="https://example.com/forum/register/&#9;primary@mail.com:pass&#9;username: user1&#9;secondary@mail.com:pass2&#9;secusername: user2&#10;| 44 | Forum Name | `example.com` | notes | primary@mail.com:pass username: user1 secondary@mail.com:pass2 secusername: user2"></textarea>
         <small class="meta">Extracts URL/domain, primary email:password, username, secondary email:password, and secusername. Automatically assigns random US location, matching US timezone, and DOB (age 30–59) instantly from local preset list (no HTML source needed).</small>
         <p id="account-import-status" class="meta" role="status">Paste accounts to preview them.</p>
         <p id="account-import-error" class="form-error" role="alert" hidden></p>
@@ -404,6 +405,78 @@
       <footer class="dialog-footer">
         <button class="btn" type="button" id="account-import-cancel">Close</button>
         <button class="btn btn-primary" type="submit" id="account-import-save" disabled><i class="ti ti-plus" aria-hidden="true"></i> Import accounts</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="replace-emails-dialog" aria-labelledby="replace-emails-title">
+    <form id="replace-emails-form">
+      <div class="dialog-head">
+        <div>
+          <h2 id="replace-emails-title">Replace emails</h2>
+          <p>Bulk-replace primary &amp; fallback emails/passwords only for configs with the selected statuses.</p>
+        </div>
+        <button class="icon-button" type="button" id="replace-emails-dismiss" aria-label="Close replace emails"><i class="ti ti-x" aria-hidden="true"></i></button>
+      </div>
+      <div class="dialog-body replace-emails-body">
+        <div class="automation-section-box">
+          <div class="automation-section-head">
+            <h3><i class="ti ti-filter" aria-hidden="true"></i> Target config statuses</h3>
+            <div class="automation-priority-actions">
+              <button type="button" class="btn btn-sm" id="replace-emails-only-not-started">Only NOT STARTED</button>
+              <button type="button" class="btn btn-sm" id="replace-emails-select-all">Select all</button>
+              <button type="button" class="btn btn-sm" id="replace-emails-select-none">Clear</button>
+            </div>
+          </div>
+          <div id="replace-emails-statuses" class="replace-status-grid"></div>
+          <p id="replace-emails-match-summary" class="meta" role="status"></p>
+        </div>
+        <div class="automation-section-box">
+          <div class="automation-section-head">
+            <h3><i class="ti ti-mail" aria-hidden="true"></i> Primary email &amp; password</h3>
+            <label class="form-check" style="margin: 0;">
+              <input class="form-check-input" type="checkbox" id="replace-emails-primary-enabled" checked>
+              <span class="form-check-label">Update primary</span>
+            </label>
+          </div>
+          <div id="replace-emails-primary-fields" class="automation-grid-2">
+            <div class="automation-field">
+              <label class="form-label" for="replace-emails-primary-email">Primary email <small>Leave blank to keep</small></label>
+              <input class="form-control" type="email" id="replace-emails-primary-email" maxlength="320" autocomplete="off" placeholder="new-primary@proton.me">
+            </div>
+            <div class="automation-field">
+              <label class="form-label" for="replace-emails-primary-password">Primary password <small>Leave blank to keep</small></label>
+              <div class="automation-pass-wrap">
+                <input class="form-control" type="password" id="replace-emails-primary-password" maxlength="2048" autocomplete="new-password" placeholder="Optional new primary password">
+                <button type="button" class="icon-button automation-pass-toggle" id="replace-emails-primary-pass-toggle" title="Show password" aria-label="Show password"><i class="ti ti-eye" aria-hidden="true"></i></button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="automation-section-box">
+          <div class="automation-section-head">
+            <h3><i class="ti ti-mail-forward" aria-hidden="true"></i> Fallback emails (Email #2, #3, #4, …)</h3>
+            <div class="automation-priority-actions">
+              <label class="form-check" style="margin: 0;">
+                <input class="form-check-input" type="checkbox" id="replace-emails-fallbacks-enabled" checked>
+                <span class="form-check-label">Replace fallbacks</span>
+              </label>
+              <button type="button" class="btn btn-sm btn-outline-primary" id="replace-emails-add-fallback"><i class="ti ti-plus" aria-hidden="true"></i> Add email</button>
+            </div>
+          </div>
+          <small class="meta">If blocked, automation advances in order (#2 → #3 → #4 …). Per-config usernames are preserved automatically. Choose per-email proxy routing (Direct only, all routes, or custom proxy order).</small>
+          <div id="replace-emails-fallback-wrap">
+            <div id="replace-emails-fallback-list" class="fallback-emails-list"></div>
+            <label class="form-check" id="replace-emails-clear-wrap" hidden>
+              <input class="form-check-input" type="checkbox" id="replace-emails-clear-fallbacks">
+              <span class="form-check-label">Clear existing fallback emails on matched configs</span>
+            </label>
+          </div>
+        </div>
+        <p id="replace-emails-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button class="btn" type="button" id="replace-emails-cancel">Cancel</button>
+        <button class="btn btn-primary" type="submit" id="replace-emails-save" disabled><i class="ti ti-check" aria-hidden="true"></i> Replace emails</button>
       </footer>
     </form>
   </dialog>
