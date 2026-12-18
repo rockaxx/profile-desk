@@ -1604,6 +1604,7 @@ const AUTOMATION_STATUS_OPTIONS = [
   ['waiting_for_verification', 'WAITING FOR VERIFICATION'],
   ['to_be_approved', 'TO BE APPROVED'],
   ['on_hold', 'ON HOLD'],
+  ['rejected_account', 'REJECTED ACCOUNT'],
   ['blocked', 'BLOCKED']
 ];
 const AUTOMATION_STATUS_LABELS = Object.fromEntries(AUTOMATION_STATUS_OPTIONS);

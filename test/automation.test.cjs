@@ -761,6 +761,12 @@ test('AutomationStore supports manual on_hold status, customReport, and clearing
     assert.equal(held.status, 'on_hold');
     assert.equal(findNextRunnableConfig([held]), null, 'on_hold configs must be skipped by automation');
 
+    // User manually sets REJECTED ACCOUNT (manual-only red status, skipped by automation)
+    const rejected = await store.setStatus(saved.id, 'rejected_account');
+    assert.equal(rejected.status, 'rejected_account');
+    assert.equal(findNextRunnableConfig([rejected]), null, 'rejected_account configs must be skipped by automation');
+    assert.equal(require('../src/ai-filler.cjs').OUTCOME_STATUSES.includes('rejected_account'), false);
+
     const withNote = await store.setCustomReport(saved.id, 'reCAPTCHA loops on VPS proxy — retry manually on residential IP');
     assert.equal(withNote.customReport, 'reCAPTCHA loops on VPS proxy — retry manually on residential IP');
 

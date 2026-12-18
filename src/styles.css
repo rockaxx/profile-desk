@@ -370,6 +370,7 @@ body:has(#tools[open]) { overflow: hidden; }
 .automation-status-select[data-status="waiting_for_verification"] { background: #fef3cc; border-color: #efc966; color: #8a5904; }
 .automation-status-select[data-status="to_be_approved"] { background: #e9e4fc; border-color: #c2b6f3; color: #4a3599; }
 .automation-status-select[data-status="on_hold"] { background: #e0f2fe; border-color: #7dd3fc; color: #0369a1; }
+.automation-status-select[data-status="rejected_account"] { background: #fee2e2; border-color: #f87171; color: #b91c1c; }
 .automation-status-select[data-status="blocked"] { background: #161917; border-color: #161917; color: #ffffff; }
 .automation-active-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 99px; background: #2c634a; color: #fff; font-size: 10px; font-weight: 700; letter-spacing: .02em; }
 .automation-active-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #a8f0c0; }
