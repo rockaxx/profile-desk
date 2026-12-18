@@ -1009,7 +1009,7 @@ class CamoufoxManager {
               return { filled };
             }
             if (submitResult?.clicked === false) {
-              if (forceSubmit && this.classifyPage) {
+              if (this.classifyPage) {
                 this.phase = 'evaluate';
                 const outcome = await this.classifyPage(page, config, {
                   dialogs: this.dialogs,

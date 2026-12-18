@@ -1572,3 +1572,68 @@ test('Concurrent duplicate blocked events during VPS -> Direct rotation never cl
   assert.deepEqual(launchedModes, ['Gateway-primary', 'VPS-primary'], 'Must rotate cleanly to VPS-primary once without skipping a route');
   await mgr.stop();
 });
+
+test('Auto-retry landing on vBulletin "Registration denied" (no Register button left) evaluates page and rotates instead of getting stuck', async () => {
+  const tried = [];
+  let submitAttempt = 0;
+  const mgr = new CamoufoxManager({
+    resolveRoute: async (_cfg, _prog, { startIndex = 0, directOnly = false } = {}) => {
+      tried.push(directOnly ? 'direct-secondary' : `route-${startIndex}`);
+      return {
+        profileId: directOnly ? 'direct' : 'direct',
+        name: 'DirectCON',
+        scheme: 'direct',
+        ip: '150.228.29.198',
+        priorityIndex: startIndex
+      };
+    },
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://ls1tech.com/forums/register.php?step=addmember',
+          goto: async () => {},
+          waitForTimeout: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    discoverPage: async () => ({ found: true, kind: 'registration', inModal: false, steps: [] }),
+    fillPage: async () => ({ filledCount: submitAttempt === 0 ? 4 : 0, configCount: submitAttempt === 0 ? 4 : 0, aiCount: 0 }),
+    submitAndClassify: async () => {
+      submitAttempt++;
+      if (submitAttempt === 1) {
+        // First submit got transient needs_attention -> triggers auto-retry (attemptRound = 1, forceSubmit = false)
+        return { clicked: true, outcome: { status: 'needs_attention', reason: 'Still loading' } };
+      }
+      if (submitAttempt === 2) {
+        // On auto-retry, page already shows "vBulletin Message: Registration denied" -> no Register button left!
+        return { clicked: false };
+      }
+      return { clicked: true, outcome: { status: 'waiting_for_verification', reason: 'Activation email sent.' } };
+    },
+    classifyPage: async () => ({
+      status: 'blocked',
+      reason: 'Registration denied, this forum runs an active policy of not allowing spammers.'
+    })
+  });
+
+  await mgr.start({
+    id: 'cfg-ls1tech',
+    sequenceNumber: 37,
+    name: 'LS1Tech',
+    targetUrl: 'https://ls1tech.com/',
+    status: 'not_started',
+    primaryEmail: 'roronoa512@proton.me',
+    secondaryEmail: 'anarchymaster@proton.me',
+    connectionPriority: [{ profileId: 'direct', profileName: 'DirectCON' }]
+  });
+
+  assert.deepEqual(tried, ['route-0', 'direct-secondary'], 'clicked:false during auto-retry must evaluate page as blocked and rotate to Direct [Secondary]');
+  await mgr.stop();
+});

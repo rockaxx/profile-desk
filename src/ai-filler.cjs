@@ -2309,8 +2309,10 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
       if (rect.width < 120 || rect.height < 40) return;
       const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
       if (text.length < 8 || text.length > 2500) return;
-      // Ignore pure cookie consent banners
-      if (/^(we use cookies|this website uses cookies|cookie (settings|preferences|consent))/i.test(text)) return;
+      // Ignore pure cookie consent banners (OneTrust "Your Choice On Cookies", Quantcast, Cookiebot, etc.)
+      const elSig = [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute?.('aria-label')].filter(Boolean).join(' ').toLowerCase();
+      if (/(onetrust|ot-sdk|cookie-?banner|cookie-?consent|cookie-?notice|qc-cmp|fc-consent|didomi|cookiebot|your choice on cookies)/i.test(elSig)) return;
+      if (/^(your choice on cookies|we use cookies|this website uses cookies|cookie (settings|preferences|consent)|we and our \d+ partners)/i.test(text)) return;
       seenPopupEl.add(el);
       const st = getComputedStyle(el);
       const z = Number.parseInt(st.zIndex, 10);
