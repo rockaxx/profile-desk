@@ -75,11 +75,7 @@ async function run(profile, fn, message) {
     notify(error.message, true);
   } finally {
     pending.delete(profile.id);
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
   }
 }
 
@@ -437,11 +433,7 @@ $('proxy-import-form').addEventListener('submit',async event => {
     const result = await api.importProxies(input);
     $('proxy-import').close();
     notify(result.imported + ' proxy profiles imported · ' + result.skipped + ' duplicates skipped');
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
   } catch (error) {
     $('proxy-import-error').textContent = error.message;
     $('proxy-import-error').hidden = false;
@@ -847,11 +839,7 @@ $('profile-form').addEventListener('submit', async event => {
     $('search').value = '';
     $('editor').close();
     notify('Profile saved');
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
   } catch (error) {
     $('form-error').textContent = error.message;
     $('form-error').hidden = false;
@@ -1948,11 +1936,7 @@ function askRemoveAutomationConfig(config) {
       await api.automationRemove(config.id);
       automationEdits.delete(config.id);
       notify('Automation config removed');
-      await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+      await refresh();
       renderAutomation(true);
     } catch (error) {
       notify(error.message, true);
@@ -1999,11 +1983,7 @@ async function saveAutomationEntry(entry, errorNode) {
       automationEdits.delete(entry.id);
     }
     notify('Automation config saved');
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
     renderAutomation(true);
   } catch (error) {
     entry.error = error.message;
@@ -2683,11 +2663,7 @@ function buildCollapsedAutomationCard(config) {
       if (nextStatus === 'on_hold' && !config.customReport) {
         automationReportEdits.add(config.id);
       }
-      await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+      await refresh();
       renderAutomation(true);
       if (nextStatus === 'on_hold' && !config.customReport) {
         const inputEl = document.querySelector(`[data-auto-report-input="${config.id}"]`);
@@ -2909,11 +2885,7 @@ refresh();
         try {
           await api.automationSetReport(config.id, reportInput.value);
           automationReportEdits.delete(config.id);
-          await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+          await refresh();
           renderAutomation(true);
         } catch (error) {
           notify(error.message, true);
@@ -2951,11 +2923,7 @@ refresh();
         clearCustomBtn.disabled = true;
         try {
           await api.automationSetReport(config.id, '');
-          await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+          await refresh();
           renderAutomation(true);
         } catch (error) {
           notify(error.message, true);
@@ -2982,11 +2950,7 @@ refresh();
         clearResBtn.disabled = true;
         try {
           await api.automationClearResult(config.id);
-          await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+          await refresh();
           renderAutomation(true);
         } catch (error) {
           notify(error.message, true);
@@ -3335,11 +3299,7 @@ $('account-import-form').addEventListener('submit', async event => {
   $('account-import-status').textContent = 'Importing accounts and assigning US bios…';
   try {
     const report = await api.automationImportAccounts({ text, fetchSource: false, skipDuplicates });
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
     renderAutomation(true);
     const parts = [`Imported ${report.importedCount} account${report.importedCount === 1 ? '' : 's'}`];
     if (report.skippedDuplicates) parts.push(`${report.skippedDuplicates} duplicate${report.skippedDuplicates === 1 ? '' : 's'} skipped`);
@@ -3368,11 +3328,7 @@ $('automation-start').addEventListener('click', async () => {
     notify(state.alreadyRunning ? 'Camoufox is already running this task' : `Camoufox opened #${state.activeSequenceNumber ?? 1}`);
   } catch (error) {
     notify(error.message, true);
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
   }
 });
 $('automation-camoufox-pause').addEventListener('click', async () => {
@@ -3585,11 +3541,7 @@ $('settings-backup-import').addEventListener('click', async () => {
     if (res?.canceled) return;
     automationDrafts = [];
     automationEdits.clear();
-    await document.addEventListener('click', () => {
-  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
-});
-
-refresh();
+    await refresh();
     renderSettings(true);
     const msg = `Imported (${res.mode}) ${res.profiles ?? 0} profiles, ${res.automationConfigs ?? 0} automation configs, ${res.sshConfigs ?? 0} SSH configs & ${res.sshPresets ?? 0} presets${res.aiRestored ? ' + AI settings' : ''}.`;
     feedback.className = 'ssh-config-feedback ok';
