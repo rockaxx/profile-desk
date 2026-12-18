@@ -772,6 +772,42 @@ test('AutomationStore supports manual on_hold status, customReport, and clearing
     // User clicks X to delete the custom report
     const clearedCustom = await store.setCustomReport(saved.id, '');
     assert.equal(clearedCustom.customReport, '');
+
+    // Swap Primary <-> Secondary credentials including encrypted passwords!
+    await store.save({
+      id: saved.id,
+      name: 'SwapTest',
+      primaryEmail: 'primary@proton.me',
+      secondaryEmail: 'secondary@proton.me',
+      username: 'user_one',
+      secondaryUsername: 'user_two',
+      password: 'PrimaryPassword123!',
+      secondaryPassword: 'SecondaryPassword456!',
+      targetUrl: 'https://example.com/'
+    });
+    const beforeSwap = await store.get(saved.id);
+    assert.equal(beforeSwap.password, 'PrimaryPassword123!');
+    assert.equal(beforeSwap.secondaryPassword, 'SecondaryPassword456!');
+
+    await store.save({
+      id: saved.id,
+      name: 'SwapTest',
+      primaryEmail: 'secondary@proton.me',
+      secondaryEmail: 'primary@proton.me',
+      username: 'user_two',
+      secondaryUsername: 'user_one',
+      password: '',
+      secondaryPassword: '',
+      swapSavedPasswords: true,
+      targetUrl: 'https://example.com/'
+    });
+    const afterSwap = await store.get(saved.id);
+    assert.equal(afterSwap.primaryEmail, 'secondary@proton.me');
+    assert.equal(afterSwap.secondaryEmail, 'primary@proton.me');
+    assert.equal(afterSwap.username, 'user_two');
+    assert.equal(afterSwap.secondaryUsername, 'user_one');
+    assert.equal(afterSwap.password, 'SecondaryPassword456!');
+    assert.equal(afterSwap.secondaryPassword, 'PrimaryPassword123!');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

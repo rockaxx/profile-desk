@@ -1694,6 +1694,7 @@ function createAutomationDraft(source = null) {
     secondaryPassword: '',
     hasSecondaryPassword: false,
     clearSecondaryPassword: false,
+    swapSavedPasswords: false,
     targetUrl: source?.targetUrl ?? '',
     rawHtml: source?.rawHtml ?? '',
     parsedHtml: source?.parsedHtml ? structuredClone(source.parsedHtml) : emptyParsedHtml(),
@@ -1729,6 +1730,7 @@ function cloneSavedForEdit(config) {
     secondaryPassword: '',
     hasSecondaryPassword: Boolean(config.hasSecondaryPassword),
     clearSecondaryPassword: false,
+    swapSavedPasswords: false,
     targetUrl: config.targetUrl ?? '',
     rawHtml: config.rawHtml ?? '',
     parsedHtml: config.parsedHtml ? structuredClone(config.parsedHtml) : emptyParsedHtml(),
@@ -1962,6 +1964,7 @@ async function saveAutomationEntry(entry, errorNode) {
       clearPassword: entry.clearPassword,
       secondaryPassword: entry.secondaryPassword,
       clearSecondaryPassword: entry.clearSecondaryPassword,
+      swapSavedPasswords: Boolean(entry.swapSavedPasswords),
       targetUrl: entry.targetUrl,
       rawHtml: entry.rawHtml,
       dob: {
@@ -2239,7 +2242,37 @@ function buildExpandedAutomationCard(entry) {
   const secIdHead = element('div', 'automation-section-head');
   const secIdTitle = element('h3');
   secIdTitle.append(icon('user'), document.createTextNode('Account & Target Registration'));
-  secIdHead.append(secIdTitle);
+
+  const idActions = element('div', 'automation-priority-actions');
+  const swapCredsBtn = element('button', 'btn btn-sm');
+  swapCredsBtn.type = 'button';
+  swapCredsBtn.title = 'Swap Primary and Secondary email, username, and password';
+  swapCredsBtn.dataset.autoSwapCreds = '1';
+  swapCredsBtn.append(icon('arrows-exchange'), document.createTextNode('Swap Primary ↔ Secondary'));
+  swapCredsBtn.addEventListener('click', () => {
+    const hasAnySecondary = Boolean(
+      (entry.secondaryEmail || '').trim() ||
+      (entry.secondaryUsername || '').trim() ||
+      entry.secondaryPassword ||
+      entry.hasSecondaryPassword
+    );
+    if (!hasAnySecondary) {
+      notify('No secondary credentials to swap.', true);
+      return;
+    }
+    [entry.primaryEmail, entry.secondaryEmail] = [entry.secondaryEmail, entry.primaryEmail];
+    [entry.username, entry.secondaryUsername] = [entry.secondaryUsername, entry.username];
+    [entry.password, entry.secondaryPassword] = [entry.secondaryPassword, entry.password];
+    [entry.hasPassword, entry.hasSecondaryPassword] = [entry.hasSecondaryPassword, entry.hasPassword];
+    [entry.clearPassword, entry.clearSecondaryPassword] = [entry.clearSecondaryPassword, entry.clearPassword];
+    entry.swapSavedPasswords = !entry.swapSavedPasswords;
+    markDirty();
+    renderAutomation(true);
+    notify('Swapped Primary ↔ Secondary credentials (click Save to apply)');
+  });
+  idActions.append(swapCredsBtn);
+
+  secIdHead.append(secIdTitle, idActions);
   secIdentity.append(secIdHead);
 
   const gridId = element('div', 'automation-grid-2');

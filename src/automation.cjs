@@ -931,12 +931,15 @@ class AutomationStore {
       const index = input?.id ? rows.findIndex(item => item.id === input.id) : -1;
       if (input?.id && index === -1) throw Error('Automation config not found.');
       const previous = index >= 0 ? rows[index] : null;
+      const swapSaved = Boolean(input?.swapSavedPasswords);
+      const basePrimarySecret = swapSaved ? previous?.secondarySecret : previous?.secret;
+      const baseSecondarySecret = swapSaved ? previous?.secret : previous?.secondarySecret;
       const secret = password
         ? (await this.crypto.encrypt(password)).toString('base64')
-        : (clearPassword ? undefined : previous?.secret);
+        : (clearPassword ? undefined : basePrimarySecret);
       const secondarySecret = secondaryPassword
         ? (await this.crypto.encrypt(secondaryPassword)).toString('base64')
-        : (clearSecondaryPassword ? undefined : previous?.secondarySecret);
+        : (clearSecondaryPassword ? undefined : baseSecondarySecret);
       const now = new Date().toISOString();
       const status = input?.status !== undefined ? data.status : (previous?.status ?? 'not_started');
       const record = {
