@@ -2647,6 +2647,30 @@ function buildCollapsedAutomationCard(config) {
   statusSelect.dataset.autoStatusId = config.id;
   titleRow.append(statusSelect);
 
+  if (['waiting_for_verification', 'to_be_approved', 'finished'].includes(config.status)) {
+    const usedCredMode = config.lastResult?.credentialMode
+      || (/secondary credentials/i.test(config.lastResult?.reason || '') ? 'secondary' : (config.lastResult ? 'primary' : ''));
+    if (usedCredMode) {
+      const isSecondary = usedCredMode === 'secondary';
+      const usedEmail = config.lastResult?.registeredEmail
+        || (isSecondary ? (config.secondaryEmail || config.primaryEmail) : config.primaryEmail)
+        || '';
+      const credPill = element('span', 'automation-cred-pill ' + (isSecondary ? 'is-secondary' : 'is-primary'));
+      credPill.title = isSecondary
+        ? `Registered with Secondary email: ${usedEmail}`
+        : `Registered with Primary email: ${usedEmail}`;
+      credPill.append(
+        icon('mail'),
+        document.createTextNode(
+          isSecondary
+            ? (usedEmail ? `Secondary · ${usedEmail}` : 'Secondary email')
+            : (usedEmail ? `Primary · ${usedEmail}` : 'Primary email')
+        )
+      );
+      titleRow.append(credPill);
+    }
+  }
+
   if (activeTask) {
     const prefix = workspace.camoufox?.paused ? 'PAUSED' : workspace.camoufox?.status === 'starting' ? 'STARTING' : 'RUNNING';
     const routeLabel = workspace.camoufox?.activeRouteName ? ' · ' + workspace.camoufox.activeRouteName : '';

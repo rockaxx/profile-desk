@@ -772,7 +772,10 @@ class CamoufoxManager {
     const successStatuses = ['finished', 'waiting_for_verification', 'to_be_approved'];
     if (successStatuses.includes(outcome.status)) {
       const statusTitle = outcome.status.toUpperCase().replace(/_/g, ' ');
-      const suffix = this.activeCredentialMode === 'secondary' ? ' (Direct · Secondary credentials)' : '';
+      const isSecondary = this.activeCredentialMode === 'secondary';
+      const usedEmail = isSecondary ? (config.secondaryEmail || config.primaryEmail || '') : (config.primaryEmail || '');
+      const usedUsername = isSecondary ? (config.secondaryUsername || config.username || '') : (config.username || '');
+      const suffix = isSecondary ? ' (Direct · Secondary credentials)' : '';
       const reason = outcome.reason || '';
       this.setState({
         status: 'running',
@@ -785,6 +788,8 @@ class CamoufoxManager {
           source: outcome.source || '',
           route: routeTag,
           credentialMode: this.activeCredentialMode,
+          registeredEmail: usedEmail,
+          registeredUsername: usedUsername,
           attempts: this.blockedAttempts.length ? this.blockedAttempts.map(a => ({ ...a })) : undefined,
           at: new Date().toISOString()
         });
