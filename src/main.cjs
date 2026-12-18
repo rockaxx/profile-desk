@@ -124,7 +124,7 @@ const camoufox = new CamoufoxManager({
         };
       }
     }
-    const clicked = await clickRegistrationSubmit(page);
+    const clicked = await clickRegistrationSubmit(page, { signal });
     if (signal?.aborted) return { aborted: true };
     if (!clicked.clicked) {
       return { clicked: false };

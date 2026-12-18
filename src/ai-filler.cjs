@@ -1530,7 +1530,9 @@ async function autofillPage(page, config, aiSettings, deps = {}) {
   };
 }
 
-const OUTCOME_STATUSES = ['finished', 'waiting_for_verification', 'to_be_approved', 'awaiting_email_code', 'blocked', 'needs_attention'];
+const OUTCOME_STATUSES = ['finished', 'waiting_for_verification', 'to_be_approved', 'awaiting_email_code', 'challenge_pending', 'blocked', 'needs_attention'];
+
+const TEMPORARY_CHALLENGE_PATTERN = /(just a moment|checking your browser|performing security verification|verifying you are human|verify you are human|one moment,?\s*please|please wait while|ddos-guard|enable javascript and cookies to continue|checking if the site connection is secure|browser verification)/i;
 
 const EMAIL_OTP_TEXT_PATTERN = /((enter|type|input|paste|provide|submit|confirm|verify)\s+(the\s+|your\s+)?(\d[\s-]*digit\s+)?(one[\s-]*time|verification|confirmation|activation|security|email|sign[\s-]*up|auth(entication)?)\s*(code|pin|passcode|otp|token)|(one[\s-]*time\s*(code|passcode|password|pin)|\botp\b|verification\s*code|confirmation\s*code|activation\s*code|\d[\s-]*digit\s*(code|pin))[\s\S]{0,140}(sent\s*(to|via)|check\s*your\s*(e-?mail|inbox)|e-?mail|inbox|enter\s*(it|the\s*code|below))|(we\s*(have\s*)?(sent|emailed)|sent\s*(you\s*)?a)\s*(a\s*)?(\d[\s-]*digit\s+)?(one[\s-]*time\s*)?(verification|confirmation|activation|security|email)?\s*(code|pin|passcode|otp)|(zadaj(te)?|vlo[zž](te)?)\s*(jednorazov[yý]|overovac[ií]|potvrdzovac[ií]|aktiva[cč]n[yý])?\s*k[oó]d)/i;
 
@@ -1741,6 +1743,12 @@ function classifyResponseHeuristic(snapshot) {
       reason: snapshot.otpReason || 'Website is asking for a real-time one-time verification code (OTP) from email.'
     };
   }
+  if (TEMPORARY_CHALLENGE_PATTERN.test(combined) && !/(error\s*10(05|06|07|08|09|10|15|20)\b|has\s+banned|403\s*forbidden|access\s+denied)/i.test(combined)) {
+    return {
+      status: 'challenge_pending',
+      reason: 'Temporary Cloudflare / security check is still loading.'
+    };
+  }
   if (BLOCKED_RESPONSE_PATTERN.test(combined)) {
     const snippet = extractMatchingSnippet(snapshot, BLOCKED_RESPONSE_PATTERN);
     return { status: 'blocked', reason: snippet || 'Site blocked or rejected the registration (spam/IP filter).' };
@@ -1788,25 +1796,27 @@ async function classifyRegistrationResponse(snapshot, aiSettings = null, { fetch
   if (aiSettings && aiSettings.enabled !== false && aiSettings.provider && aiSettings.provider !== 'builtin') {
     const prompt = [
       'You are analyzing the web page response immediately after submitting a website registration form.',
-      'Classify the outcome into EXACTLY ONE of these 6 statuses:',
+      'Classify the outcome into EXACTLY ONE of these 7 statuses:',
       '- "finished": ONLY when the page explicitly confirms registration succeeded and the account is active / logged in without needing email verification or moderator/admin approval.',
       '- "awaiting_email_code": the page or modal is actively asking the user to type/paste a real-time one-time verification/confirmation code (OTP) sent to their email RIGHT NOW into a visible code input box on the page (so the browser must stay open and wait for the user).',
+      '- "challenge_pending": the page is currently on a TEMPORARY loading / Cloudflare / DDoS-Guard / browser security check ("Just a moment...", "Checking your browser", "Performing security verification", "Verifying you are human", "One moment, please", spinning check) that has NOT finished redirecting to the real registration response yet! NEVER classify a temporary loading/verification screen as "blocked"!',
       '- "waiting_for_verification": registration was accepted, and the user only needs to click an email activation/confirmation link in their inbox later (NO visible OTP code input box waiting right now).',
       '- "to_be_approved": registration was accepted, and the account is waiting to be reviewed or manually approved by moderators, administrators, or staff (e.g. "reviewed by moderators or administrators", "awaiting moderation", "pending admin approval").',
-      '- "blocked": registration was denied, rejected, or blocked due to spam/spammers policy, IP/proxy/VPN blacklist, ban, rate limit, disabled registration, or security block.',
+      '- "blocked": registration was PERMANENTLY denied, rejected, flagged, or banned (e.g. Cloudflare Error 1005/1006/1009/1020 Access denied, ASN banned, "Your registration has been flagged by our third-party screening partner", spam/spammers policy denial, IP/proxy/VPN blacklist, ban, disabled registration).',
       '- "needs_attention": form stayed on registration with a fixable validation error (username taken, password mismatch, missing field, wrong CAPTCHA/question) or the response is ambiguous/incomplete.',
       '',
       'CRITICAL RULES:',
       '1. Judge strictly from the ACTUAL meaning and context of the page — NEVER rely on isolated words out of context.',
       '2. If `activePopupModals` contains a visible popup/dialog message overlaid on top of the page (e.g. a jQuery UI / vBulletin / modal popup saying "Thank you for registering... An email has been dispatched..." or an error/block popup), treat THAT popup message as the PRIMARY registration result — even if the old registration form is still visible behind the popup!',
-      '3. NEVER classify as "blocked" for harmless hints like "be sure to check your spam folder" or "check spam/junk" on email verification / code entry pages!',
-      '4. NEVER classify an open or unfilled Sign Up / Create an account / Registration form (with NO confirmation popup on top) as "finished"! That MUST be "needs_attention".',
-      '5. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
-      '6. Use "blocked" ONLY when the website is actually denying, rejecting, banning, or blocking the registration (e.g. spammer policy denial, IP/proxy/VPN blacklist, ban, rate limit, disabled registration).',
-      '7. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
-      '8. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
+      '3. NEVER classify a temporary Cloudflare / security loading check ("Just a moment...", "Checking your browser", "Verifying you are human", "Performing security verification") as "blocked"! ALWAYS return "challenge_pending" so the browser stays open and waits for it to finish!',
+      '4. NEVER classify as "blocked" for harmless hints like "be sure to check your spam folder" or "check spam/junk" on email verification / code entry pages!',
+      '5. NEVER classify an open or unfilled Sign Up / Create an account / Registration form (with NO confirmation popup on top) as "finished"! That MUST be "needs_attention".',
+      '6. NEVER classify as "finished" just because redirected=true or stillHasRegistrationForm=false. Forum block/rejection pages ALSO redirect and hide the form; generic header text like "Welcome to <SiteName>" is NOT registration success.',
+      '7. Use "blocked" ONLY when the website is actually denying, rejecting, flagging, or banning the registration/IP permanently.',
+      '8. Use "awaiting_email_code" whenever the page/modal is asking the user to enter a one-time code / verification code from their email right now into visible input boxes (e.g. "Verify Your Email Address", "We sent a code to ...", "Enter code", or hasRealTimeEmailCodeInput=true).',
+      '9. Use "to_be_approved" (NOT "waiting_for_verification") whenever moderators or administrators must review/approve the account.',
       '',
-      'Respond ONLY with a valid JSON object: {"status": "<one of the 6 values>", "reason": "<short clear explanation max 140 chars>"}',
+      'Respond ONLY with a valid JSON object: {"status": "<one of the 7 values>", "reason": "<short clear explanation max 140 chars>"}',
       '',
       'Captured page response:',
       JSON.stringify(safeSnapshot)
@@ -2017,7 +2027,7 @@ async function findUnfilledFormFields(page) {
   }
 }
 
-async function clickRegistrationSubmit(page) {
+async function clickRegistrationSubmit(page, { signal = null } = {}) {
   const found = await page.evaluate(() => {
     const isVisible = el => {
       const style = getComputedStyle(el);
@@ -2113,6 +2123,21 @@ async function clickRegistrationSubmit(page) {
   }
   if (typeof page.waitForTimeout === 'function') {
     await page.waitForTimeout(1400).catch(() => {});
+  }
+  // If submitting triggered a temporary Cloudflare / DDoS-Guard loading check ("Just a moment..."),
+  // wait for it to finish redirecting instead of evaluating the loading screen as blocked!
+  if (typeof page.evaluate === 'function' && typeof page.waitForTimeout === 'function') {
+    for (let waitIdx = 0; waitIdx < 20; waitIdx++) {
+      if (signal?.aborted) break;
+      const isLoadingCheck = await page.evaluate(() => {
+        const text = `${document.title || ''} ${(document.body?.innerText || '').slice(0, 600)}`.toLowerCase();
+        const looksTemp = /(just a moment|checking your browser|performing security verification|verifying you are human|verify you are human|one moment,?\s*please|please wait while|ddos-guard|enable javascript and cookies to continue|checking if the site connection is secure|browser verification)/i.test(text);
+        const looksHardBan = /(error\s*10(05|06|07|08|09|10|15|20)\b|has\s+banned|403\s*forbidden|access\s+denied)/i.test(text);
+        return looksTemp && !looksHardBan;
+      }).catch(() => false);
+      if (!isLoadingCheck) break;
+      await page.waitForTimeout(1000).catch(() => {});
+    }
   }
   return { clicked: true, label: found };
 }

@@ -1216,3 +1216,59 @@ test('vBulletin flagged-by-screening-partner message with Forum Jump + Go is cla
   });
   assert.equal(heur.status, 'blocked');
 });
+
+test('post-registration temporary Cloudflare loading check returns challenge_pending and NEVER closes or marks blocked', async () => {
+  const cfLoading = classifyResponseHeuristic({
+    title: 'Just a moment...',
+    bodyText: 'Checking if the site connection is secure. Performing security verification...'
+  });
+  assert.equal(cfLoading.status, 'challenge_pending');
+
+  let finalized = 0;
+  let routeCount = 0;
+  const manager = new CamoufoxManager({
+    onOutcome: async () => { finalized++; },
+    resolveRoute: async () => {
+      routeCount++;
+      return { profileId: 'gw', name: 'Gateway', scheme: 'socks5', ip: '1.1.1.1', priorityIndex: 0 };
+    },
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://example.com/register',
+          goto: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    fillPage: async () => ({ filledCount: 3, configCount: 3, aiCount: 0 }),
+    submitAndClassify: async () => ({
+      clicked: true,
+      outcome: { status: 'challenge_pending', reason: 'Temporary Cloudflare check is still loading.' }
+    })
+  });
+
+  await manager.start({
+    id: 'cfg-cf-post',
+    sequenceNumber: 1,
+    name: 'CfPostSite',
+    targetUrl: 'https://example.com/register',
+    status: 'not_started',
+    connectionPriority: [
+      { profileId: 'gw', profileName: 'Gateway' },
+      { profileId: 'vps', profileName: 'VPS' }
+    ]
+  });
+
+  assert.equal(manager.isRunning(), true, 'Browser must stay open while Cloudflare check is loading');
+  assert.equal(routeCount, 1, 'Must NOT rotate proxy during temporary Cloudflare loading check');
+  assert.equal(finalized, 0, 'Must NOT mark config as blocked during temporary Cloudflare loading check');
+  assert.equal(manager.waitingForManualSubmit, true);
+  await manager.stop();
+});

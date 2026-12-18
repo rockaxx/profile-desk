@@ -697,6 +697,20 @@ class CamoufoxManager {
       return { handled: true, finalized: true };
     }
 
+    if (outcome.status === 'challenge_pending') {
+      this.waitingForManualSubmit = true;
+      this.phase = 'waiting_manual';
+      const credTag = this.activeCredentialMode === 'secondary' ? ' [Secondary]' : '';
+      this.setState({
+        status: 'running',
+        paused: false,
+        phase: 'waiting_manual',
+        needsAttention: false,
+        message: `Running ${label} via ${routeTag}${credTag} — Waiting for Cloudflare / security check to finish loading…`
+      });
+      return { handled: true, challengePending: true };
+    }
+
     if (outcome.status === 'awaiting_email_code') {
       this.enterAwaitingEmailCode(this.page, config, browser, label, routeTag, outcome.reason || 'Waiting for email one-time code (OTP)');
       return { handled: true, awaitingEmailCode: true };
