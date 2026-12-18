@@ -573,6 +573,38 @@ function timezoneSelectCandidates(ianaTimezone) {
 
 const US_COUNTRY_CANDIDATES = ['United States', 'United States of America', 'United States (US)', 'USA', 'US', 'U.S.A.', 'U.S.'];
 
+const COUNTRY_CODE_ALIASES = {
+  US: US_COUNTRY_CANDIDATES,
+  GB: ['United Kingdom', 'UK', 'Great Britain', 'England', 'GB'],
+  UK: ['United Kingdom', 'UK', 'Great Britain', 'GB'],
+  CZ: ['Czechia', 'Czech Republic', 'CZ'],
+  SK: ['Slovakia', 'Slovak Republic', 'SK'],
+  NL: ['Netherlands', 'The Netherlands', 'Holland', 'NL'],
+  KR: ['South Korea', 'Korea, Republic of', 'Republic of Korea', 'KR'],
+  AE: ['United Arab Emirates', 'UAE', 'AE'],
+  RU: ['Russia', 'Russian Federation', 'RU'],
+  TW: ['Taiwan', 'Taiwan, Province of China', 'TW']
+};
+
+function resolveCountryNameFromCode(countryCode) {
+  const code = typeof countryCode === 'string' ? countryCode.trim().toUpperCase() : '';
+  if (!/^[A-Z]{2}$/.test(code)) return '';
+  try {
+    const display = new Intl.DisplayNames(['en'], { type: 'region' });
+    return String(display.of(code) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function countryCandidatesForCode(countryCode) {
+  const code = typeof countryCode === 'string' ? countryCode.trim().toUpperCase() : '';
+  if (!/^[A-Z]{2}$/.test(code)) return [];
+  const name = resolveCountryNameFromCode(code);
+  const aliases = COUNTRY_CODE_ALIASES[code] ?? [];
+  return [...new Set([name, ...aliases, code].filter(Boolean))];
+}
+
 function looksLikeCountrySelect(field) {
   if (!field || field.tag !== 'select') return false;
   const sig = [field.name, field.id, field.label, field.description, field.rowContext, field.placeholder, field.autocomplete].filter(Boolean).join(' ').toLowerCase();
@@ -587,7 +619,7 @@ function looksLikeCountrySelect(field) {
   return false;
 }
 
-function mapKnownFieldFromConfig(field, config) {
+function mapKnownFieldFromConfig(field, config, { routeCountryCode = '' } = {}) {
   const role = field.role || inferFieldRole(field);
   const subRole = classifyDetailedSubRole(field);
 
@@ -596,10 +628,15 @@ function mapKnownFieldFromConfig(field, config) {
     return { skip: true };
   }
 
-  // Country / legal-residence selectors MUST always pick United States (US), never random countries like Algeria/Bermuda!
+  // Country / legal-residence selectors pick the active IP's country first, falling back to United States (US) if absent!
   if (field.tag === 'select' && (subRole === 'country' || looksLikeCountrySelect(field))) {
-    const matched = matchSelectOption(field.options, US_COUNTRY_CANDIDATES);
-    if (matched !== null) return { value: matched, source: 'config' };
+    const ipCandidates = countryCandidatesForCode(routeCountryCode);
+    if (ipCandidates.length) {
+      const ipMatch = matchSelectOption(field.options, ipCandidates);
+      if (ipMatch !== null) return { value: ipMatch, source: 'config' };
+    }
+    const usMatch = matchSelectOption(field.options, US_COUNTRY_CANDIDATES);
+    if (usMatch !== null) return { value: usMatch, source: 'config' };
   }
 
   if (role === 'email' || role === 'confirm_email') {
@@ -679,7 +716,14 @@ function extractJsonObject(text) {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
-function buildLlmPrompt(unknownFields, config, pageTitle = '') {
+function buildLlmPrompt(unknownFields, config, pageTitle = '', { routeCountryCode = '' } = {}) {
+  const ipCode = typeof routeCountryCode === 'string' && /^[A-Z]{2}$/i.test(routeCountryCode.trim())
+    ? routeCountryCode.trim().toUpperCase()
+    : '';
+  const ipCountryName = ipCode ? (resolveCountryNameFromCode(ipCode) || ipCode) : '';
+  const preferredCountryLabel = ipCountryName ? `${ipCountryName} (${ipCode})` : 'United States (US)';
+  const ipCandidatesLower = countryCandidatesForCode(ipCode).map(s => s.toLowerCase());
+
   // Never include password in LLM prompts!
   const safeProfile = {
     username: config.username || '',
@@ -687,6 +731,7 @@ function buildLlmPrompt(unknownFields, config, pageTitle = '') {
     dob: config.dob?.year ? `${config.dob.year}-${String(config.dob.month).padStart(2, '0')}-${String(config.dob.day).padStart(2, '0')}` : '',
     location: config.location || '',
     timezone: config.timezone || '',
+    activeIpCountry: preferredCountryLabel,
     targetUrl: config.targetUrl || '',
     pageTitle: pageTitle || ''
   };
@@ -694,7 +739,7 @@ function buildLlmPrompt(unknownFields, config, pageTitle = '') {
     if (f.tag !== 'select') return undefined;
     const all = (f.options ?? []).map(o => ({ value: o.value, label: o.label }));
     if (all.length <= 80) return all;
-    // Never truncate United States / US / user's state or timezone out of large dropdowns!
+    // Never truncate the active IP's country OR United States / US out of large dropdowns!
     const prioritized = [];
     const seen = new Set();
     const push = opt => {
@@ -703,6 +748,12 @@ function buildLlmPrompt(unknownFields, config, pageTitle = '') {
       seen.add(k);
       prioritized.push(opt);
     };
+    for (const opt of all) {
+      const low = `${opt.value} ${opt.label}`.toLowerCase();
+      if (ipCandidatesLower.some(cand => cand && (low.includes(cand) || opt.value.toLowerCase() === cand))) {
+        push(opt);
+      }
+    }
     for (const opt of all) {
       if (/(united states|\busa\b|^us$|america\/)/i.test(`${opt.value} ${opt.label}`)) push(opt);
     }
@@ -736,11 +787,11 @@ function buildLlmPrompt(unknownFields, config, pageTitle = '') {
     'You are a form-filling assistant for any website or forum. Generate a realistic, specific, coherent value for EVERY field listed below based on the page title, URL, user geography, and each field label/description/context.',
     'Rules:',
     '1. You MUST include EVERY single field "key" in the output JSON with a non-empty, tailored answer — do NOT omit any key and do NOT return null or empty strings.',
-    '2. Match the geography of the user config location/timezone (United States) and the exact topic/context of the page and field.',
-    '3. For ANY country, region, jurisdiction, or legal/privacy/GDPR country question (dropdown, radio, checkbox, or text — e.g. "Choose your country for law reasons"), ALWAYS choose "United States" / "US" / "USA" (NEVER pick random countries like Algeria, Bermuda, Afghanistan, etc.).',
+    '2. Match the geography of the user config location/timezone and the exact topic/context of the page and field.',
+    `3. For ANY country, region, jurisdiction, or legal/privacy/GDPR country question (dropdown, radio, checkbox, or text — e.g. "Choose your country for law reasons"), ALWAYS choose the active IP country: "${preferredCountryLabel}". If "${preferredCountryLabel}" is NOT available among the options, ALWAYS fall back to "United States" / "US" / "USA" (NEVER pick random countries like Algeria, Bermuda, Afghanistan, etc.).`,
     '4. Respect minLength, maxLength, min, and max constraints on each field.',
     '5. For <select> fields, return ONLY an exact "value" string from the provided options array.',
-    '6. For checkbox or radio fields, return a boolean (true/false). Leave marketing/promo checkboxes false; for country/region radio groups, return true ONLY for the United States option.',
+    `6. For checkbox or radio fields, return a boolean (true/false). Leave marketing/promo checkboxes false; for country/region radio groups, return true ONLY for "${preferredCountryLabel}" (or "United States" if not present).`,
     '7. Respond ONLY with a valid JSON object of the form {"fields": {"<exact key>": "<value>"}} and nothing else.',
     '',
     'User context (non-secret): ' + JSON.stringify(safeProfile),
@@ -885,7 +936,7 @@ function lookupLlmFieldValue(llmValues, field) {
   return { found: false, value: undefined };
 }
 
-async function buildFieldFillPlan(liveFields, config, aiSettings = null, { fetchFn, pageTitle = '', passwordsOnly = false, credentialMode = 'primary', signal = null } = {}) {
+async function buildFieldFillPlan(liveFields, config, aiSettings = null, { fetchFn, pageTitle = '', passwordsOnly = false, credentialMode = 'primary', routeCountryCode = '', signal = null } = {}) {
   const activeConfig = resolveCredentialsForMode(config, credentialMode);
   const plan = [];
   const unknownFields = [];
@@ -906,7 +957,7 @@ async function buildFieldFillPlan(liveFields, config, aiSettings = null, { fetch
       }
       continue;
     }
-    const mapped = mapKnownFieldFromConfig(field, activeConfig);
+    const mapped = mapKnownFieldFromConfig(field, activeConfig, { routeCountryCode });
     if (mapped?.skip) continue;
     if (mapped && mapped.value !== null && mapped.value !== undefined && mapped.value !== '') {
       plan.push({ key: field.key, field, value: mapped.value, source: 'config' });
@@ -926,7 +977,7 @@ async function buildFieldFillPlan(liveFields, config, aiSettings = null, { fetch
     let llmValues = null;
     if (aiSettings && aiSettings.provider && aiSettings.provider !== 'builtin') {
       try {
-        const prompt = buildLlmPrompt(unknownFields, activeConfig, pageTitle);
+        const prompt = buildLlmPrompt(unknownFields, activeConfig, pageTitle, { routeCountryCode });
         const response = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
         const obj = normalizeLlmFieldsObject(response);
         if (obj) {

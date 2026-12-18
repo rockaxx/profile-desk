@@ -146,6 +146,35 @@ function formatRouteTag(route) {
   return `${route.name} (${detail})`;
 }
 
+async function resolveRouteCountryCode(checked, proxyUrl, deps) {
+  const initial = checked?.location?.country;
+  if (typeof initial === 'string' && /^[A-Z]{2}$/i.test(initial.trim())) {
+    return initial.trim().toUpperCase();
+  }
+  if (checked?.ip && typeof deps?.lookupLocation === 'function') {
+    try {
+      const loc = await deps.lookupLocation(checked.ip, proxyUrl, undefined, checked.location ?? null);
+      if (typeof loc?.country === 'string' && /^[A-Z]{2}$/i.test(loc.country.trim())) {
+        return loc.country.trim().toUpperCase();
+      }
+    } catch {
+      // Country lookup is optional
+    }
+  }
+  return '';
+}
+
+async function resolveDirectIpInfo(deps) {
+  if (typeof deps?.checkIp !== 'function') return { ip: '', countryCode: '' };
+  try {
+    const checked = await deps.checkIp();
+    const countryCode = await resolveRouteCountryCode(checked, undefined, deps);
+    return { ip: checked?.ip || '', countryCode };
+  } catch {
+    return { ip: '', countryCode: '' };
+  }
+}
+
 async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, directOnly = false } = {}) {
   const priority = Array.isArray(config?.connectionPriority) ? config.connectionPriority : [];
 
@@ -156,12 +185,14 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
         const profile = await deps.getProfile(entry.profileId);
         if (profile?.scheme === 'direct') {
           onProgress?.(`Using ${profile.name} (Direct) with secondary credentials…`);
+          const directInfo = await resolveDirectIpInfo(deps);
           return {
             profileId: profile.id,
             name: profile.name,
             scheme: 'direct',
             proxy: undefined,
-            ip: '',
+            ip: directInfo.ip,
+            countryCode: directInfo.countryCode,
             priorityIndex: i,
             cleanup: null
           };
@@ -171,12 +202,14 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
       }
     }
     onProgress?.('Using Direct connection with secondary credentials…');
+    const directInfo = await resolveDirectIpInfo(deps);
     return {
       profileId: null,
       name: 'Direct',
       scheme: 'direct',
       proxy: undefined,
-      ip: '',
+      ip: directInfo.ip,
+      countryCode: directInfo.countryCode,
       priorityIndex: -1,
       cleanup: null
     };
@@ -186,12 +219,14 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
     if (startIndex > 0) {
       throw Error('No more configured connection routes to try.');
     }
+    const directInfo = await resolveDirectIpInfo(deps);
     return {
       profileId: null,
       name: 'Direct',
       scheme: 'direct',
       proxy: undefined,
-      ip: '',
+      ip: directInfo.ip,
+      countryCode: directInfo.countryCode,
       priorityIndex: 0,
       cleanup: null
     };
@@ -217,12 +252,14 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
 
     if (profile.scheme === 'direct') {
       onProgress?.(`Using #${rank} ${profile.name} (Direct)…`);
+      const directInfo = await resolveDirectIpInfo(deps);
       return {
         profileId: profile.id,
         name: profile.name,
         scheme: 'direct',
         proxy: undefined,
-        ip: '',
+        ip: directInfo.ip,
+        countryCode: directInfo.countryCode,
         priorityIndex: i,
         cleanup: null
       };
@@ -234,12 +271,14 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
         onProgress?.(`Connecting #${rank} ${profile.name} (Tor)…`);
         session = await deps.startTor(profile);
         const checked = await session.check();
+        const countryCode = await resolveRouteCountryCode(checked, session.url, deps);
         return {
           profileId: profile.id,
           name: profile.name,
           scheme: 'tor',
           proxy: { server: session.url },
           ip: checked?.ip || '',
+          countryCode,
           priorityIndex: i,
           cleanup: () => session.close()
         };
@@ -257,12 +296,14 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
       onProgress?.(`Checking #${rank} ${profile.name} (${profile.scheme.toUpperCase()})…`);
       tempGateway = await deps.openProxy(profile);
       const checked = await deps.checkIp(tempGateway.url);
+      const countryCode = await resolveRouteCountryCode(checked, tempGateway.url, deps);
       return {
         profileId: profile.id,
         name: profile.name,
         scheme: profile.scheme,
         proxy: buildCamoufoxProxy(profile),
         ip: checked?.ip || '',
+        countryCode,
         priorityIndex: i,
         cleanup: null
       };
@@ -304,6 +345,7 @@ class CamoufoxManager {
     this.routeCleanup = null;
     this.activeConfig = null;
     this.activeRouteTag = 'Direct';
+    this.activeRouteCountry = '';
     this.activeRouteIndex = 0;
     this.activeCredentialMode = 'primary';
     this.blockedAttempts = [];
@@ -865,6 +907,7 @@ class CamoufoxManager {
         try {
           filled = await this.fillPage(page, config, {
             credentialMode: this.activeCredentialMode,
+            routeCountryCode: this.activeRouteCountry,
             signal,
             skipInitialWait: skipInitialWait || attemptRound > 0
           });
@@ -916,6 +959,7 @@ class CamoufoxManager {
               dialogs: this.dialogs,
               initialUrl,
               credentialMode: this.activeCredentialMode,
+              routeCountryCode: this.activeRouteCountry,
               signal
             });
             if (!this.isActionAlive(token, browser, config.id)) {
@@ -1039,6 +1083,7 @@ class CamoufoxManager {
         dialogs: this.dialogs,
         initialUrl,
         credentialMode: this.activeCredentialMode,
+        routeCountryCode: this.activeRouteCountry,
         signal
       });
       if (!this.isActionAlive(token, browser, config.id)) return { aborted: true };
@@ -1485,6 +1530,7 @@ class CamoufoxManager {
       this.sequenceActive = true;
       this.activeConfig = config;
       this.activeRouteTag = routeTag;
+      this.activeRouteCountry = route.countryCode || '';
       this.activeCredentialMode = credentialMode;
       this.dialogs = [];
       this.stopOtpWatcher();

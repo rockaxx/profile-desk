@@ -1129,45 +1129,55 @@ test('Cloudflare Error 1005 Access denied (ASN banned) is detected as blocked an
   await manager.stop();
 });
 
-test('Country / legal-residence <select> with 240+ countries always chooses United States (never Algeria/Bermuda)', async () => {
+test('Country / legal-residence <select> picks active IP country first, falling back to United States when absent', async () => {
   const options = [
     { value: '', label: 'Select country...' },
     { value: 'AF', label: 'Afghanistan' },
     { value: 'AL', label: 'Albania' },
     { value: 'DZ', label: 'Algeria' },
-    { value: 'BM', label: 'Bermuda' }
+    { value: 'BM', label: 'Bermuda' },
+    { value: 'DE', label: 'Germany' }
   ];
-  for (let i = 0; i < 225; i++) {
+  for (let i = 0; i < 224; i++) {
     options.push({ value: `C${i}`, label: `Country ${i}` });
   }
   options.push({ value: 'US', label: 'United States' });
   options.push({ value: 'ZW', label: 'Zimbabwe' });
 
-  const { plan } = await buildFieldFillPlan(
-    [{
-      key: 'f0_1',
-      tag: 'select',
-      type: 'select',
-      name: 'legal_country',
-      id: 'legal_country',
-      label: 'Choose your country for law reasons',
-      rowContext: 'Choose your country for law reasons',
-      required: true,
-      hasEmptySelection: true,
-      options
-    }],
-    {
-      username: 'saitama526',
-      primaryEmail: 'roronoa512@proton.me',
-      location: 'Austin, Texas',
-      timezone: 'America/Chicago',
-      targetUrl: 'https://example.com/register'
-    },
-    { enabled: true, provider: 'builtin' }
-  );
+  const countryField = {
+    key: 'f0_1',
+    tag: 'select',
+    type: 'select',
+    name: 'legal_country',
+    id: 'legal_country',
+    label: 'Choose your country for law reasons',
+    rowContext: 'Choose your country for law reasons',
+    required: true,
+    hasEmptySelection: true,
+    options
+  };
+  const cfg = {
+    username: 'saitama526',
+    primaryEmail: 'roronoa512@proton.me',
+    location: 'Austin, Texas',
+    timezone: 'America/Chicago',
+    targetUrl: 'https://example.com/register'
+  };
 
-  assert.equal(plan.length, 1);
-  assert.equal(plan[0].value, 'US');
+  // 1. Active IP is in Germany (DE) -> picks Germany!
+  const deRes = await buildFieldFillPlan([countryField], cfg, { enabled: true, provider: 'builtin' }, { routeCountryCode: 'DE' });
+  assert.equal(deRes.plan.length, 1);
+  assert.equal(deRes.plan[0].value, 'DE');
+
+  // 2. Active IP is in Slovakia (SK), which is NOT in options -> falls back to United States (US)!
+  const skFallback = await buildFieldFillPlan([countryField], cfg, { enabled: true, provider: 'builtin' }, { routeCountryCode: 'SK' });
+  assert.equal(skFallback.plan.length, 1);
+  assert.equal(skFallback.plan[0].value, 'US');
+
+  // 3. No IP country detected -> falls back to United States (US)!
+  const defaultUs = await buildFieldFillPlan([countryField], cfg, { enabled: true, provider: 'builtin' });
+  assert.equal(defaultUs.plan.length, 1);
+  assert.equal(defaultUs.plan[0].value, 'US');
 });
 
 test('vBulletin flagged-by-screening-partner message with Forum Jump + Go is classified as blocked and NEVER clicks Forum Jump Go', async () => {

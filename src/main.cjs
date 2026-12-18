@@ -76,6 +76,7 @@ const camoufox = new CamoufoxManager({
     getProfile: id => store.get(id),
     openProxy,
     checkIp,
+    lookupLocation,
     startTor: startProfileTor
   }, onProgress, options),
   discoverPage: async (page, _config, { signal, onProgress } = {}) => {
@@ -89,7 +90,7 @@ const camoufox = new CamoufoxManager({
     const aiSettings = await aiStore.getRuntime();
     return autofillPage(page, fullConfig, aiSettings, options);
   },
-  submitAndClassify: async (page, config, { dialogs, initialUrl, credentialMode, signal }) => {
+  submitAndClassify: async (page, config, { dialogs, initialUrl, credentialMode, routeCountryCode, signal }) => {
     if (signal?.aborted) return { aborted: true };
     const otp = await detectEmailOtpPrompt(page);
     if (signal?.aborted) return { aborted: true };
@@ -106,7 +107,7 @@ const camoufox = new CamoufoxManager({
     if (unfilled.length > 0) {
       const fullConfig = await automationStore.get(config.id);
       const aiSettings = await aiStore.getRuntime();
-      await autofillPage(page, fullConfig, aiSettings, { credentialMode, signal, skipInitialWait: true }).catch(() => {});
+      await autofillPage(page, fullConfig, aiSettings, { credentialMode, routeCountryCode, signal, skipInitialWait: true }).catch(() => {});
       if (signal?.aborted) return { aborted: true };
       const gateAfter = await detectPageAntiBotGate(page);
       if (gateAfter.detected) {
