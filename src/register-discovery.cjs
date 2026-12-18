@@ -97,7 +97,8 @@ function classifyFormCandidate(info) {
     const sig = normalizeText([ctrl.name, ctrl.id, ctrl.label, ctrl.placeholder, ac].filter(Boolean).join(' '));
 
     if (type === 'checkbox') {
-      if (/(terms|tos|privacy|policy|agree|rules|consent|accept|podmienk|suhlas|18\+|code\s+of\s+conduct|guidelines)/i.test(sig)) {
+      const isMarketingBox = /(newsletter|marketing|promo|offers|unsubscribe|mailing\s+list|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|withdraw\s+(?:my|your)\s+consent)/i.test(sig);
+      if (!isMarketingBox && /(terms|tos|privacy|policy|agree|rules|consent|accept|podmienk|suhlas|18\+|code\s+of\s+conduct|guidelines)/i.test(sig)) {
         hasTermsCheckbox = true;
       }
       if (/(remember|stay\s+logged|keep\s+me\s+(logged|signed)|stay\s+signed|auto\s*login|zapamat|trvale)/i.test(sig)) {
@@ -210,15 +211,18 @@ function classifyFormCandidate(info) {
     (hasDedicatedUsername && passwordCount >= 1) ||
     (hasDedicatedEmail && (headingLooksRegister || submitLooksRegister || metaLooksRegister || hasTermsCheckbox || hasDob));
 
+  // Unconditional newsletter / mailing-list / email-subscription guard (MUST run BEFORE scoring as registration,
+  // even if the box has a "newsletter-signup" class or an "I agree to receive emails... Privacy Policy" checkbox!)
+  if (!passwordCount && !hasDedicatedUsername && !hasDob &&
+      (/\b(newsletter|subscribe|mailing\s+list|unsubscribe)\b|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|withdraw\s+(?:my|your)\s+consent/i.test(`${heading} ${submitText} ${bodyText} ${meta}`))) {
+    return { kind: 'other', confidence: 0, score: 0, reasons: ['newsletter'] };
+  }
+
   // Hard guard against misclassifying a Login form as Registration!
   if (hasCoreRegInputs && regScore >= 35 && regScore > loginScore + 10) {
     // Extra safety: if it's a 2-field form with remember-me or forgot-password or login submit/heading, it's LOGIN!
     if (isTwoFieldAuth && (hasRememberMeCheckbox || hasForgotPassword || submitLooksLogin || headingLooksLogin || hasLoginIdentifier || hasCurrentPasswordAc)) {
       return { kind: 'login', confidence: loginScore, score: loginScore, reasons };
-    }
-    // Single-email-only newsletter check: must not be a newsletter form
-    if (!passwordCount && !hasDedicatedUsername && !hasDob && !hasTermsCheckbox && /\b(newsletter|subscribe|mailing\s+list)\b/i.test(heading + ' ' + submitText + ' ' + bodyText + ' ' + meta)) {
-      return { kind: 'other', confidence: 0, score: 0, reasons: ['newsletter'] };
     }
     return { kind: 'registration', confidence: regScore, score: regScore - loginScore, reasons };
   }
@@ -376,14 +380,22 @@ async function inspectPageRegistrationState(page) {
     };
 
     const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+    const isCookieBanner = el => {
+      if (!el) return false;
+      const sig = [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute?.('aria-label')].filter(Boolean).join(' ').toLowerCase();
+      if (/(onetrust|ot-sdk|cookie-?banner|cookie-?consent|cookie-?notice|cookie-?policy|qc-cmp|fc-consent|didomi|cookiebot|your choice on cookies)/i.test(sig)) return true;
+      const txt = (el.innerText || '').slice(0, 260).toLowerCase();
+      return /(your choice on cookies|we and our \d+ partners|we use cookies|this website uses cookies|manage cookie)/i.test(txt);
+    };
 
     const isInsideModal = el => {
       if (!el) return false;
       const modalAncestor = el.closest(MODAL_SELECTOR);
-      if (modalAncestor && isVisible(modalAncestor)) return true;
+      if (modalAncestor && isVisible(modalAncestor) && !isCookieBanner(modalAncestor)) return true;
       // Fallback: check for fixed/overlay container with high z-index that doesn't cover the whole body as a navbar
       let cur = el.parentElement;
       for (let d = 0; d < 8 && cur && cur !== document.body; d++) {
+        if (isCookieBanner(cur)) return false;
         const st = getComputedStyle(cur);
         const z = Number.parseInt(st.zIndex, 10);
         if ((st.position === 'fixed' || st.position === 'absolute') && Number.isFinite(z) && z >= 20) {
@@ -481,9 +493,9 @@ async function inspectPageRegistrationState(page) {
     const seen = new Set();
     document.querySelectorAll('[data-pd-form-idx]').forEach(el => el.removeAttribute('data-pd-form-idx'));
 
-    // 1. All visible <form> elements
+    // 1. All visible <form> elements (skip cookie consent forms)
     for (const form of document.querySelectorAll('form')) {
-      if (!isVisible(form)) continue;
+      if (!isVisible(form) || isCookieBanner(form) || isCookieBanner(form.closest(MODAL_SELECTOR))) continue;
       seen.add(form);
       const info = extractContainerInfo(form);
       if (info.controls.length || info.submitTexts.length) {
@@ -495,7 +507,7 @@ async function inspectPageRegistrationState(page) {
 
     // 2. Active visible modals that have inputs NOT inside a <form> (React/Vue/SPA popups)
     for (const modal of document.querySelectorAll(MODAL_SELECTOR)) {
-      if (!isVisible(modal)) continue;
+      if (!isVisible(modal) || isCookieBanner(modal)) continue;
       const hasFormInside = Array.from(modal.querySelectorAll('form')).some(f => seen.has(f));
       if (!hasFormInside && modal.querySelector('input, select, textarea')) {
         const info = extractContainerInfo(modal);
@@ -620,11 +632,23 @@ async function collectClickableCandidates(page) {
       const style = getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
       const rect = el.getBoundingClientRect();
-      return rect.width > 1 && rect.height > 1 && rect.bottom > 0 && rect.right > 0;
+      if (rect.width <= 1 || rect.height <= 1) return false;
+      // Use document coordinates so header links (REGISTER / LOG IN) scrolled above viewport remain visible,
+      // while CSS offscreen-hidden (left: -9999px) sr-only elements are still excluded.
+      const docLeft = rect.left + (window.scrollX || 0);
+      const docTop = rect.top + (window.scrollY || 0);
+      return docLeft + rect.width > -50 && docTop + rect.height > -50;
     };
 
     const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
-    const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).some(isVisible);
+    const isCookieBanner = el => {
+      if (!el) return false;
+      const sig = [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute?.('aria-label')].filter(Boolean).join(' ').toLowerCase();
+      if (/(onetrust|ot-sdk|cookie-?banner|cookie-?consent|cookie-?notice|cookie-?policy|qc-cmp|fc-consent|didomi|cookiebot|your choice on cookies)/i.test(sig)) return true;
+      const txt = (el.innerText || '').slice(0, 260).toLowerCase();
+      return /(your choice on cookies|we and our \d+ partners|we use cookies|this website uses cookies|manage cookie)/i.test(txt);
+    };
+    const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).some(m => isVisible(m) && !isCookieBanner(m));
 
     const nodes = new Set(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="tab"], [data-xf-click]'));
     // Also capture React/SPA clickable <span>/<div> elements (cursor: pointer) with short auth labels (e.g. "Sign up" / "Sign up using email")
@@ -650,7 +674,9 @@ async function collectClickableCandidates(page) {
       if (!text && !ariaLabel && !title && !href) continue;
 
       const modalEl = el.closest(MODAL_SELECTOR);
-      const inModal = Boolean(modalEl && isVisible(modalEl));
+      const inCookieBanner = Boolean(modalEl && isCookieBanner(modalEl));
+      if (inCookieBanner) continue;
+      const inModal = Boolean(modalEl && isVisible(modalEl) && !inCookieBanner);
       const formEl = el.closest('form');
       const formMeta = formEl ? [formEl.getAttribute('action'), formEl.id, formEl.className].join(' ').toLowerCase() : '';
       const inLoginForm = Boolean(formEl && (/(login|signin|sign-in)/i.test(formMeta) || Boolean(formEl.querySelector('input[type="password"]'))));
@@ -701,7 +727,7 @@ async function collectClickableCandidates(page) {
         isTab,
         isActiveTab
       });
-      if (items.length >= 250) break;
+      if (items.length >= 1500) break;
     }
 
     return items;
@@ -803,38 +829,51 @@ async function evaluatePageStepWithAi(state, candidates, aiSettings, { fetchFn, 
     })))
   ].filter(Boolean).join('\n');
 
-  try {
-    const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
-    const action = String(parsed?.action || '').trim().toLowerCase();
-    const reason = String(parsed?.reason || '').trim().slice(0, 120);
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) return null;
+    try {
+      const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal, { timeoutMs: 25000 });
+      const action = String(parsed?.action || '').trim().toLowerCase();
+      const reason = String(parsed?.reason || '').trim().slice(0, 120);
 
-    if (action === 'fill_form') {
-      const formIdx = Number(parsed?.formIndex);
-      const validForm = visibleForms.find(f => f.formIndex === formIdx) ?? (visibleForms.length === 1 ? visibleForms[0] : null);
-      if (validForm) {
-        return { action: 'fill_form', formIndex: validForm.formIndex, inModal: Boolean(validForm.inModal), reason };
-      }
-      if (visibleForms.length > 0) {
-        return { action: 'fill_form', formIndex: visibleForms[0].formIndex, inModal: Boolean(visibleForms[0].inModal), reason };
-      }
-    }
-    if (action === 'click') {
-      const chosenIndex = Number(parsed?.index);
-      if (Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < shortlist.length) {
-        const pickedKey = shortlist[chosenIndex].key;
-        const cand = candidates.find(c => c.key === pickedKey) || null;
-        if (cand) {
-          return { action: 'click', cand, reason };
+      if (action === 'fill_form') {
+        const formIdx = Number(parsed?.formIndex);
+        const validForm = visibleForms.find(f => f.formIndex === formIdx) ?? (visibleForms.length === 1 ? visibleForms[0] : null);
+        if (validForm) {
+          return { action: 'fill_form', formIndex: validForm.formIndex, inModal: Boolean(validForm.inModal), reason };
+        }
+        if (visibleForms.length > 0) {
+          return { action: 'fill_form', formIndex: visibleForms[0].formIndex, inModal: Boolean(visibleForms[0].inModal), reason };
         }
       }
+      if (action === 'click') {
+        const chosenIndex = Number(parsed?.index);
+        if (Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < shortlist.length) {
+          const pickedKey = shortlist[chosenIndex].key;
+          const cand = candidates.find(c => c.key === pickedKey) || null;
+          if (cand) {
+            return { action: 'click', cand, reason };
+          }
+        }
+      }
+      if (action === 'awaiting_email_code' || action === 'blocked' || action === 'evaluate_outcome' || action === 'wait' || action === 'stop') {
+        return { action, reason };
+      }
+      lastError = Error(`Unexpected AI decision: ${JSON.stringify(parsed).slice(0, 100)}`);
+      break;
+    } catch (err) {
+      if (signal?.aborted) return null;
+      lastError = err;
+      const transient = /(429|500|502|503|504|timeout|aborted|fetch failed|network|ECONNRESET|ETIMEDOUT)/i.test(String(err?.message || ''));
+      if (attempt === 0 && transient) {
+        await new Promise(resolve => setTimeout(resolve, 850));
+        continue;
+      }
+      break;
     }
-    if (action === 'awaiting_email_code' || action === 'blocked' || action === 'evaluate_outcome' || action === 'wait' || action === 'stop') {
-      return { action, reason };
-    }
-  } catch {
-    // Ignore AI errors and fall back cleanly to offline heuristics
   }
-  return null;
+  return lastError ? { action: 'error', error: String(lastError.message || 'AI request failed').slice(0, 160) } : null;
 }
 
 async function markAiSelectedRegForm(page, formIndex) {
@@ -850,25 +889,36 @@ async function markAiSelectedRegForm(page, formIndex) {
   }
 }
 
-async function waitForPageOrDomUpdate(page, prevUrl, signal) {
+async function waitForPageOrDomUpdate(page, prevUrl, signal, { navPromise = null, expectNav = false } = {}) {
   const start = Date.now();
-  const maxWaitMs = 2600;
-  // Brief wait for navigation or modal/overlay render
-  if (typeof page.waitForLoadState === 'function') {
-    await Promise.race([
-      page.waitForLoadState('domcontentloaded', { timeout: 2200 }).catch(() => {}),
-      typeof page.waitForTimeout === 'function' ? page.waitForTimeout(550).catch(() => {}) : Promise.resolve()
+  const maxWaitMs = expectNav ? 7500 : 3200;
+
+  if (navPromise) {
+    const navRaceMs = expectNav ? 5500 : 1200;
+    const navRes = await Promise.race([
+      navPromise,
+      typeof page.waitForTimeout === 'function' ? page.waitForTimeout(navRaceMs).then(() => 'timeout') : Promise.resolve('timeout')
     ]);
+    if (navRes === true) {
+      if (typeof page.waitForLoadState === 'function') {
+        await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
+      }
+      if (typeof page.waitForTimeout === 'function') {
+        await page.waitForTimeout(450).catch(() => {});
+      }
+      return;
+    }
   }
+
   while (Date.now() - start < maxWaitMs) {
     if (signal?.aborted) return;
     const nowUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
     if (nowUrl && prevUrl && nowUrl !== prevUrl) {
       if (typeof page.waitForLoadState === 'function') {
-        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+        await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
       }
       if (typeof page.waitForTimeout === 'function') {
-        await page.waitForTimeout(400).catch(() => {});
+        await page.waitForTimeout(450).catch(() => {});
       }
       return;
     }
@@ -880,7 +930,7 @@ async function waitForPageOrDomUpdate(page, prevUrl, signal) {
       return;
     }
     if (typeof page.waitForTimeout === 'function') {
-      await page.waitForTimeout(220).catch(() => {});
+      await page.waitForTimeout(250).catch(() => {});
     } else {
       break;
     }
@@ -924,10 +974,29 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
       return { found: false, aborted: true, kind: 'aborted', inModal: false, steps };
     }
 
-    let state;
-    try {
-      state = await inspectPageRegistrationState(page);
-    } catch {
+    let state = null;
+    for (let inspectTry = 0; inspectTry < 3; inspectTry++) {
+      try {
+        state = await inspectPageRegistrationState(page);
+        break;
+      } catch (inspectErr) {
+        if (signal?.aborted) {
+          return { found: false, aborted: true, kind: 'aborted', inModal: false, steps };
+        }
+        const isNavRace = /(execution context|navigat|detached|target closed)/i.test(String(inspectErr?.message || ''));
+        if (isNavRace && inspectTry < 2) {
+          if (typeof page.waitForLoadState === 'function') {
+            await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+          }
+          if (typeof page.waitForTimeout === 'function') {
+            await page.waitForTimeout(500).catch(() => {});
+          }
+          continue;
+        }
+        return { found: false, kind: 'error', inModal: false, reason: inspectErr?.message || 'Could not inspect page', steps };
+      }
+    }
+    if (!state) {
       return { found: false, kind: 'error', inModal: false, steps };
     }
 
@@ -954,6 +1023,7 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
     let chosen = null;
     let viaAi = false;
     let aiReason = '';
+    let aiError = '';
 
     // AI-EVALUATES-EVERY-PAGE: whenever an AI provider (e.g. Gemini) is configured,
     // ask AI on EVERY page whether to fill a specific registration form, click a button/link,
@@ -964,9 +1034,13 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
       if (signal?.aborted) {
         return { found: false, aborted: true, kind: 'aborted', inModal: false, steps };
       }
-      if (decision) {
+      if (decision?.action === 'error') {
+        aiError = decision.error || 'AI evaluation failed';
+        onProgress?.(`AI warning (${aiError}) — checking safe navigation fallback…`);
+      } else if (decision) {
         if (decision.action === 'fill_form') {
           await markAiSelectedRegForm(page, decision.formIndex);
+          onProgress?.(`AI found registration form${decision.reason ? ` (${decision.reason})` : ''}…`);
           return { found: true, kind: 'registration', inModal: decision.inModal, formIndex: decision.formIndex, reason: decision.reason, viaAi: true, steps };
         }
         if (decision.action === 'awaiting_email_code') {
@@ -995,18 +1069,21 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
       }
     }
 
-    // Offline fallback ONLY when no AI provider is configured (builtin) or AI call failed
+    // Offline fallback ONLY when no AI provider is configured (builtin) or AI call errored
     if (!chosen) {
       if (state.kind === 'blocked') {
         return { found: false, kind: 'blocked', inModal: false, reason: state.reason || 'Access denied / IP or ASN banned', steps };
       }
+      // If AI is configured and errored, NEVER blindly fill a questionable form — only allow
+      // a confirmed registration form or an unambiguous Tier-1 navigation click (REGISTER / Sign up),
+      // otherwise surface the exact AI error cleanly!
       if (state.kind === 'registration') {
         const regIdx = state.best?.formIndex;
         if (Number.isInteger(regIdx)) await markAiSelectedRegForm(page, regIdx);
-        return { found: true, kind: 'registration', inModal: state.inModal, steps };
+        return { found: true, kind: 'registration', inModal: state.inModal, aiWarning: aiError || undefined, steps };
       }
       if (step === maxSteps) {
-        return { found: false, kind: state.kind, inModal: state.inModal, steps };
+        return { found: false, kind: state.kind, inModal: state.inModal, reason: aiError ? `AI error: ${aiError}` : undefined, steps };
       }
       const mode = state.kind === 'login'
         ? 'from_login'
@@ -1019,12 +1096,15 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
       const scored = [];
       for (const cand of unclicked) {
         const { score, tier } = scoreDiscoveryCandidate(cand, { mode, currentUrl });
-        if (score > 0) {
+        if (score > 0 && (!aiError || tier === 1 || score >= 80)) {
           scored.push({ cand, score, tier });
         }
       }
       scored.sort((a, b) => b.score - a.score);
       chosen = scored[0]?.cand ?? null;
+      if (!chosen && aiError) {
+        return { found: false, kind: 'error', inModal: state.inModal, reason: `AI error: ${aiError}`, steps };
+      }
     }
 
     if (signal?.aborted) {
@@ -1056,13 +1136,19 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
     steps.push({ mode, label: chosenLabel, href: chosen.href || '', viaAi, reason: aiReason });
 
     const prevUrl = currentUrl;
+    const hrefVal = String(chosen.href || '').trim();
+    const expectNav = Boolean(chosen.tag === 'a' && hrefVal && !hrefVal.startsWith('#') && !/^javascript:/i.test(hrefVal) && !chosen.isOverlayTrigger);
+    const navPromise = typeof page.waitForEvent === 'function'
+      ? page.waitForEvent('domcontentloaded', { timeout: expectNav ? 10000 : 3000 }).then(() => true).catch(() => false)
+      : null;
+
     let clicked = false;
     try {
       const locator = page.locator(`[data-pd-disc="${chosen.key}"]`).first();
       await locator.click({ timeout: 3500 });
       clicked = true;
     } catch {
-      // Fallback: force click or direct JS click (covers sticky headers / minor overlays)
+      // Fallback: force click or direct JS click (covers sticky headers / minor overlays / cookie banners)
       try {
         await page.locator(`[data-pd-disc="${chosen.key}"]`).first().click({ force: true, timeout: 2000 });
         clicked = true;
@@ -1078,7 +1164,7 @@ async function discoverRegistrationForm(page, { aiSettings = null, onProgress, f
     }
 
     if (!clicked) continue;
-    await waitForPageOrDomUpdate(page, prevUrl, signal);
+    await waitForPageOrDomUpdate(page, prevUrl, signal, { navPromise, expectNav });
   }
 
   return { found: false, kind: 'none', inModal: false, steps };

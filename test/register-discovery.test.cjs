@@ -7,6 +7,7 @@ const {
   discoverRegistrationForm
 } = require('../src/register-discovery.cjs');
 const { CamoufoxManager } = require('../src/camoufox.cjs');
+const { inferFieldRole } = require('../src/automation.cjs');
 const {
   checkControlResilient,
   buildFieldFillPlan,
@@ -1281,4 +1282,143 @@ test('post-registration temporary Cloudflare loading check returns challenge_pen
   assert.equal(finalized, 0, 'Must NOT mark config as blocked during temporary Cloudflare loading check');
   assert.equal(manager.waitingForManualSubmit, true);
   await manager.stop();
+});
+
+test('CorvetteForum newsletter box with Privacy Policy / withdraw consent checkbox is NEVER classified as registration or ToS', async () => {
+  // 1. inferFieldRole must classify newsletter email-opt-in checkbox (even with "agree" + "Privacy Policy") as marketing_consent!
+  const marketingRole = inferFieldRole({
+    tag: 'input',
+    type: 'checkbox',
+    name: 'newsletter_consent',
+    id: 'newsletter_consent',
+    label: 'I agree to receive emails from the site. I can unsubscribe anytime to withdraw my consent. Read our Privacy Policy for more info.'
+  });
+  assert.equal(marketingRole, 'marketing_consent');
+
+  // Genuine registration Terms checkbox still returns tos_consent!
+  const tosRole = inferFieldRole({
+    tag: 'input',
+    type: 'checkbox',
+    name: 'agree',
+    id: 'agree',
+    label: 'I have read and agreed to the Terms of Service and Privacy Policy.'
+  });
+  assert.equal(tosRole, 'tos_consent');
+
+  // 2. classifyFormCandidate must reject newsletter box even when class="newsletter-signup" AND checkbox mentions "agree" + "Privacy Policy"!
+  const cfNewsletter = classifyFormCandidate({
+    inModal: false,
+    action: '/newsletter-signup',
+    className: 'newsletter-signup-form',
+    heading: 'Receive the Latest News from CorvetteForum',
+    submitTexts: ['Subscribe'],
+    bodyText: 'Receive the Latest News from CorvetteForum I agree to receive emails from the site. I can unsubscribe anytime to withdraw my consent. Read our Privacy Policy for more info.',
+    controls: [
+      { tag: 'input', type: 'email', name: 'email', placeholder: 'Email Address' },
+      { tag: 'input', type: 'checkbox', name: 'consent', label: 'I agree to receive emails from the site. I can unsubscribe anytime to withdraw my consent. Read our Privacy Policy for more info.' }
+    ]
+  });
+  assert.equal(cfNewsletter.kind, 'other');
+
+  // 3. Even if AI throws an HTTP error on homepage with newsletter + REGISTER, discovery clicks REGISTER and NEVER fills the newsletter!
+  const page = createStatefulMockPage([
+    {
+      url: 'https://www.corvetteforum.com/',
+      title: 'CorvetteForum',
+      containers: [
+        {
+          formIndex: 0,
+          inModal: false,
+          action: '/newsletter-signup',
+          className: 'newsletter-signup',
+          heading: 'Receive the Latest News from CorvetteForum',
+          submitTexts: ['Subscribe'],
+          bodyText: 'Receive the Latest News from CorvetteForum I agree to receive emails from the site. I can unsubscribe anytime to withdraw my consent. Read our Privacy Policy for more info.',
+          controls: [
+            { tag: 'input', type: 'email', name: 'email', placeholder: 'Email Address' },
+            { tag: 'input', type: 'checkbox', name: 'consent', label: 'I agree to receive emails from the site. I can unsubscribe anytime to withdraw my consent. Read our Privacy Policy for more info.' }
+          ]
+        }
+      ],
+      clickables: [
+        { key: 'hdr_reg', tag: 'a', text: 'REGISTER', href: '/forums/register.php', inHeader: true, nextState: 1 },
+        { key: 'sub_btn', tag: 'button', text: 'Subscribe', nextState: 0 }
+      ]
+    },
+    {
+      url: 'https://www.corvetteforum.com/forums/register.php',
+      title: 'Register - CorvetteForum',
+      containers: [
+        {
+          formIndex: 0,
+          inModal: false,
+          action: '/forums/register.php?do=addmember',
+          heading: 'Register',
+          submitTexts: ['Complete Registration'],
+          controls: [
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', label: 'Password' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]);
+
+  const progress = [];
+  const res = await discoverRegistrationForm(page, {
+    aiSettings: { enabled: true, provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash', apiKey: 'test-key' },
+    onProgress: note => progress.push(note),
+    fetchFn: async () => ({ ok: false, status: 400, text: async () => 'Invalid key' })
+  });
+  assert.equal(res.found, true);
+  assert.deepEqual(page.clickedKeys, ['hdr_reg']);
+  assert.ok(progress.some(p => /AI warning/i.test(p)), 'AI error must be surfaced transparently');
+
+  // 4. CamoufoxManager NEVER falls through to fillPage when discoverPage throws, AND runs discoverPage on fillNow() (Refill)!
+  let discoverCalls = 0;
+  let fillCalls = 0;
+  const mgr = new CamoufoxManager({
+    resolveRoute: async () => ({ profileId: 'direct', name: 'Direct', scheme: 'direct', ip: '1.2.3.4', priorityIndex: 0 }),
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://www.corvetteforum.com/',
+          goto: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    discoverPage: async () => {
+      discoverCalls++;
+      throw Error('Simulated discovery crash');
+    },
+    fillPage: async () => {
+      fillCalls++;
+      return { filledCount: 2, configCount: 2, aiCount: 0 };
+    }
+  });
+
+  await mgr.start({
+    id: 'cfg-no-fallthrough',
+    sequenceNumber: 1,
+    name: 'CorvetteForum',
+    targetUrl: 'https://www.corvetteforum.com/',
+    status: 'not_started'
+  });
+  assert.equal(discoverCalls, 1);
+  assert.equal(fillCalls, 0, 'Must NEVER fall through to fillPage when discoverPage throws');
+  assert.match(mgr.getState().message, /Page evaluation error: Simulated discovery crash/);
+
+  await mgr.fillNow();
+  assert.equal(discoverCalls, 2, 'Refill / Continue MUST still run discoverPage (AI evaluation) instead of skipping straight to fillPage');
+  assert.equal(fillCalls, 0);
+  await mgr.stop();
 });

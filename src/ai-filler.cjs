@@ -808,11 +808,11 @@ function combineAbortSignals(timeoutMs, externalSignal) {
   return externalSignal;
 }
 
-async function callLlmProvider(aiSettings, prompt, fetchFn = globalThis.fetch, externalSignal = null) {
+async function callLlmProvider(aiSettings, prompt, fetchFn = globalThis.fetch, externalSignal = null, { timeoutMs = 15000 } = {}) {
   if (typeof fetchFn !== 'function') throw Error('Fetch API is unavailable.');
   if (externalSignal?.aborted) throw Error('Aborted');
   const { provider, baseUrl, model, apiKey } = aiSettings;
-  const signal = combineAbortSignals(15000, externalSignal);
+  const signal = combineAbortSignals(timeoutMs, externalSignal);
 
   if (provider === 'gemini') {
     if (!apiKey) throw Error('Enter a Gemini API key in AI Model settings.');
@@ -1041,19 +1041,38 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
       return isVisible(el);
     };
 
-    // Prefer the active registration modal/form instead of header quick-login, site search, or login modals
+    // Prefer the active registration modal/form instead of header quick-login, site search, cookie banners, or newsletter boxes
     const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+    const isCookieBanner = node => {
+      if (!node) return false;
+      const sig = [node.id, typeof node.className === 'string' ? node.className : '', node.getAttribute?.('aria-label')].filter(Boolean).join(' ').toLowerCase();
+      if (/(onetrust|ot-sdk|cookie-?banner|cookie-?consent|cookie-?notice|cookie-?policy|qc-cmp|fc-consent|didomi|cookiebot|your choice on cookies)/i.test(sig)) return true;
+      const txt = (node.innerText || '').slice(0, 260).toLowerCase();
+      return /(your choice on cookies|we and our \d+ partners|we use cookies|this website uses cookies|manage cookie)/i.test(txt);
+    };
+    const isNewsletterBlock = node => {
+      if (!node) return false;
+      const meta = [node.getAttribute?.('action'), node.id, node.getAttribute?.('name'), typeof node.className === 'string' ? node.className : ''].filter(Boolean).join(' ').toLowerCase();
+      const txt = (node.innerText || '').slice(0, 320).toLowerCase();
+      const hasPassword = Boolean(node.querySelector?.('input[type="password"]'));
+      const hasUsername = Array.from(node.querySelectorAll?.('input, textarea') || []).some(c =>
+        /\b(username|user_?name|display_?name|nickname|handle)\b/i.test([c.name, c.id, c.placeholder, c.autocomplete].join(' '))
+      );
+      if (hasPassword || hasUsername) return false;
+      return /(newsletter|mailing\s*list|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|unsubscribe\s+anytime|withdraw\s+(?:my|your)\s+consent|\bsubscribe\b)/i.test(`${meta} ${txt}`);
+    };
     const isInsideModal = node => {
       if (!node) return false;
       const m = node.closest?.(MODAL_SELECTOR);
-      return Boolean(m && isVisible(m));
+      return Boolean(m && isVisible(m) && !isCookieBanner(m));
     };
     const scoreAuthContainer = container => {
+      if (isCookieBanner(container)) return { score: -100, controls: [] };
       const controls = Array.from(container.querySelectorAll('input, select, textarea')).filter(isFillableControl);
       if (!controls.length) return { score: -Infinity, controls };
       const meta = [container.getAttribute?.('action'), container.id, container.getAttribute?.('name'), typeof container.className === 'string' ? container.className : ''].filter(Boolean).join(' ').toLowerCase();
       const modalRoot = container.closest?.(MODAL_SELECTOR) || (container.matches?.(MODAL_SELECTOR) ? container : null);
-      const inModal = Boolean(modalRoot && isVisible(modalRoot));
+      const inModal = Boolean(modalRoot && isVisible(modalRoot) && !isCookieBanner(modalRoot));
       const heading = Array.from((inModal ? modalRoot : container).querySelectorAll('h1, h2, h3, h4, .overlay-title, .modal-title, .p-title-value, .blockhead, legend'))
         .filter(isVisible).slice(0, 2).map(n => (n.innerText || '').trim()).join(' ').toLowerCase();
       const submitTxt = Array.from(container.querySelectorAll('button, input[type="submit"], input[type="button"]'))
@@ -1064,10 +1083,21 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
       const pwCount = controls.filter(c => (c.type || '').toLowerCase() === 'password').length;
       const hasEmail = controls.some(c => (c.type || '').toLowerCase() === 'email' || (/\b(e-?mail|emailaddress)\b/i.test([c.name, c.id, c.placeholder].join(' ')) && !/or\s+e-?mail|e-?mail\s+or/i.test([c.name, c.id, c.placeholder].join(' '))));
       const hasUser = controls.some(c => /\b(username|user_?name|display_?name|nickname|handle)\b/i.test([c.name, c.id, c.placeholder, c.autocomplete].join(' ')) && !/or\s+e-?mail|e-?mail\s+or/i.test([c.name, c.id, c.placeholder].join(' ')));
-      const hasDobOrTerms = controls.some(c => /(bday|birth|dob|month|year|terms|agree|accept|privacy|rules)/i.test([c.name, c.id, c.autocomplete].join(' ')));
+      const hasDob = controls.some(c => /(bday|birth|dob)/i.test([c.name, c.id, c.autocomplete].join(' ')));
+      const hasDobOrTerms = hasDob || controls.some(c => {
+        const sig = [c.name, c.id, c.autocomplete, c.closest?.('label')?.textContent || ''].join(' ').toLowerCase();
+        if (/(newsletter|unsubscribe|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?)|marketing|withdraw\s+(?:my|your)\s+consent)/i.test(sig)) return false;
+        return /(terms|agree|accept|privacy|rules)/i.test(sig);
+      });
       const hasNewPw = controls.some(c => (c.getAttribute('autocomplete') || '').toLowerCase() === 'new-password');
       const hasRemember = controls.some(c => c.type === 'checkbox' && /(remember|stay.?logged|keep.?me)/i.test([c.name, c.id, c.closest('label')?.textContent || ''].join(' ')));
       const hasForgot = /forgot\s*(your\s*)?password|reset\s*(your\s*)?password|lost\s*(your\s*)?password/i.test(containerText);
+
+      // Unconditionally reject newsletter / mailing-list / subscribe boxes (even if their class contains "signup" or checkbox mentions "Privacy Policy"!)
+      const isNewsletterForm = pwCount === 0 && !hasUser && !hasDob &&
+        (/(newsletter|mailing\s*list|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|unsubscribe\s+anytime|withdraw\s+(?:my|your)\s+consent)/i.test(`${meta} ${heading} ${submitTxt} ${containerText.slice(0, 300)}`) ||
+          /\bsubscribe\b/i.test(submitTxt));
+      if (isNewsletterForm) return { score: -100, controls };
 
       const looksRegister = /(register|sign[\s-]*up|create\s*(an?\s*)?account|new\s*account|newuser|regform)/i.test(`${meta} ${heading} ${submitTxt}`);
       const looksLogin = /(log[\s-]*in|sign[\s-]*in)/i.test(`${meta} ${heading} ${submitTxt}`) && !looksRegister;
@@ -1093,7 +1123,7 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
 
     const candidateContainers = Array.from(document.querySelectorAll('form'));
     for (const modal of document.querySelectorAll(MODAL_SELECTOR)) {
-      if (!isVisible(modal)) continue;
+      if (!isVisible(modal) || isCookieBanner(modal)) continue;
       if (!modal.querySelector('form') && modal.querySelector('input, select, textarea')) {
         candidateContainers.push(modal);
       }
@@ -1113,7 +1143,7 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
     }
 
     const useRegForm = Boolean(bestForm && bestScore > 0);
-    // If all visible forms on the page are rejected login/search forms (bestScore <= -50), don't accidentally fill them via document fallback
+    // If all visible forms on the page are rejected login/search/newsletter forms (bestScore <= -50), don't accidentally fill them via document fallback
     if (!useRegForm && candidateContainers.length > 0 && bestScore <= -50) {
       return { pageTitle: document.title || '', fields: [] };
     }
@@ -1121,6 +1151,10 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
     const elements = Array.from(root.querySelectorAll('input, select, textarea')).filter(el => {
       if (!isFillableControl(el)) return false;
       if (!useRegForm && !isInsideModal(el) && el.closest('header, nav, footer, [role="search"]')) return false;
+      if (!useRegForm) {
+        const block = el.closest('form, section, aside, [class*="newsletter"], [id*="newsletter"], [class*="subscribe"], [id*="subscribe"]') || el.parentElement?.parentElement;
+        if (isCookieBanner(block) || isNewsletterBlock(block)) return false;
+      }
       return true;
     });
 
@@ -1975,7 +2009,9 @@ async function findUnfilledFormFields(page) {
               const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
               const inModal = Boolean(modalRoot && isVisible(modalRoot));
               const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
-              const formText = (form.innerText || '').slice(0, 160).toLowerCase();
+              const formText = (form.innerText || '').slice(0, 260).toLowerCase();
+              const hasPwOrUser = controls.some(c => (c.type || '').toLowerCase() === 'password' || /\b(username|user_?name|display_?name)\b/i.test([c.name, c.id, c.placeholder].join(' ')));
+              if (!hasPwOrUser && /(newsletter|mailing\s*list|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|unsubscribe\s+anytime|\bsubscribe\b)/i.test(`${meta} ${formText}`)) continue;
               if (/(forumjump|forum\s*jump|forumdisplay|quick\s*nav|jump\s*to|newsletter|subscribe)/i.test(`${meta} ${formText}`) && !/register|signup/i.test(meta)) continue;
               if (controls.every(c => c.tagName === 'SELECT') && controls.length <= 2 && !/register|signup|birth|dob/i.test(`${meta} ${formText}`)) continue;
               let score = controls.length;
@@ -2042,6 +2078,9 @@ async function findUnfilledFormFields(page) {
             if (type === 'checkbox') {
               if (el.checked) continue;
               const sig = [el.name, el.id, describeEl(el)].join(' ').toLowerCase();
+              if (/(newsletter|marketing|promo|offers|unsubscribe|mailing\s*list|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|withdraw\s+(?:my|your)\s+consent)/i.test(sig)) {
+                continue;
+              }
               const isRequiredConsent = el.required || el.getAttribute('aria-required') === 'true' ||
                 /(terms|tos|privacy|policy|agree|consent|rules|accept|podmienk|s[uú]hlas|18\+)/i.test(sig);
               if (isRequiredConsent) {
@@ -2103,10 +2142,12 @@ async function clickRegistrationSubmit(page, { signal = null } = {}) {
         const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
         const inModal = Boolean(modalRoot && isVisible(modalRoot));
         const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
-        const formText = (form.innerText || '').slice(0, 160).toLowerCase();
+        const formText = (form.innerText || '').slice(0, 260).toLowerCase();
         const inputs = Array.from(form.querySelectorAll('input, select, textarea')).filter(el => isVisible(el) && !['hidden', 'submit', 'button'].includes((el.type || '').toLowerCase()));
         if (!inputs.length) continue;
         // Never pick Forum Jump / Quick Navigation / Search / Newsletter forms as a registration submit target!
+        const hasPwOrUser = inputs.some(c => (c.type || '').toLowerCase() === 'password' || /\b(username|user_?name|display_?name)\b/i.test([c.name, c.id, c.placeholder].join(' ')));
+        if (!hasPwOrUser && /(newsletter|mailing\s*list|receive\s+(?:the\s+)?(?:latest\s+)?(?:news|emails?|updates)|unsubscribe\s+anytime|\bsubscribe\b)/i.test(`${meta} ${formText}`)) continue;
         if (/(forumjump|forum\s*jump|forumdisplay|quick\s*nav|jump\s*to|newsletter|subscribe)/i.test(`${meta} ${formText}`) && !/register|signup/i.test(meta)) continue;
         const hasAuthInput = inputs.some(c => /(email|confirm|password|user|birth|dob|agree|terms)/i.test([c.name, c.id, c.type, c.placeholder].join(' ')));
         if (!hasAuthInput && !/(register|signup|sign-up|create.?account|newuser|regform)/i.test(meta)) continue;

@@ -387,11 +387,13 @@ function inferFieldRole(field) {
   // Consent checkboxes / radios (check before password/email/location so e.g. options[showemail] or show_password checkboxes aren't treated as text inputs)
   if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
     if (type === 'checkbox') {
+      // Check marketing/newsletter/receive-emails BEFORE tos_consent because newsletter opt-in checkboxes
+      // frequently say "I agree to receive emails from the site. I can unsubscribe anytime... Privacy Policy".
+      if (/(newsletter|marketing|promo|offers|updates|subscribe|unsubscribe|mailing[\s_-]*list|novink|showemail|receive[\s_-]+(?:the[\s_-]+)?(?:latest[\s_-]+)?(?:news|emails?|updates|offers|messages)|admin[\s_-]*email|withdraw\s+(?:my|your)\s+consent)/i.test(signal)) {
+        return 'marketing_consent';
+      }
       if (/(terms|tos|privacy|policy|agree|consent|rules|accept|podmienk|s[uú]hlas|18\+|age)/i.test(signal)) {
         return 'tos_consent';
-      }
-      if (/(newsletter|marketing|promo|updates|offers|subscribe|novink|showemail|receive.*email|admin.*email)/i.test(signal)) {
-        return 'marketing_consent';
       }
     }
     return 'other';

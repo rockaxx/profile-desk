@@ -811,9 +811,9 @@ class CamoufoxManager {
         const retryLabel = attemptRound > 0 ? ` (auto-retry ${attemptRound}/${MAX_AUTO_RETRIES})` : '';
         this.phase = 'fill';
 
-        // On first pass of a page, automatically locate/open the registration form or modal popup
-        // (supports base URLs, popup-only Register buttons, and Register hidden behind Login/Join!)
-        if (attemptRound === 0 && this.discoverPage && !forceSubmit) {
+        // On first pass of a page (including Refill/Continue), ALWAYS let AI evaluate the page first
+        // so we NEVER blindly fill a homepage newsletter box, pricing page, or login modal!
+        if (attemptRound === 0 && this.discoverPage) {
           this.setState({
             status: 'running',
             paused: false,
@@ -885,8 +885,19 @@ class CamoufoxManager {
               });
               return { filled: { filledCount: 0 } };
             }
-          } catch {
-            // Best-effort discovery: continue to autofill if the form is already present
+          } catch (discError) {
+            if (!this.isActionAlive(token, browser, config.id)) {
+              return { filled: null, aborted: true };
+            }
+            this.phase = 'waiting_manual';
+            this.setState({
+              status: 'running',
+              paused: false,
+              phase: 'waiting_manual',
+              needsAttention: true,
+              message: `Running ${label} via ${routeTag}${credTag} — Page evaluation error: ${discError?.message || 'Could not inspect page'} — click Refill to retry`
+            });
+            return { filled: { filledCount: 0 } };
           }
         }
 
