@@ -75,7 +75,11 @@ async function run(profile, fn, message) {
     notify(error.message, true);
   } finally {
     pending.delete(profile.id);
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
   }
 }
 
@@ -433,7 +437,11 @@ $('proxy-import-form').addEventListener('submit',async event => {
     const result = await api.importProxies(input);
     $('proxy-import').close();
     notify(result.imported + ' proxy profiles imported · ' + result.skipped + ' duplicates skipped');
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
   } catch (error) {
     $('proxy-import-error').textContent = error.message;
     $('proxy-import-error').hidden = false;
@@ -839,7 +847,11 @@ $('profile-form').addEventListener('submit', async event => {
     $('search').value = '';
     $('editor').close();
     notify('Profile saved');
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
   } catch (error) {
     $('form-error').textContent = error.message;
     $('form-error').hidden = false;
@@ -1936,7 +1948,11 @@ function askRemoveAutomationConfig(config) {
       await api.automationRemove(config.id);
       automationEdits.delete(config.id);
       notify('Automation config removed');
-      await refresh();
+      await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
       renderAutomation(true);
     } catch (error) {
       notify(error.message, true);
@@ -1983,7 +1999,11 @@ async function saveAutomationEntry(entry, errorNode) {
       automationEdits.delete(entry.id);
     }
     notify('Automation config saved');
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
     renderAutomation(true);
   } catch (error) {
     entry.error = error.message;
@@ -2663,7 +2683,11 @@ function buildCollapsedAutomationCard(config) {
       if (nextStatus === 'on_hold' && !config.customReport) {
         automationReportEdits.add(config.id);
       }
-      await refresh();
+      await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
       renderAutomation(true);
       if (nextStatus === 'on_hold' && !config.customReport) {
         const inputEl = document.querySelector(`[data-auto-report-input="${config.id}"]`);
@@ -2680,28 +2704,28 @@ function buildCollapsedAutomationCard(config) {
   statusSelect.dataset.autoStatusId = config.id;
   titleRow.append(statusSelect);
 
-  if (['waiting_for_verification', 'to_be_approved', 'finished'].includes(config.status)) {
-    const usedCredMode = config.lastResult?.credentialMode
-      || (/secondary credentials/i.test(config.lastResult?.reason || '') ? 'secondary' : (config.lastResult ? 'primary' : ''));
-    if (usedCredMode) {
-      const isSecondary = usedCredMode === 'secondary';
-      const usedEmail = config.lastResult?.registeredEmail
-        || (isSecondary ? (config.secondaryEmail || config.primaryEmail) : config.primaryEmail)
-        || '';
-      const credPill = element('span', 'automation-cred-pill ' + (isSecondary ? 'is-secondary' : 'is-primary'));
-      credPill.title = isSecondary
-        ? `Registered with Secondary email: ${usedEmail}`
-        : `Registered with Primary email: ${usedEmail}`;
-      credPill.append(
-        icon('mail'),
-        document.createTextNode(
-          isSecondary
-            ? (usedEmail ? `Secondary · ${usedEmail}` : 'Secondary email')
-            : (usedEmail ? `Primary · ${usedEmail}` : 'Primary email')
-        )
-      );
-      titleRow.append(credPill);
-    }
+  const usedCredMode = ['waiting_for_verification', 'to_be_approved', 'finished'].includes(config.status)
+    ? (config.lastResult?.credentialMode
+      || (/secondary credentials/i.test(config.lastResult?.reason || '') ? 'secondary' : (config.lastResult ? 'primary' : '')))
+    : '';
+  if (usedCredMode) {
+    const isSecondary = usedCredMode === 'secondary';
+    const usedEmail = config.lastResult?.registeredEmail
+      || (isSecondary ? (config.secondaryEmail || config.primaryEmail) : config.primaryEmail)
+      || '';
+    const credPill = element('span', 'automation-cred-pill ' + (isSecondary ? 'is-secondary' : 'is-primary'));
+    credPill.title = isSecondary
+      ? `Registered with Secondary email: ${usedEmail}`
+      : `Registered with Primary email: ${usedEmail}`;
+    credPill.append(
+      icon('mail'),
+      document.createTextNode(
+        isSecondary
+          ? (usedEmail ? `Secondary · ${usedEmail}` : 'Secondary email')
+          : (usedEmail ? `Primary · ${usedEmail}` : 'Primary email')
+      )
+    );
+    titleRow.append(credPill);
   }
 
   if (activeTask) {
@@ -2715,10 +2739,105 @@ function buildCollapsedAutomationCard(config) {
   if (fieldCount) {
     titleRow.append(element('span', 'automation-status-pill saved', `${fieldCount} HTML field${fieldCount === 1 ? '' : 's'}`));
   }
-  if (config.hasPassword) {
-    const lockPill = element('span', 'automation-role-pill');
-    lockPill.append(icon('lock'), document.createTextNode('Password'));
-    titleRow.append(lockPill);
+  if (config.hasPassword || config.hasSecondaryPassword) {
+    const hasBothPasswords = Boolean(config.hasPassword && config.hasSecondaryPassword);
+    const passWrap = element('span', 'automation-copy-pass-wrap');
+
+    const doCopyPassword = async mode => {
+      try {
+        const res = await api.automationCopyPassword(config.id, mode);
+        const modeLabel = res?.mode === 'secondary' ? 'Secondary' : 'Primary';
+        const suffix = res?.email ? ` (${res.email})` : '';
+        notify(`Copied ${modeLabel} password${suffix}`);
+      } catch (error) {
+        notify(error.message, true);
+      }
+    };
+
+    const closeAllPassMenus = () => {
+      document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+    };
+
+    let menuEl = null;
+    if (hasBothPasswords) {
+      menuEl = element('div', 'automation-copy-pass-menu');
+      const primaryOpt = element('button', 'automation-copy-pass-option');
+      primaryOpt.type = 'button';
+      primaryOpt.append(
+        icon('copy'),
+        element('span', 'automation-copy-pass-opt-title', 'Copy Primary'),
+        element('small', '', config.primaryEmail || 'Primary account')
+      );
+      primaryOpt.addEventListener('click', event => {
+        event.stopPropagation();
+        menuEl.classList.remove('is-open');
+        void doCopyPassword('primary');
+      });
+
+      const secondaryOpt = element('button', 'automation-copy-pass-option');
+      secondaryOpt.type = 'button';
+      secondaryOpt.append(
+        icon('copy'),
+        element('span', 'automation-copy-pass-opt-title', 'Copy Secondary'),
+        element('small', '', config.secondaryEmail || 'Secondary account')
+      );
+      secondaryOpt.addEventListener('click', event => {
+        event.stopPropagation();
+        menuEl.classList.remove('is-open');
+        void doCopyPassword('secondary');
+      });
+
+      menuEl.append(primaryOpt, secondaryOpt);
+    }
+
+    const copyBtn = element('button', 'automation-copy-pass-btn');
+    copyBtn.type = 'button';
+    if (usedCredMode) {
+      const targetMode = usedCredMode === 'secondary' ? 'secondary' : 'primary';
+      copyBtn.title = `Copy ${targetMode === 'secondary' ? 'Secondary' : 'Primary'} password used for registration`;
+      copyBtn.append(icon('copy'), document.createTextNode('Copy Password'));
+      copyBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        closeAllPassMenus();
+        void doCopyPassword(targetMode);
+      });
+      passWrap.append(copyBtn);
+      if (hasBothPasswords && menuEl) {
+        const caretBtn = element('button', 'automation-copy-pass-caret');
+        caretBtn.type = 'button';
+        caretBtn.title = 'Choose Primary or Secondary password to copy';
+        caretBtn.setAttribute('aria-label', 'Choose Primary or Secondary password');
+        caretBtn.append(icon('chevron-down'));
+        caretBtn.addEventListener('click', event => {
+          event.stopPropagation();
+          const willOpen = !menuEl.classList.contains('is-open');
+          closeAllPassMenus();
+          if (willOpen) menuEl.classList.add('is-open');
+        });
+        passWrap.append(caretBtn, menuEl);
+      }
+    } else if (hasBothPasswords && menuEl) {
+      copyBtn.title = 'Choose Primary or Secondary password to copy';
+      copyBtn.append(icon('copy'), document.createTextNode('Copy Password'), icon('chevron-down'));
+      copyBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        const willOpen = !menuEl.classList.contains('is-open');
+        closeAllPassMenus();
+        if (willOpen) menuEl.classList.add('is-open');
+      });
+      passWrap.append(copyBtn, menuEl);
+    } else {
+      const singleMode = config.hasPassword ? 'primary' : 'secondary';
+      copyBtn.title = `Copy ${singleMode === 'secondary' ? 'Secondary' : 'Primary'} password`;
+      copyBtn.append(icon('copy'), document.createTextNode('Copy Password'));
+      copyBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        void doCopyPassword(singleMode);
+      });
+      passWrap.append(copyBtn);
+    }
+
+    titleRow.append(passWrap);
   }
   if (!config.customReport && !automationReportEdits.has(config.id)) {
     const addReportBtn = element('button', 'automation-report-trigger');
@@ -2790,7 +2909,11 @@ function buildCollapsedAutomationCard(config) {
         try {
           await api.automationSetReport(config.id, reportInput.value);
           automationReportEdits.delete(config.id);
-          await refresh();
+          await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
           renderAutomation(true);
         } catch (error) {
           notify(error.message, true);
@@ -2828,7 +2951,11 @@ function buildCollapsedAutomationCard(config) {
         clearCustomBtn.disabled = true;
         try {
           await api.automationSetReport(config.id, '');
-          await refresh();
+          await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
           renderAutomation(true);
         } catch (error) {
           notify(error.message, true);
@@ -2855,7 +2982,11 @@ function buildCollapsedAutomationCard(config) {
         clearResBtn.disabled = true;
         try {
           await api.automationClearResult(config.id);
-          await refresh();
+          await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
           renderAutomation(true);
         } catch (error) {
           notify(error.message, true);
@@ -3204,7 +3335,11 @@ $('account-import-form').addEventListener('submit', async event => {
   $('account-import-status').textContent = 'Importing accounts and assigning US bios…';
   try {
     const report = await api.automationImportAccounts({ text, fetchSource: false, skipDuplicates });
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
     renderAutomation(true);
     const parts = [`Imported ${report.importedCount} account${report.importedCount === 1 ? '' : 's'}`];
     if (report.skippedDuplicates) parts.push(`${report.skippedDuplicates} duplicate${report.skippedDuplicates === 1 ? '' : 's'} skipped`);
@@ -3233,7 +3368,11 @@ $('automation-start').addEventListener('click', async () => {
     notify(state.alreadyRunning ? 'Camoufox is already running this task' : `Camoufox opened #${state.activeSequenceNumber ?? 1}`);
   } catch (error) {
     notify(error.message, true);
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
   }
 });
 $('automation-camoufox-pause').addEventListener('click', async () => {
@@ -3446,7 +3585,11 @@ $('settings-backup-import').addEventListener('click', async () => {
     if (res?.canceled) return;
     automationDrafts = [];
     automationEdits.clear();
-    await refresh();
+    await document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
+});
+
+refresh();
     renderSettings(true);
     const msg = `Imported (${res.mode}) ${res.profiles ?? 0} profiles, ${res.automationConfigs ?? 0} automation configs, ${res.sshConfigs ?? 0} SSH configs & ${res.sshPresets ?? 0} presets${res.aiRestored ? ' + AI settings' : ''}.`;
     feedback.className = 'ssh-config-feedback ok';
@@ -3461,6 +3604,10 @@ $('settings-backup-import').addEventListener('click', async () => {
   } finally {
     btn.disabled = false;
   }
+});
+
+document.addEventListener('click', () => {
+  document.querySelectorAll('.automation-copy-pass-menu.is-open').forEach(m => m.classList.remove('is-open'));
 });
 
 refresh();

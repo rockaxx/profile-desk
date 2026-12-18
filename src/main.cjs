@@ -1,4 +1,4 @@
-const {app, BrowserWindow, dialog, ipcMain, safeStorage, screen: electronScreen, shell} = require('electron');
+const {app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, screen: electronScreen, shell} = require('electron');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const fs = require('node:fs/promises');
@@ -789,6 +789,36 @@ if (!app.requestSingleInstanceLock()) {
       const updated = await automationStore.clearLastResult(id);
       broadcast();
       return updated;
+    });
+    register('automation:copy-password', async input => {
+      const id = typeof input === 'string' ? input : input?.id;
+      const requested = typeof input === 'object' && input?.mode ? String(input.mode) : 'auto';
+      if (!id) throw Error('Select an automation config first.');
+      const full = await automationStore.get(id);
+      const usedCredMode = full.lastResult?.credentialMode
+        || (/secondary credentials/i.test(full.lastResult?.reason || '') ? 'secondary' : (full.lastResult ? 'primary' : ''));
+
+      let mode = requested;
+      if (mode === 'auto') {
+        mode = usedCredMode === 'secondary' ? 'secondary' : 'primary';
+      }
+      let secret = '';
+      if (mode === 'secondary') {
+        secret = full.secondaryPassword || full.password || '';
+        if (!full.secondaryPassword && full.password) mode = 'primary';
+      } else {
+        mode = 'primary';
+        secret = full.password || full.secondaryPassword || '';
+        if (!full.password && full.secondaryPassword) mode = 'secondary';
+      }
+      if (!secret) {
+        throw Error(requested === 'secondary' ? 'No secondary password saved for this config.' : 'No password saved for this config.');
+      }
+      clipboard.writeText(secret);
+      const email = mode === 'secondary'
+        ? (full.secondaryEmail || full.primaryEmail || '')
+        : (full.primaryEmail || '');
+      return { ok: true, mode, email };
     });
     register('automation:remove', async id => {
       await automationStore.remove(id);

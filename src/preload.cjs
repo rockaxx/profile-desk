@@ -39,6 +39,7 @@ contextBridge.exposeInMainWorld('desk', {
   automationSetStatus: (id, status) => invoke('automation:set-status', {id, status}),
   automationSetReport: (id, report) => invoke('automation:set-report', {id, report}),
   automationClearResult: id => invoke('automation:clear-result', {id}),
+  automationCopyPassword: (id, mode = 'auto') => invoke('automation:copy-password', {id, mode}),
   automationRemove: id => invoke('automation:remove', id),
   automationParseHtml: rawHtml => invoke('automation:parse-html', rawHtml),
   automationPreviewImport: text => invoke('automation:preview-import', {text}),
