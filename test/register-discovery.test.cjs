@@ -1,0 +1,517 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  normalizeText,
+  classifyFormCandidate,
+  scoreDiscoveryCandidate,
+  discoverRegistrationForm
+} = require('../src/register-discovery.cjs');
+const { CamoufoxManager } = require('../src/camoufox.cjs');
+
+test('classifyFormCandidate reliably separates Registration modals/forms from Login forms', () => {
+  // 1. XenForo Register modal on base URL (exact modelrailroadforums.com/forum/ pattern)
+  const xfRegisterModal = classifyFormCandidate({
+    inModal: true,
+    inHeaderOrNav: false,
+    action: '/forum/register/register',
+    heading: 'Register',
+    submitTexts: ['Register'],
+    bodyText: 'Register Username Required Email Required Password Required Date of birth Required I agree to the terms and privacy policy.',
+    pageUrl: 'https://modelrailroadforums.com/forum/',
+    controls: [
+      { tag: 'input', type: 'text', name: 'username', label: 'Username:' },
+      { tag: 'input', type: 'email', name: 'email', label: 'Email:' },
+      { tag: 'input', type: 'password', name: 'password', label: 'Password:' },
+      { tag: 'select', type: 'select', name: 'dob_month', label: 'Date of birth:' },
+      { tag: 'input', type: 'checkbox', name: 'accept', label: 'I agree to the terms and privacy policy.' }
+    ]
+  });
+  assert.equal(xfRegisterModal.kind, 'registration');
+
+  // 2. Classic Login modal opened after clicking "Join" — MUST be classified as LOGIN, never registration!
+  const loginAfterJoin = classifyFormCandidate({
+    inModal: true,
+    inHeaderOrNav: false,
+    action: '/login',
+    heading: 'Log in',
+    submitTexts: ['Log in'],
+    bodyText: 'Your name or email address Password Stay logged in Forgot your password? Don\'t have an account? Register now',
+    hasForgotPasswordLink: true,
+    hasSwitchToRegisterLink: true,
+    pageUrl: 'https://example.com/',
+    controls: [
+      { tag: 'input', type: 'text', name: 'login', label: 'Your name or email address' },
+      { tag: 'input', type: 'password', name: 'password', label: 'Password' },
+      { tag: 'input', type: 'checkbox', name: 'remember', label: 'Stay logged in' }
+    ]
+  });
+  assert.equal(loginAfterJoin.kind, 'login');
+
+  // 3. Login form with type="email" + type="password" + Remember me + Sign in -> STILL LOGIN!
+  const emailLoginForm = classifyFormCandidate({
+    inModal: true,
+    action: '/signin',
+    heading: 'Sign in to continue',
+    submitTexts: ['Sign in'],
+    bodyText: 'Email Password Remember me Forgot password? Need an account? Sign up',
+    hasForgotPasswordLink: true,
+    hasSwitchToRegisterLink: true,
+    controls: [
+      { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+      { tag: 'input', type: 'password', name: 'password', autocomplete: 'current-password', label: 'Password' },
+      { tag: 'input', type: 'checkbox', name: 'remember', label: 'Remember me' }
+    ]
+  });
+  assert.equal(emailLoginForm.kind, 'login');
+
+  // 4. Bare 2-field form (email + password, ambiguous button "Continue", no registration cues) -> NOT registration!
+  const bareTwoField = classifyFormCandidate({
+    inModal: false,
+    action: '/auth',
+    heading: 'Member access',
+    submitTexts: ['Continue'],
+    bodyText: 'Email Password',
+    controls: [
+      { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+      { tag: 'input', type: 'password', name: 'password', label: 'Password' }
+    ]
+  });
+  assert.notEqual(bareTwoField.kind, 'registration');
+
+  // 5. Registration with Email + Password + Confirm Password (no username) -> registration!
+  const confirmPwRegister = classifyFormCandidate({
+    inModal: true,
+    action: '/signup',
+    heading: 'Create an account',
+    submitTexts: ['Create Account'],
+    controls: [
+      { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+      { tag: 'input', type: 'password', name: 'password', autocomplete: 'new-password', label: 'Password' },
+      { tag: 'input', type: 'password', name: 'password_confirm', label: 'Confirm Password' }
+    ]
+  });
+  assert.equal(confirmPwRegister.kind, 'registration');
+
+  // 6. Email-first registration modal ("Create your account" + Email + "Continue") -> registration!
+  const emailFirstRegister = classifyFormCandidate({
+    inModal: true,
+    action: '/register',
+    heading: 'Create your account',
+    submitTexts: ['Continue'],
+    controls: [
+      { tag: 'input', type: 'email', name: 'email', label: 'Email address' }
+    ]
+  });
+  assert.equal(emailFirstRegister.kind, 'registration');
+
+  // 7. Newsletter signup box -> 'other' (NEVER registration!)
+  const newsletter = classifyFormCandidate({
+    inModal: false,
+    action: '/newsletter/subscribe',
+    heading: 'Subscribe to our newsletter',
+    submitTexts: ['Subscribe'],
+    bodyText: 'Get weekly updates in your inbox.',
+    controls: [
+      { tag: 'input', type: 'email', name: 'email', label: 'Email' }
+    ]
+  });
+  assert.equal(newsletter.kind, 'other');
+
+  // 8. Pre-registration Forum Rules / COPPA gate -> 'pre_registration_gate'
+  const rulesGate = classifyFormCandidate({
+    inModal: false,
+    action: '/register.php',
+    heading: 'Forum Rules',
+    submitTexts: ['I agree to these terms'],
+    bodyText: 'Please read the registration agreement before continuing.',
+    pageUrl: 'https://example.com/register.php',
+    controls: [
+      { tag: 'input', type: 'checkbox', name: 'agree', label: 'I have read and agree to the forum rules' }
+    ]
+  });
+  assert.equal(rulesGate.kind, 'pre_registration_gate');
+});
+
+test('scoreDiscoveryCandidate matches diverse case-insensitive registration/join/login phrases and rejects traps', () => {
+  assert.equal(normalizeText('  REGISTRÁCIA · Sign–Up  '), 'registracia · sign-up');
+
+  const directVariants = [
+    'REGISTER',
+    'sign up',
+    'SiGn-Up NoW',
+    'CREATE AN ACCOUNT',
+    'New Member',
+    'Become a Member',
+    'Open an account',
+    'Registrácia',
+    'Vytvoriť účet',
+    'Registrieren',
+    "S'inscrire",
+    'Crear cuenta',
+    "Don't have an account? Register now",
+    'Not a member yet? Sign up'
+  ];
+  for (const label of directVariants) {
+    const res = scoreDiscoveryCandidate({ text: label, inHeader: true }, { mode: 'homepage', currentUrl: 'https://forum.example/' });
+    assert.equal(res.tier, 1, `Expected tier 1 for "${label}", got ${JSON.stringify(res)}`);
+    assert.ok(res.score >= 100, `Expected high score for "${label}", got ${res.score}`);
+  }
+
+  // Tier 2 Join/Get Started scores lower than explicit Register so Register wins when both exist
+  const joinRes = scoreDiscoveryCandidate({ text: 'JOIN THE COMMUNITY', inHeader: true }, { mode: 'homepage', currentUrl: 'https://forum.example/' });
+  const regRes = scoreDiscoveryCandidate({ text: 'Register', inHeader: true }, { mode: 'homepage', currentUrl: 'https://forum.example/' });
+  assert.equal(joinRes.tier, 2);
+  assert.ok(regRes.score > joinRes.score);
+
+  // In 'from_login' mode, Login buttons MUST be rejected, while Register/Sign up/Join inside modal score highest
+  const loginAgain = scoreDiscoveryCandidate({ text: 'Log in', inModal: true }, { mode: 'from_login', currentUrl: 'https://forum.example/' });
+  assert.ok(loginAgain.score < 0);
+
+  const switchInsideModal = scoreDiscoveryCandidate({ text: "Don't have an account? Sign up", inModal: true, inLoginForm: true }, { mode: 'from_login', currentUrl: 'https://forum.example/' });
+  assert.ok(switchInsideModal.score >= 180);
+
+  const registerTab = scoreDiscoveryCandidate({ text: 'REGISTER', isTab: true, isActiveTab: false, inModal: true }, { mode: 'from_login', currentUrl: 'https://forum.example/' });
+  assert.ok(registerTab.score >= 160);
+
+  const activeTab = scoreDiscoveryCandidate({ text: 'Register', isTab: true, isActiveTab: true, inModal: true }, { mode: 'from_login', currentUrl: 'https://forum.example/' });
+  assert.ok(activeTab.score < 0);
+
+  // Excluded traps: OAuth, Forgot Password, Terms, External site
+  for (const bad of [
+    { text: 'Sign up with Google' },
+    { text: 'Continue with Facebook' },
+    { text: 'Forgot your password?' },
+    { text: 'Terms and Conditions' },
+    { text: 'Register', href: 'https://other-unrelated-domain.org/register' }
+  ]) {
+    const res = scoreDiscoveryCandidate(bad, { mode: 'homepage', currentUrl: 'https://forum.example/' });
+    assert.ok(res.score < 0, `Expected rejection for ${JSON.stringify(bad)}, got ${JSON.stringify(res)}`);
+  }
+});
+
+// Helper to build a lightweight mock Playwright Page that runs through multi-step UI state transitions
+function createStatefulMockPage(states) {
+  let currentIndex = 0;
+  const clickedKeys = [];
+  return {
+    clickedKeys,
+    url: () => states[currentIndex].url,
+    waitForTimeout: async () => {},
+    waitForLoadState: async () => {},
+    evaluate: async (fn, arg) => {
+      const st = states[currentIndex];
+      const src = String(fn);
+      // Detect inspectPageRegistrationState vs collectClickableCandidates vs checkbox helper
+      if (src.includes('visibleLinksCount')) {
+        return {
+          title: st.title || '',
+          bodySnippet: st.bodySnippet || '',
+          visibleLinksCount: (st.clickables || []).length,
+          containers: st.containers || []
+        };
+      }
+      if (src.includes('data-pd-disc')) {
+        if (typeof arg === 'string') {
+          clickedKeys.push(arg);
+          const item = (st.clickables || []).find(c => c.key === arg);
+          if (item && Number.isInteger(item.nextState)) currentIndex = item.nextState;
+          return true;
+        }
+        return st.clickables || [];
+      }
+      return null;
+    },
+    locator: selector => ({
+      first: () => ({
+        click: async () => {
+          const m = /data-pd-disc="([^"]+)"/.exec(selector);
+          const key = m?.[1];
+          clickedKeys.push(key);
+          const st = states[currentIndex];
+          const item = (st.clickables || []).find(c => c.key === key);
+          if (item && Number.isInteger(item.nextState)) {
+            currentIndex = item.nextState;
+          }
+        }
+      })
+    })
+  };
+}
+
+test('discoverRegistrationForm opens XenForo Register popup on the same base URL (modelrailroadforums pattern)', async () => {
+  const page = createStatefulMockPage([
+    // State 0: Forum homepage, no registration form yet
+    {
+      url: 'https://modelrailroadforums.com/forum/',
+      title: 'Model Railroad Forums',
+      containers: [],
+      clickables: [
+        { key: 'd0', tag: 'a', text: 'Log in', href: '/forum/login/', inHeader: true, isOverlayTrigger: true },
+        { key: 'd1', tag: 'a', text: 'Register', href: '/forum/register/', inHeader: true, isOverlayTrigger: true }
+      ]
+    },
+    // State 1: Same URL, XenForo Register modal overlay now open!
+    {
+      url: 'https://modelrailroadforums.com/forum/',
+      title: 'Model Railroad Forums',
+      containers: [
+        {
+          inModal: true,
+          action: '/forum/register/register',
+          heading: 'Register',
+          submitTexts: ['Register'],
+          bodyText: 'Username Email Password Date of birth I agree to the terms and privacy policy.',
+          controls: [
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', label: 'Password' },
+            { tag: 'input', type: 'checkbox', name: 'accept', label: 'I agree to the terms' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]);
+
+  // Note: link State 0 d1 -> State 1
+  const res = await discoverRegistrationForm(createStatefulMockPage([
+    {
+      url: 'https://modelrailroadforums.com/forum/',
+      title: 'Model Railroad Forums',
+      containers: [],
+      clickables: [
+        { key: 'd0', tag: 'a', text: 'Log in', href: '/forum/login/', inHeader: true, isOverlayTrigger: true, nextState: 0 },
+        { key: 'd1', tag: 'a', text: 'Register', href: '/forum/register/', inHeader: true, isOverlayTrigger: true, nextState: 1 }
+      ]
+    },
+    {
+      url: 'https://modelrailroadforums.com/forum/',
+      title: 'Model Railroad Forums',
+      containers: [
+        {
+          inModal: true,
+          action: '/forum/register/register',
+          heading: 'Register',
+          submitTexts: ['Register'],
+          bodyText: 'Username Email Password Date of birth I agree to the terms and privacy policy.',
+          controls: [
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', label: 'Password' },
+            { tag: 'input', type: 'checkbox', name: 'accept', label: 'I agree to the terms' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]));
+
+  assert.equal(res.found, true);
+  assert.equal(res.inModal, true);
+  assert.equal(res.steps.length, 1);
+  assert.equal(res.steps[0].label, 'Register');
+  assert.ok(page); // keep reference clean
+});
+
+test('discoverRegistrationForm handles "Join" opening a LOGIN modal first, then switches to REGISTER', async () => {
+  const progress = [];
+  const page = createStatefulMockPage([
+    // State 0: Homepage only has "JOIN NOW" button
+    {
+      url: 'https://community.example.com/',
+      title: 'Community Forum',
+      containers: [],
+      clickables: [
+        { key: 'd0', tag: 'button', text: 'JOIN NOW', inHeader: true, isOverlayTrigger: true, nextState: 1 }
+      ]
+    },
+    // State 1: Clicking JOIN NOW opened a LOGIN popup (NOT registration!)
+    {
+      url: 'https://community.example.com/',
+      title: 'Community Forum',
+      containers: [
+        {
+          inModal: true,
+          action: '/login',
+          heading: 'Sign in',
+          submitTexts: ['Log in'],
+          bodyText: 'Email or Username Password Remember me Forgot password? Don\'t have an account? Create an account',
+          hasForgotPasswordLink: true,
+          hasSwitchToRegisterLink: true,
+          controls: [
+            { tag: 'input', type: 'text', name: 'identifier', label: 'Username or Email' },
+            { tag: 'input', type: 'password', name: 'password', label: 'Password' },
+            { tag: 'input', type: 'checkbox', name: 'remember', label: 'Remember me' }
+          ]
+        }
+      ],
+      clickables: [
+        { key: 'm0', tag: 'button', text: 'Log in', inModal: true, inLoginForm: true, nextState: 1 },
+        { key: 'm1', tag: 'a', text: 'Forgot password?', inModal: true, nextState: 1 },
+        { key: 'm2', tag: 'button', text: "Don't have an account? Create an account", inModal: true, inLoginForm: true, nextState: 2 }
+      ]
+    },
+    // State 2: Modal switched to real Registration form!
+    {
+      url: 'https://community.example.com/',
+      title: 'Community Forum',
+      containers: [
+        {
+          inModal: true,
+          action: '/register',
+          heading: 'Create an account',
+          submitTexts: ['Create Account'],
+          bodyText: 'Username Email Password Confirm Password I agree to terms',
+          controls: [
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', autocomplete: 'new-password', label: 'Password' },
+            { tag: 'input', type: 'password', name: 'password2', label: 'Confirm Password' },
+            { tag: 'input', type: 'checkbox', name: 'tos', label: 'I agree to terms' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]);
+
+  const res = await discoverRegistrationForm(page, { onProgress: msg => progress.push(msg) });
+  assert.equal(res.found, true);
+  assert.equal(res.inModal, true);
+  assert.equal(res.steps.length, 2);
+  assert.equal(res.steps[0].label, 'JOIN NOW');
+  assert.equal(res.steps[1].mode, 'from_login');
+  assert.match(res.steps[1].label, /Create an account/i);
+  assert.deepEqual(page.clickedKeys, ['d0', 'm2']);
+  assert.ok(progress.some(p => /Login form detected/i.test(p)));
+});
+
+test('discoverRegistrationForm handles hidden Register behind Log in -> Register tab', async () => {
+  const page = createStatefulMockPage([
+    // State 0: Only "Log in" visible in header
+    {
+      url: 'https://hiddenreg.example.com/',
+      title: 'Hidden Reg Forum',
+      containers: [],
+      clickables: [
+        { key: 'h0', tag: 'a', text: 'Log in', inHeader: true, isOverlayTrigger: true, nextState: 1 }
+      ]
+    },
+    // State 1: Login modal with tabs: [Log in (active)] | [Sign Up (inactive)]
+    {
+      url: 'https://hiddenreg.example.com/',
+      title: 'Hidden Reg Forum',
+      containers: [
+        {
+          inModal: true,
+          heading: 'Log in',
+          submitTexts: ['Log in'],
+          bodyText: 'Email Password Stay logged in',
+          controls: [
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', autocomplete: 'current-password', label: 'Password' },
+            { tag: 'input', type: 'checkbox', name: 'stay', label: 'Stay logged in' }
+          ]
+        }
+      ],
+      clickables: [
+        { key: 't0', tag: 'button', text: 'Log in', role: 'tab', isTab: true, isActiveTab: true, inModal: true, nextState: 1 },
+        { key: 't1', tag: 'button', text: 'SIGN UP', role: 'tab', isTab: true, isActiveTab: false, inModal: true, nextState: 2 }
+      ]
+    },
+    // State 2: Sign Up tab active with registration fields
+    {
+      url: 'https://hiddenreg.example.com/',
+      title: 'Hidden Reg Forum',
+      containers: [
+        {
+          inModal: true,
+          heading: 'Sign Up',
+          submitTexts: ['Sign Up'],
+          controls: [
+            { tag: 'input', type: 'text', name: 'username', label: 'Username' },
+            { tag: 'input', type: 'email', name: 'email', label: 'Email' },
+            { tag: 'input', type: 'password', name: 'password', label: 'Password' }
+          ]
+        }
+      ],
+      clickables: []
+    }
+  ]);
+
+  const res = await discoverRegistrationForm(page);
+  assert.equal(res.found, true);
+  assert.equal(res.inModal, true);
+  assert.deepEqual(page.clickedKeys, ['h0', 't1']);
+});
+
+test('discoverRegistrationForm pauses cleanly on Cloudflare challenge without clicking', async () => {
+  const page = createStatefulMockPage([
+    {
+      url: 'https://protected.example.com/',
+      title: 'Just a moment...',
+      bodySnippet: 'Checking your browser before accessing protected.example.com.',
+      containers: [],
+      clickables: []
+    }
+  ]);
+
+  const res = await discoverRegistrationForm(page);
+  assert.equal(res.found, false);
+  assert.equal(res.kind, 'challenge');
+  assert.equal(res.steps.length, 0);
+});
+
+test('CamoufoxManager runs discoverPage before fillPage and refuses to fill when stuck on a Login form', async () => {
+  let fillCalls = 0;
+  let discoverCalls = 0;
+  const states = [];
+
+  const manager = new CamoufoxManager({
+    onState: s => states.push(s),
+    resolveRoute: async () => ({
+      profileId: 'direct',
+      name: 'Direct',
+      scheme: 'direct',
+      proxy: undefined,
+      ip: '',
+      priorityIndex: 0
+    }),
+    loadModule: async () => ({
+      installedVerStr: () => '150.0.2',
+      Camoufox: async () => ({
+        isConnected: () => true,
+        once: () => {},
+        contexts: () => [],
+        newPage: async () => ({
+          url: () => 'https://loginonly.example.com/',
+          goto: async () => {},
+          on: () => {},
+          once: () => {}
+        }),
+        close: async () => {}
+      })
+    }),
+    discoverPage: async () => {
+      discoverCalls++;
+      return { found: false, kind: 'login', inModal: true, steps: [] };
+    },
+    fillPage: async () => {
+      fillCalls++;
+      return { filledCount: 2, configCount: 2, aiCount: 0 };
+    }
+  });
+
+  await manager.start([{
+    id: 'cfg-login-guard',
+    sequenceNumber: 1,
+    name: 'loginonly',
+    targetUrl: 'https://loginonly.example.com/',
+    status: 'not_started'
+  }]);
+
+  assert.equal(discoverCalls, 1);
+  assert.equal(fillCalls, 0, 'Must NEVER fill a Login form when Register was not found');
+  assert.ok(states.some(s => /Login form detected/i.test(s.message || '')));
+  await manager.stop();
+});

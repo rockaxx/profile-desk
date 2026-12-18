@@ -1,0 +1,854 @@
+const { callLlmProvider } = require('./ai-filler.cjs');
+
+function normalizeText(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u2018\u2019\u02bc`]/g, "'")
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+// Strict negative exclusions — NEVER click these during registration discovery
+const EXCLUDED_TRIGGER_PATTERN = /(continue\s+with|sign\s*(?:in|up)\s+with|log\s*in\s+with|register\s+with|connect\s+with)\s+(google|facebook|fb|apple|twitter|x\b|github|discord|steam|microsoft|twitch|linkedin|reddit|yahoo|amazon|vk|tiktok|openid|sso)|\b(google|facebook|apple|twitter|github|discord|steam|microsoft|twitch|linkedin)\s+(login|sign\s*(?:in|up)|register|auth)\b|\b(forgot|reset|lost|recover|retrieve)\s+(?:your\s+)?(password|pass|username|login|account)|\b(privacy\s*policy|terms\s*(?:of\s*(?:use|service)|and\s*conditions|&\s*conditions)|cookie\s*(?:policy|settings|preferences)|help|faq|contact\s*us|about\s*us|advertise|advertising|donate|donation|upgrade|premium|vip|pricing|plans|subscribe|newsletter|rss|sitemap|search|log\s*out|logout|sign\s*out|signout|close|cancel|dismiss|back\s*to|go\s*back|download|app\s*store|google\s*play|dark\s*mode|light\s*mode|language)\b/i;
+
+// Tier 1: Unambiguous registration triggers (case-insensitive, normalized)
+const DIRECT_REGISTER_PATTERNS = [
+  /\b(register(\s+(now|here|free|today|account|an\s+account|new\s+account|for\s+free))?)\b/i,
+  /\b(sign[\s-]*up(\s+(now|here|free|today|with\s+email|by\s+email|for\s+free))?)\b/i,
+  /\b(create(\s+(an?|your|my|new|free))?\s+account)\b/i,
+  /\b(new\s+(account|member|user|registration))\b/i,
+  /\b(open(\s+an?)?\s+account|make(\s+an?)?\s+account|set\s*up(\s+an?)?\s+account|start(\s+an?)?\s+account)\b/i,
+  /\b(become\s+a\s+member|member\s+registration|account\s+registration|user\s+registration|free\s+registration)\b/i,
+  /\b(don'?t\s+have\s+an?\s+account|do\s+not\s+have\s+an?\s+account|no\s+account(\s+yet)?|need\s+an?\s+account|not\s+a\s+member|not\s+registered(\s+yet)?|not\s+signed\s+up|first\s+time\s+here|new\s+here|new\s+to\b)\b/i,
+  // Multi-language registration phrases (normalized without accents)
+  /\b(registracia|registrovat(\s+sa)?|registrace|vytvorit\s+ucet|novy\s+ucet|zalozit\s+ucet|registrieren|konto\s+erstellen|neues\s+konto|s'?inscrire|inscription|creer\s+un\s+compte|registrarse|crear(\s+una)?\s+cuenta|nueva\s+cuenta|registrati|crea(\s+un)?\s+account|rejestracja|zarejestruj(\s+sie)?|zaloz\s+konto|registreren|account\s+aanmaken|criar(\s+uma)?\s+conta|cadastrar|cadastro|регистрация|зарегистрироваться|создать\s+аккаунт)\b/i
+];
+
+// Tier 2: Ambiguous "Join / Get Started" triggers (may open Register OR Login!)
+const AMBIGUOUS_JOIN_PATTERNS = [
+  /\b(join(\s+(now|us|free|today|here|the\s+community|community|the\s+forum|forum|the\s+club|club|the\s+discussion|discussion|in|up))?)\b/i,
+  /\b(get\s+started(\s+free|\s+now)?|start\s+now|start\s+free|pridat\s+sa|pridaj\s+sa|pridat\s+se|mitmachen|rejoindre|unirse|unete|dolacz|doe\s+mee)\b/i
+];
+
+// Tier 3: Login / Account entry triggers (to reach hidden Register inside Login modal/page)
+const LOGIN_ENTRY_PATTERNS = [
+  /\b(log[\s-]*in\s*(\/|or|&|\|)\s*(register|sign[\s-]*up|join))\b/i,
+  /\b(sign[\s-]*in\s*(\/|or|&|\|)\s*(register|sign[\s-]*up|join))\b/i,
+  /\b(log[\s-]*in|sign[\s-]*in|member\s+login|user\s+login|account\s+login)\b/i,
+  /\b(my\s+account|account|guest|prihlasit(\s+sa)?|prihlasenie|prihlaseni|anmelden|einloggen|connexion|se\s+connecter|iniciar\s+sesion|acceder|accedi|zaloguj(\s+sie)?|inloggen|entrar|вход|войти)\b/i
+];
+
+const REGISTER_URL_PATTERN = /(\/register\b|\/signup\b|\/sign-up\b|\/create-?account\b|\/new-?account\b|\/join\b|register\.php|signup\.php|mode=register|action=register|do=register|view=register|tab=register|section=register|task=register)/i;
+const LOGIN_URL_PATTERN = /(\/login\b|\/signin\b|\/sign-in\b|login\.php|mode=login|action=login|do=login)/i;
+
+const REGISTRATION_HEADING_OR_SUBMIT_PATTERN = /\b(register(\s+now|\s+account|\s+for\s+free)?|complete\s+registration|finish\s+registration|sign[\s-]*up|create(\s+(an?|your|my|new|free))?\s+account|new\s+(account|member)|become\s+a\s+member|account\s+registration|member\s+registration|registracia|registrovat|registrace|vytvorit\s+ucet|registrieren|konto\s+erstellen|s'?inscrire|creer\s+un\s+compte|registrarse|crear\s+cuenta|rejestracja|zarejestruj|registreren|criar\s+conta|регистрация)\b/i;
+
+const LOGIN_HEADING_OR_SUBMIT_PATTERN = /\b(log[\s-]*in|sign[\s-]*in|member\s+login|user\s+login|welcome\s+back|prihlasit|prihlasenie|anmelden|einloggen|connexion|se\s+connecter|iniciar\s+sesion|accedi|zaloguj|inloggen|entrar|войти|вход)\b/i;
+
+const PRE_REG_AGREE_PATTERN = /\b(i\s+agree(\s+to\s+(these|the)\s+(terms|rules|conditions|forum\s+rules))?|i\s+have\s+read\s+and\s+agree|accept\s+(and\s+continue|terms|rules)|agree\s+(&|and)\s+(continue|proceed|register)|proceed\s+to\s+registration|continue\s+to\s+registration|i\s+am\s+(at\s+least|over)\s+\d+|over\s+\d+\s+years?\s+old|born\s+(on\s+or\s+)?before)\b/i;
+
+const CHALLENGE_PAGE_PATTERN = /(just a moment|attention required|checking your browser|verify you are human|ddos-guard|enable javascript and cookies to continue)/i;
+
+/**
+ * Strictly classify a candidate form / modal container as:
+ * - 'registration': Confirmed registration form (NEVER a login form)
+ * - 'login': Login form (e.g. username/email + password + Remember me / Forgot password / Log in)
+ * - 'pre_registration_gate': Multi-step registration rules / COPPA age gate before the real fields
+ * - 'other': Search, newsletter, comment, or unknown non-auth container
+ */
+function classifyFormCandidate(info) {
+  if (!info || typeof info !== 'object') {
+    return { kind: 'other', confidence: 0, score: 0, reasons: [] };
+  }
+
+  const meta = normalizeText([info.action, info.id, info.name, info.className].filter(Boolean).join(' '));
+  const heading = normalizeText(info.heading || '');
+  const submitText = normalizeText((info.submitTexts || []).join(' '));
+  const bodyText = normalizeText(info.bodyText || '');
+  const urlText = normalizeText(info.pageUrl || '');
+
+  const controls = Array.isArray(info.controls) ? info.controls : [];
+  let hasDedicatedEmail = false;
+  let hasLoginIdentifier = false;
+  let hasDedicatedUsername = false;
+  let passwordCount = 0;
+  let emailCount = 0;
+  let hasNewPasswordAc = false;
+  let hasCurrentPasswordAc = false;
+  let hasConfirmPassword = false;
+  let hasConfirmEmail = false;
+  let hasDob = false;
+  let hasTermsCheckbox = false;
+  let hasRememberMeCheckbox = false;
+  let hasRegisterExtraFields = false;
+
+  for (const ctrl of controls) {
+    const tag = String(ctrl.tag || '').toLowerCase();
+    const type = String(ctrl.type || '').toLowerCase();
+    const ac = normalizeText(ctrl.autocomplete || '');
+    const sig = normalizeText([ctrl.name, ctrl.id, ctrl.label, ctrl.placeholder, ac].filter(Boolean).join(' '));
+
+    if (type === 'checkbox') {
+      if (/(terms|tos|privacy|policy|agree|rules|consent|accept|podmienk|suhlas|18\+|code\s+of\s+conduct|guidelines)/i.test(sig)) {
+        hasTermsCheckbox = true;
+      }
+      if (/(remember|stay\s+logged|keep\s+me\s+(logged|signed)|stay\s+signed|auto\s*login|zapamat|trvale)/i.test(sig)) {
+        hasRememberMeCheckbox = true;
+      }
+      continue;
+    }
+
+    if (type === 'password' || ac.includes('password') || (tag !== 'select' && /\b(password|passwd|passcode|heslo|passwort)\b/i.test(sig))) {
+      passwordCount++;
+      if (ac === 'new-password') hasNewPasswordAc = true;
+      if (ac === 'current-password') hasCurrentPasswordAc = true;
+      if (/(confirm|repeat|retype|verify|again|match|password2|passwd2|pass2|pwd2|repassword|cpassword|pass_confirm|passwordconfirm|zopak)/i.test(sig)) {
+        hasConfirmPassword = true;
+      }
+      continue;
+    }
+
+    // Detect combined login identifier ("Your name or email address", "Username or Email", "Email or Username")
+    if (/(name\s+or\s+e-?mail|username\s+or\s+e-?mail|e-?mail\s+or\s+username|e-?mail\s+or\s+name|user\s+or\s+e-?mail|login\s*name\s+or\s+e-?mail|login_or_email)/i.test(sig)) {
+      hasLoginIdentifier = true;
+      continue;
+    }
+
+    if (type === 'email' || ac === 'email' || (tag !== 'select' && /(^|[\s_-])(e-?mail|emailaddress|mail_address|emailconfirm|confirmemail)([\s_-]|$)/i.test(sig))) {
+      emailCount++;
+      hasDedicatedEmail = true;
+      if (/(confirm|repeat|retype|verify|again|email2|emailconfirm|confirmemail)/i.test(sig)) {
+        hasConfirmEmail = true;
+      }
+      continue;
+    }
+
+    if (/(birth|dob|bday|date\s+of\s+birth|narod)/i.test(sig) || ac.startsWith('bday')) {
+      hasDob = true;
+      continue;
+    }
+
+    if (ac === 'username' || /(^|[\s_-])(username|user[\s_-]*name|display[\s_-]*name|nickname|nick|handle|screen[\s_-]*name|member[\s_-]*name|pouzivatel)([\s_-]|$)/i.test(sig)) {
+      hasDedicatedUsername = true;
+      continue;
+    }
+
+    if (/(location|time[\s_-]*zone|country|city|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|referral|referrer|invite\s*code|about\s*you|bio)/i.test(sig)) {
+      hasRegisterExtraFields = true;
+    }
+  }
+
+  if (passwordCount >= 2) hasConfirmPassword = true;
+  if (emailCount >= 2) hasConfirmEmail = true;
+
+  const hasForgotPassword = Boolean(info.hasForgotPasswordLink) ||
+    /\b(forgot(\s+your)?\s+password|reset(\s+your)?\s+password|lost(\s+your)?\s+password|can'?t\s+sign\s+in|trouble\s+logging\s+in|zabudnut[ae]\s+heslo)\b/i.test(bodyText);
+  const hasSwitchToRegister = Boolean(info.hasSwitchToRegisterLink) ||
+    /\b(don'?t\s+have\s+an?\s+account|no\s+account(\s+yet)?|not\s+a\s+member|need\s+an?\s+account|register\s+now)\b/i.test(bodyText);
+
+  const headingLooksRegister = REGISTRATION_HEADING_OR_SUBMIT_PATTERN.test(heading);
+  const headingLooksLogin = LOGIN_HEADING_OR_SUBMIT_PATTERN.test(heading) && !headingLooksRegister;
+  const submitLooksRegister = REGISTRATION_HEADING_OR_SUBMIT_PATTERN.test(submitText);
+  const submitLooksLogin = LOGIN_HEADING_OR_SUBMIT_PATTERN.test(submitText) && !submitLooksRegister;
+  const metaLooksRegister = /(register|signup|sign-up|create.?account|newuser|regform)/i.test(meta);
+  const metaLooksLogin = /(login|signin|sign-in|auth_login)/i.test(meta) && !metaLooksRegister;
+
+  // Compute strong registration vs strong login evidence
+  let regScore = 0;
+  let loginScore = 0;
+  const reasons = [];
+
+  if (hasDedicatedEmail && hasDedicatedUsername) { regScore += 45; reasons.push('email+username'); }
+  else if (hasDedicatedEmail && (headingLooksRegister || submitLooksRegister || metaLooksRegister)) { regScore += 15; reasons.push('email+register-cue'); }
+  if (hasConfirmPassword) { regScore += 40; reasons.push('confirm-password'); }
+  if (hasConfirmEmail) { regScore += 35; reasons.push('confirm-email'); }
+  if (hasNewPasswordAc) { regScore += 28; reasons.push('new-password-ac'); }
+  if (hasDob) { regScore += 25; reasons.push('dob'); }
+  if (hasTermsCheckbox && (hasDedicatedEmail || hasDedicatedUsername || passwordCount > 0)) { regScore += 30; reasons.push('terms+auth'); }
+  if (hasRegisterExtraFields && (hasDedicatedEmail || hasDedicatedUsername || passwordCount > 0)) { regScore += 18; reasons.push('extra-profile-fields'); }
+  if (headingLooksRegister) { regScore += 22; reasons.push('register-heading'); }
+  if (submitLooksRegister) { regScore += 22; reasons.push('register-submit'); }
+  if (metaLooksRegister) { regScore += 18; reasons.push('register-meta'); }
+  if (info.inModal) { regScore += 6; }
+
+  if (hasLoginIdentifier) { loginScore += 35; reasons.push('login-identifier'); }
+  if (hasRememberMeCheckbox) { loginScore += 32; reasons.push('remember-me'); }
+  if (hasCurrentPasswordAc) { loginScore += 28; reasons.push('current-password-ac'); }
+  if (hasForgotPassword) { loginScore += 30; reasons.push('forgot-password'); }
+  if (hasSwitchToRegister) { loginScore += 24; reasons.push('switch-to-register-prompt'); }
+  if (headingLooksLogin) { loginScore += 26; reasons.push('login-heading'); }
+  if (submitLooksLogin) { loginScore += 26; reasons.push('login-submit'); }
+  if (metaLooksLogin) { loginScore += 22; reasons.push('login-meta'); }
+
+  // Classic 2-field login trap: only (email OR username) + 1 password, no confirm/DOB/terms/extra fields
+  const isTwoFieldAuth =
+    passwordCount === 1 &&
+    !hasConfirmPassword &&
+    !hasConfirmEmail &&
+    !hasDob &&
+    !hasTermsCheckbox &&
+    !(hasDedicatedEmail && hasDedicatedUsername) &&
+    !hasRegisterExtraFields;
+
+  if (isTwoFieldAuth && !headingLooksRegister && !submitLooksRegister && !metaLooksRegister && !hasNewPasswordAc) {
+    loginScore += 25;
+    reasons.push('bare-two-field-auth');
+  }
+
+  // Must have at least ONE real auth/account input to be a registration form
+  const hasCoreRegInputs =
+    (hasDedicatedEmail && hasDedicatedUsername) ||
+    (hasDedicatedEmail && passwordCount >= 1) ||
+    (hasDedicatedUsername && passwordCount >= 1) ||
+    (hasDedicatedEmail && (headingLooksRegister || submitLooksRegister || metaLooksRegister || hasTermsCheckbox || hasDob));
+
+  // Hard guard against misclassifying a Login form as Registration!
+  if (hasCoreRegInputs && regScore >= 35 && regScore > loginScore + 10) {
+    // Extra safety: if it's a 2-field form with remember-me or forgot-password or login submit/heading, it's LOGIN!
+    if (isTwoFieldAuth && (hasRememberMeCheckbox || hasForgotPassword || submitLooksLogin || headingLooksLogin || hasLoginIdentifier || hasCurrentPasswordAc)) {
+      return { kind: 'login', confidence: loginScore, score: loginScore, reasons };
+    }
+    // Single-email-only newsletter check: must not be a newsletter form
+    if (!passwordCount && !hasDedicatedUsername && !hasDob && !hasTermsCheckbox && /\b(newsletter|subscribe|mailing\s+list)\b/i.test(heading + ' ' + submitText + ' ' + bodyText + ' ' + meta)) {
+      return { kind: 'other', confidence: 0, score: 0, reasons: ['newsletter'] };
+    }
+    return { kind: 'registration', confidence: regScore, score: regScore - loginScore, reasons };
+  }
+
+  // Detect Login form (so discovery knows to look for "Don't have an account / Register" inside it!)
+  const hasLoginInputs = passwordCount >= 1 && (hasLoginIdentifier || hasDedicatedEmail || hasDedicatedUsername || controls.some(c => c.type === 'text'));
+  if ((hasLoginInputs && loginScore >= 25) || (loginScore >= 40 && (hasLoginInputs || hasDedicatedEmail))) {
+    return { kind: 'login', confidence: loginScore, score: loginScore, reasons };
+  }
+
+  // Detect Pre-Registration Gate (e.g. Forum Rules / Terms / COPPA age check step before real fields)
+  const onRegisterContext = headingLooksRegister || metaLooksRegister || REGISTER_URL_PATTERN.test(urlText) ||
+    /\b(forum\s+rules|registration\s+agreement|terms\s+of\s+registration|coppa|age\s+verification)\b/i.test(heading + ' ' + bodyText);
+  const hasAgreeAction = PRE_REG_AGREE_PATTERN.test(submitText) || PRE_REG_AGREE_PATTERN.test(bodyText) || hasTermsCheckbox || hasDob;
+  if (onRegisterContext && hasAgreeAction && !hasCoreRegInputs && !hasLoginInputs && (info.submitTexts?.length > 0 || hasDob)) {
+    return { kind: 'pre_registration_gate', confidence: 30, score: 30, reasons: ['pre-registration-gate'] };
+  }
+
+  return { kind: 'other', confidence: 0, score: 0, reasons };
+}
+
+function isSameSiteHref(href, currentUrl) {
+  if (!href) return true;
+  const trimmed = String(href).trim();
+  if (!trimmed || trimmed.startsWith('#') || /^javascript:/i.test(trimmed)) return true;
+  const base = URL.parse(currentUrl || 'https://example.com/');
+  const target = base ? URL.parse(trimmed, base.href) : URL.parse(trimmed);
+  if (!target) return true;
+  if (!['http:', 'https:'].includes(target.protocol)) return false;
+  if (!base) return true;
+  const hostA = base.hostname.toLowerCase().replace(/^www\./, '');
+  const hostB = target.hostname.toLowerCase().replace(/^www\./, '');
+  if (hostA === hostB) return true;
+  // Allow same registrable domain (e.g. auth.example.com <-> forums.example.com)
+  const partsA = hostA.split('.');
+  const partsB = hostB.split('.');
+  if (partsA.length >= 2 && partsB.length >= 2) {
+    const rootA = partsA.slice(-2).join('.');
+    const rootB = partsB.slice(-2).join('.');
+    if (rootA === rootB) return true;
+  }
+  return false;
+}
+
+/**
+ * Score a clickable element for registration discovery.
+ * @param {object} el - { text, ariaLabel, title, href, id, className, role, tag, inModal, inHeader, isOverlayTrigger, isTab, isActiveTab }
+ * @param {{ mode: 'homepage' | 'from_login' | 'pre_reg_gate', currentUrl?: string }} opts
+ */
+function scoreDiscoveryCandidate(el, { mode = 'homepage', currentUrl = '' } = {}) {
+  if (!el || typeof el !== 'object') return { score: -100, tier: 0 };
+
+  const text = normalizeText(el.text || '');
+  const aria = normalizeText(el.ariaLabel || '');
+  const title = normalizeText(el.title || '');
+  const label = [text, aria, title].filter(Boolean).join(' ').trim();
+  const href = String(el.href || '').trim();
+  const hrefNorm = href.toLowerCase();
+  const attrSig = normalizeText([el.id, el.className, el.dataClick].filter(Boolean).join(' '));
+
+  if (!label && !hrefNorm) return { score: -100, tier: 0 };
+  if (label.length > 90) return { score: -100, tier: 0 }; // Avoid giant paragraph blocks
+  if (!isSameSiteHref(href, currentUrl)) return { score: -100, tier: 0 };
+  if (EXCLUDED_TRIGGER_PATTERN.test(label) || EXCLUDED_TRIGGER_PATTERN.test(attrSig)) {
+    return { score: -100, tier: 0 };
+  }
+  if (/(oauth|google|facebook|twitter|apple|github|discord|steam|logout|signout|lost-?password|forgot)/i.test(hrefNorm)) {
+    return { score: -100, tier: 0 };
+  }
+  if (el.isActiveTab) {
+    return { score: -100, tier: 0 };
+  }
+
+  if (mode === 'pre_reg_gate') {
+    let score = 0;
+    if (PRE_REG_AGREE_PATTERN.test(label)) score += 60;
+    else if (/\b(i\s+agree|agree|accept|continue|proceed|next|submit|register)\b/i.test(label)) score += 35;
+    else return { score: -100, tier: 0 };
+    if (el.inModal) score += 20;
+    if (el.tag === 'button' || el.type === 'submit') score += 10;
+    return { score, tier: 1 };
+  }
+
+  let score = 0;
+  let tier = 0;
+
+  const matchesDirectReg = DIRECT_REGISTER_PATTERNS.some(rx => rx.test(label)) || REGISTER_URL_PATTERN.test(hrefNorm);
+  const matchesJoin = AMBIGUOUS_JOIN_PATTERNS.some(rx => rx.test(label));
+  const matchesLogin = LOGIN_ENTRY_PATTERNS.some(rx => rx.test(label)) || LOGIN_URL_PATTERN.test(hrefNorm);
+
+  if (matchesDirectReg) {
+    tier = 1;
+    score += 100;
+    // Exact / clean short labels like "Register", "Sign up", "Create account" get a bonus
+    if (/^(register(\s+now)?|sign[\s-]*up(\s+now)?|create(\s+an?)?\s+account|new\s+account|registracia|registrovat|registrieren|s'?inscrire|registrarse)$/i.test(label)) {
+      score += 25;
+    }
+    if (REGISTER_URL_PATTERN.test(hrefNorm)) score += 18;
+    if (el.isOverlayTrigger) score += 12;
+    if (el.isTab) score += 15;
+  } else if (matchesJoin) {
+    tier = 2;
+    score += 60;
+    if (/^(join(\s+(now|us|free|today|community|forum))?|get\s+started)$/i.test(label)) score += 12;
+    if (el.isOverlayTrigger) score += 8;
+  } else if (mode === 'homepage' && matchesLogin) {
+    // Only use Login/Account entry from homepage (to uncover hidden Register inside Login modal/page)
+    tier = 3;
+    score += 35;
+    if (/\b(log[\s-]*in|sign[\s-]*in)\s*(\/|or|&|\|)\s*(register|sign[\s-]*up|join)\b/i.test(label)) {
+      score += 30; // Combined "Log in / Sign up" button is very likely to lead to registration!
+    }
+    if (el.isOverlayTrigger) score += 8;
+  } else {
+    return { score: -100, tier: 0 };
+  }
+
+  // On a Login modal/page, NEVER click another Login button — only click Register/Sign up/Join switches!
+  if (mode === 'from_login') {
+    if (tier === 3) return { score: -100, tier: 0 };
+    if (matchesLogin && !matchesDirectReg && !matchesJoin) return { score: -100, tier: 0 };
+    // Strongly prefer triggers INSIDE the currently open login modal/form
+    if (el.inModal) score += 40;
+    if (el.inLoginForm) score += 30;
+    if (/\b(don'?t\s+have\s+an?\s+account|no\s+account|not\s+a\s+member|need\s+an?\s+account|register\s+now|create(\s+an?)?\s+account)\b/i.test(label)) {
+      score += 25;
+    }
+  } else {
+    // On homepage, prefer header/nav auth buttons & visible overlay triggers over deep forum posts
+    if (el.inModal) score += 35;
+    if (el.inHeader) score += 18;
+    if (el.inFooter) score -= 12;
+    if (el.inMainArticle) score -= 18;
+  }
+
+  return { score, tier };
+}
+
+async function inspectPageRegistrationState(page) {
+  const pageUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
+  const raw = await page.evaluate(() => {
+    const isVisible = el => {
+      if (!el) return false;
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1;
+    };
+
+    const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+
+    const isInsideModal = el => {
+      if (!el) return false;
+      const modalAncestor = el.closest(MODAL_SELECTOR);
+      if (modalAncestor && isVisible(modalAncestor)) return true;
+      // Fallback: check for fixed/overlay container with high z-index that doesn't cover the whole body as a navbar
+      let cur = el.parentElement;
+      for (let d = 0; d < 8 && cur && cur !== document.body; d++) {
+        const st = getComputedStyle(cur);
+        const z = Number.parseInt(st.zIndex, 10);
+        if ((st.position === 'fixed' || st.position === 'absolute') && Number.isFinite(z) && z >= 100) {
+          const rect = cur.getBoundingClientRect();
+          if (rect.height > 180 && rect.width > 240 && !cur.matches('header, nav, #navbar, .navbar')) {
+            return true;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const getControlLabel = el => {
+      if (el.id) {
+        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl) return (lbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      }
+      const wrap = el.closest('label');
+      if (wrap) return (wrap.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const aria = el.getAttribute('aria-label');
+      if (aria) return aria.trim().slice(0, 120);
+      const dd = el.closest('dd');
+      if (dd?.previousElementSibling?.tagName === 'DT') {
+        return (dd.previousElementSibling.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      }
+      const row = el.closest('.formRow, .blockrow, .form-group, .field, tr');
+      const rowLbl = row?.querySelector('label, dt, .formRow-label');
+      if (rowLbl && !rowLbl.contains(el)) {
+        return (rowLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      }
+      return '';
+    };
+
+    const extractContainerInfo = container => {
+      const controls = Array.from(container.querySelectorAll('input, select, textarea'))
+        .filter(el => {
+          const tag = el.tagName.toLowerCase();
+          const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : tag;
+          if (['hidden', 'submit', 'button', 'reset', 'image', 'file', 'search'].includes(type)) return false;
+          if (el.disabled) return false;
+          return isVisible(el);
+        })
+        .map(el => ({
+          tag: el.tagName.toLowerCase(),
+          type: el.tagName === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : el.tagName.toLowerCase(),
+          name: el.getAttribute('name') || '',
+          id: el.id || '',
+          autocomplete: el.getAttribute('autocomplete') || '',
+          placeholder: el.getAttribute('placeholder') || '',
+          label: getControlLabel(el)
+        }));
+
+      const modalRoot = container.closest(MODAL_SELECTOR) || (container.matches?.(MODAL_SELECTOR) ? container : null);
+      const textRoot = modalRoot && isVisible(modalRoot) ? modalRoot : container;
+      const headingNodes = Array.from(textRoot.querySelectorAll('h1, h2, h3, h4, .overlay-title, .modal-title, .p-title-value, .blockhead, legend, .ipsDialog_title'))
+        .filter(isVisible)
+        .slice(0, 3);
+      let heading = headingNodes.map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean).join(' ');
+      if (!heading && !modalRoot) {
+        const pageH1 = document.querySelector('h1, .p-title-value, .blockhead');
+        if (pageH1 && isVisible(pageH1)) heading = (pageH1.innerText || '').trim().slice(0, 120);
+      }
+
+      const submitTexts = Array.from(container.querySelectorAll('button, input[type="submit"], input[type="button"]'))
+        .filter(el => !el.disabled && isVisible(el))
+        .map(el => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .slice(0, 8);
+
+      const links = Array.from(textRoot.querySelectorAll('a, button, [role="tab"], [role="button"]'))
+        .filter(isVisible)
+        .map(el => (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim());
+
+      const hasForgotPasswordLink = links.some(t => /forgot.*password|reset.*password|lost.*password|zabudnut.*heslo/i.test(t));
+      const hasSwitchToRegisterLink = links.some(t => /(don'?t\s+have\s+an?\s+account|no\s+account|not\s+a\s+member|register\s+now|sign\s*up|create\s+(an?\s+)?account)/i.test(t));
+
+      return {
+        inModal: isInsideModal(container) || Boolean(modalRoot && isVisible(modalRoot)),
+        inHeaderOrNav: Boolean(container.closest('header, nav, footer, [role="search"], #navbar, .navbar')),
+        action: container.getAttribute?.('action') || '',
+        id: container.id || '',
+        name: container.getAttribute?.('name') || '',
+        className: typeof container.className === 'string' ? container.className : '',
+        heading: heading.slice(0, 160),
+        submitTexts,
+        bodyText: (textRoot.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 900),
+        hasForgotPasswordLink,
+        hasSwitchToRegisterLink,
+        controls
+      };
+    };
+
+    const containers = [];
+    const seen = new Set();
+
+    // 1. All visible <form> elements
+    for (const form of document.querySelectorAll('form')) {
+      if (!isVisible(form)) continue;
+      seen.add(form);
+      containers.push(extractContainerInfo(form));
+    }
+
+    // 2. Active visible modals that have inputs NOT inside a <form> (React/Vue/SPA popups)
+    for (const modal of document.querySelectorAll(MODAL_SELECTOR)) {
+      if (!isVisible(modal)) continue;
+      const hasFormInside = Array.from(modal.querySelectorAll('form')).some(f => seen.has(f));
+      if (!hasFormInside && modal.querySelector('input, select, textarea')) {
+        containers.push(extractContainerInfo(modal));
+      }
+    }
+
+    const title = document.title || '';
+    const bodySnippet = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    const visibleLinksCount = Array.from(document.querySelectorAll('a, button')).filter(isVisible).length;
+
+    return {
+      title,
+      bodySnippet,
+      visibleLinksCount,
+      containers
+    };
+  });
+
+  // Detect Cloudflare / anti-bot interstitial page (wait, don't click!)
+  const challengeText = `${raw.title} ${raw.bodySnippet}`;
+  if (CHALLENGE_PAGE_PATTERN.test(challengeText) && raw.containers.length === 0 && raw.visibleLinksCount <= 6) {
+    return { kind: 'challenge', inModal: false, best: null, pageUrl };
+  }
+
+  let bestReg = null;
+  let bestLogin = null;
+  let bestGate = null;
+
+  for (const container of raw.containers) {
+    const res = classifyFormCandidate({ ...container, pageUrl });
+    const priorityBoost = (container.inModal ? 50 : 0) - (container.inHeaderOrNav && !container.inModal ? 30 : 0);
+    const weighted = res.confidence + priorityBoost;
+
+    if (res.kind === 'registration') {
+      if (!bestReg || weighted > bestReg.weighted) {
+        bestReg = { ...res, inModal: container.inModal, weighted, heading: container.heading };
+      }
+    } else if (res.kind === 'login') {
+      // Ignore tiny hidden header quick-login unless it's inside an active modal or main page body!
+      const isMainOrModalLogin = container.inModal || !container.inHeaderOrNav;
+      if (isMainOrModalLogin && (!bestLogin || weighted > bestLogin.weighted)) {
+        bestLogin = { ...res, inModal: container.inModal, weighted, heading: container.heading };
+      }
+    } else if (res.kind === 'pre_registration_gate') {
+      if (!bestGate || weighted > bestGate.weighted) {
+        bestGate = { ...res, inModal: container.inModal, weighted, heading: container.heading };
+      }
+    }
+  }
+
+  // If an active modal is open with a Login form (even if a background form exists), modal takes precedence!
+  if (bestReg && bestLogin && bestLogin.inModal && !bestReg.inModal) {
+    return { kind: 'login', inModal: true, best: bestLogin, pageUrl };
+  }
+  if (bestReg) {
+    return { kind: 'registration', inModal: bestReg.inModal, best: bestReg, pageUrl };
+  }
+  if (bestGate) {
+    return { kind: 'pre_registration_gate', inModal: bestGate.inModal, best: bestGate, pageUrl };
+  }
+  if (bestLogin) {
+    return { kind: 'login', inModal: bestLogin.inModal, best: bestLogin, pageUrl };
+  }
+  return { kind: 'none', inModal: false, best: null, pageUrl };
+}
+
+async function collectClickableCandidates(page) {
+  return page.evaluate(() => {
+    document.querySelectorAll('[data-pd-disc]').forEach(el => el.removeAttribute('data-pd-disc'));
+
+    const isVisible = el => {
+      if (!el) return false;
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1 && rect.bottom > 0 && rect.right > 0;
+    };
+
+    const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+    const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).some(isVisible);
+
+    const nodes = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="tab"], [data-xf-click]'));
+    const items = [];
+    let idx = 0;
+
+    for (const el of nodes) {
+      if (el.disabled || !isVisible(el)) continue;
+      const tag = el.tagName.toLowerCase();
+      const text = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const ariaLabel = (el.getAttribute('aria-label') || '').trim().slice(0, 100);
+      const title = (el.getAttribute('title') || '').trim().slice(0, 100);
+      const href = tag === 'a' ? (el.getAttribute('href') || '').trim() : '';
+      if (!text && !ariaLabel && !title && !href) continue;
+
+      const modalEl = el.closest(MODAL_SELECTOR);
+      const inModal = Boolean(modalEl && isVisible(modalEl));
+      const formEl = el.closest('form');
+      const formMeta = formEl ? [formEl.getAttribute('action'), formEl.id, formEl.className].join(' ').toLowerCase() : '';
+      const inLoginForm = Boolean(formEl && (/(login|signin|sign-in)/i.test(formMeta) || Boolean(formEl.querySelector('input[type="password"]'))));
+      const inHeader = Boolean(el.closest('header, nav, #navbar, .navbar, .p-nav, .p-header, .topbar, .header, [role="banner"], [role="navigation"]'));
+      const inFooter = Boolean(el.closest('footer, .footer, .p-footer, [role="contentinfo"]'));
+      const inMainArticle = Boolean(el.closest('article, .message-body, .postbody, .post-content, .bbWrapper'));
+      const dataClick = el.getAttribute('data-xf-click') || el.getAttribute('data-toggle') || el.getAttribute('data-bs-toggle') || '';
+      const isOverlayTrigger = Boolean(dataClick && /(overlay|modal|popup|dialog)/i.test(dataClick));
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const isTab = role === 'tab' || Boolean(el.closest('[role="tablist"], .tabs, .nav-tabs'));
+      const isActiveTab = isTab && (el.getAttribute('aria-selected') === 'true' || el.classList.contains('is-active') || el.classList.contains('active'));
+
+      const key = `d${idx++}`;
+      el.setAttribute('data-pd-disc', key);
+
+      items.push({
+        key,
+        tag,
+        type: (el.getAttribute('type') || '').toLowerCase(),
+        text,
+        ariaLabel,
+        title,
+        href,
+        id: el.id || '',
+        className: typeof el.className === 'string' ? el.className.slice(0, 120) : '',
+        dataClick,
+        role,
+        inModal,
+        hasOpenModal,
+        inLoginForm,
+        inHeader,
+        inFooter,
+        inMainArticle,
+        isOverlayTrigger,
+        isTab,
+        isActiveTab
+      });
+      if (items.length >= 250) break;
+    }
+
+    return items;
+  });
+}
+
+async function pickCandidateWithAi(candidates, stateKind, pageUrl, aiSettings, { fetchFn, signal } = {}) {
+  if (!aiSettings || aiSettings.enabled === false || !aiSettings.provider || aiSettings.provider === 'builtin') {
+    return null;
+  }
+  const shortlist = candidates
+    .filter(c => {
+      const lbl = normalizeText([c.text, c.ariaLabel, c.title].filter(Boolean).join(' '));
+      return (lbl || c.href) && !EXCLUDED_TRIGGER_PATTERN.test(lbl);
+    })
+    .slice(0, 45)
+    .map((c, i) => ({
+      i,
+      key: c.key,
+      text: c.text || c.ariaLabel || c.title,
+      href: c.href ? c.href.slice(0, 100) : '',
+      inModal: c.inModal || undefined,
+      inHeader: c.inHeader || undefined
+    }));
+
+  if (!shortlist.length) return null;
+
+  const prompt = [
+    'You are navigating a website to open the NEW USER REGISTRATION form (either a registration page or a registration popup/modal).',
+    `Current URL: ${pageUrl}`,
+    `Current detected state: ${stateKind === 'login' ? 'LOGIN form/popup is currently open (do NOT submit login; find the link/tab/button that switches to Registration / Sign up / Create account)' : 'Normal webpage (no registration form visible yet)'}.`,
+    'Rules:',
+    '1. Pick the SINGLE best clickable item from the list to reach NEW USER REGISTRATION.',
+    '2. If there is a direct Register / Sign up / Create account / Join button, pick it.',
+    '3. If registration is hidden behind Log in / Sign in / Account, and we are NOT already on a login form, pick the Log in / Account button.',
+    '4. NEVER pick Google/Facebook/Apple/SSO buttons, Forgot Password, Privacy/Terms, Search, or Submit Login.',
+    '5. If NONE of the items can lead to registration, return {"index": -1, "reason": "none"}.',
+    'Respond ONLY with a valid JSON object: {"index": <number>, "reason": "<short reason>"}',
+    '',
+    'Clickable items:',
+    JSON.stringify(shortlist.map(({ i, text, href, inModal, inHeader }) => ({ i, text, href, inModal, inHeader })))
+  ].join('\n');
+
+  try {
+    const parsed = await callLlmProvider(aiSettings, prompt, fetchFn, signal);
+    const chosenIndex = Number(parsed?.index);
+    if (Number.isInteger(chosenIndex) && chosenIndex >= 0 && chosenIndex < shortlist.length) {
+      const pickedKey = shortlist[chosenIndex].key;
+      return candidates.find(c => c.key === pickedKey) || null;
+    }
+  } catch {
+    // Ignore AI fallback errors
+  }
+  return null;
+}
+
+async function waitForPageOrDomUpdate(page, prevUrl, signal) {
+  const start = Date.now();
+  const maxWaitMs = 2600;
+  // Brief wait for navigation or modal/overlay render
+  if (typeof page.waitForLoadState === 'function') {
+    await Promise.race([
+      page.waitForLoadState('domcontentloaded', { timeout: 2200 }).catch(() => {}),
+      typeof page.waitForTimeout === 'function' ? page.waitForTimeout(550).catch(() => {}) : Promise.resolve()
+    ]);
+  }
+  while (Date.now() - start < maxWaitMs) {
+    if (signal?.aborted) return;
+    const nowUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
+    if (nowUrl && prevUrl && nowUrl !== prevUrl) {
+      if (typeof page.waitForLoadState === 'function') {
+        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+      }
+      if (typeof page.waitForTimeout === 'function') {
+        await page.waitForTimeout(400).catch(() => {});
+      }
+      return;
+    }
+    const state = await inspectPageRegistrationState(page).catch(() => null);
+    if (state && (state.kind === 'registration' || state.kind === 'login' || state.kind === 'pre_registration_gate')) {
+      if (typeof page.waitForTimeout === 'function') {
+        await page.waitForTimeout(250).catch(() => {});
+      }
+      return;
+    }
+    if (typeof page.waitForTimeout === 'function') {
+      await page.waitForTimeout(220).catch(() => {});
+    } else {
+      break;
+    }
+  }
+}
+
+async function checkPreRegCheckboxesIfNeeded(page) {
+  await page.evaluate(() => {
+    const boxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+    for (const box of boxes) {
+      if (box.disabled || box.checked) continue;
+      const style = getComputedStyle(box);
+      const rect = box.getBoundingClientRect();
+      if (style.display === 'none' || style.visibility === 'hidden' || (rect.width === 0 && rect.height === 0)) continue;
+      const lbl = box.closest('label')?.textContent || document.querySelector(`label[for="${CSS.escape(box.id || '')}"]`)?.textContent || '';
+      const sig = [box.name, box.id, lbl].join(' ').toLowerCase();
+      if (/(agree|terms|rules|accept|coppa|13|18|age|confirm|consent)/i.test(sig)) {
+        box.checked = true;
+        box.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+  }).catch(() => {});
+}
+
+/**
+ * Automatically locate and open the registration form/popup starting from ANY URL
+ * (direct /register URL, forum base URL, popup-only Register like XenForo, or hidden behind Login/Join).
+ */
+async function discoverRegistrationForm(page, { aiSettings = null, onProgress, fetchFn, signal = null, maxSteps = 4 } = {}) {
+  const steps = [];
+  const clickedSignatures = new Set();
+  let usedAiFallback = false;
+
+  for (let step = 0; step <= maxSteps; step++) {
+    if (signal?.aborted) {
+      return { found: false, aborted: true, kind: 'aborted', inModal: false, steps };
+    }
+
+    let state;
+    try {
+      state = await inspectPageRegistrationState(page);
+    } catch {
+      return { found: false, kind: 'error', inModal: false, steps };
+    }
+
+    if (state.kind === 'challenge') {
+      return { found: false, kind: 'challenge', inModal: false, steps };
+    }
+
+    if (state.kind === 'registration') {
+      return { found: true, kind: 'registration', inModal: state.inModal, steps };
+    }
+
+    if (step === maxSteps) {
+      return { found: false, kind: state.kind, inModal: state.inModal, steps };
+    }
+
+    const mode = state.kind === 'login'
+      ? 'from_login'
+      : (state.kind === 'pre_registration_gate' ? 'pre_reg_gate' : 'homepage');
+
+    if (mode === 'pre_reg_gate') {
+      await checkPreRegCheckboxesIfNeeded(page);
+    }
+
+    let candidates = [];
+    try {
+      candidates = await collectClickableCandidates(page);
+    } catch {
+      return { found: false, kind: state.kind, inModal: state.inModal, steps };
+    }
+
+    const currentUrl = state.pageUrl || (typeof page.url === 'function' ? String(page.url() || '') : '');
+    const sigOf = c => `${normalizeText(c.text || c.ariaLabel || c.title)}|${(c.href || '').toLowerCase()}|${c.inModal ? 'm' : 'p'}`;
+
+    const scored = [];
+    for (const cand of candidates) {
+      if (clickedSignatures.has(sigOf(cand))) continue;
+      const { score, tier } = scoreDiscoveryCandidate(cand, { mode, currentUrl });
+      if (score > 0) {
+        scored.push({ cand, score, tier });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score);
+
+    let chosen = scored[0]?.cand ?? null;
+    let viaAi = false;
+
+    if (!chosen && !usedAiFallback && aiSettings && aiSettings.provider && aiSettings.provider !== 'builtin') {
+      usedAiFallback = true;
+      const unclicked = candidates.filter(c => !clickedSignatures.has(sigOf(c)));
+      chosen = await pickCandidateWithAi(unclicked, state.kind, currentUrl, aiSettings, { fetchFn, signal });
+      viaAi = Boolean(chosen);
+    }
+
+    if (signal?.aborted) {
+      return { found: false, aborted: true, kind: 'aborted', inModal: false, steps };
+    }
+
+    if (!chosen) {
+      return { found: false, kind: state.kind, inModal: state.inModal, steps };
+    }
+
+    clickedSignatures.add(sigOf(chosen));
+    const chosenLabel = (chosen.text || chosen.ariaLabel || chosen.title || chosen.href || 'Register').trim().slice(0, 60);
+    const stepNote = mode === 'from_login'
+      ? `Login form detected — clicking "${chosenLabel}" to switch to Register…`
+      : mode === 'pre_reg_gate'
+        ? `Passing registration agreement ("${chosenLabel}")…`
+        : `Looking for registration form — clicking "${chosenLabel}"${viaAi ? ' (AI)' : ''}…`;
+    onProgress?.(stepNote);
+    steps.push({ mode, label: chosenLabel, href: chosen.href || '', viaAi });
+
+    const prevUrl = currentUrl;
+    let clicked = false;
+    try {
+      const locator = page.locator(`[data-pd-disc="${chosen.key}"]`).first();
+      await locator.click({ timeout: 3500 });
+      clicked = true;
+    } catch {
+      // Fallback: force click or direct JS click (covers sticky headers / minor overlays)
+      try {
+        await page.locator(`[data-pd-disc="${chosen.key}"]`).first().click({ force: true, timeout: 2000 });
+        clicked = true;
+      } catch {
+        clicked = await page.evaluate(key => {
+          const el = document.querySelector(`[data-pd-disc="${key}"]`);
+          if (!el) return false;
+          el.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+          el.click?.();
+          return true;
+        }, chosen.key).catch(() => false);
+      }
+    }
+
+    if (!clicked) continue;
+    await waitForPageOrDomUpdate(page, prevUrl, signal);
+  }
+
+  return { found: false, kind: 'none', inModal: false, steps };
+}
+
+module.exports = {
+  normalizeText,
+  DIRECT_REGISTER_PATTERNS,
+  AMBIGUOUS_JOIN_PATTERNS,
+  LOGIN_ENTRY_PATTERNS,
+  EXCLUDED_TRIGGER_PATTERN,
+  classifyFormCandidate,
+  scoreDiscoveryCandidate,
+  inspectPageRegistrationState,
+  discoverRegistrationForm
+};

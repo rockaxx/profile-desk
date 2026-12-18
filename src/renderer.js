@@ -2249,7 +2249,7 @@ function buildExpandedAutomationCard(entry) {
   const urlInput = element('input', 'form-control');
   urlInput.type = 'url';
   urlInput.maxLength = 2048;
-  urlInput.placeholder = 'https://example.com/register';
+  urlInput.placeholder = 'https://example.com/ or https://example.com/register';
   urlInput.value = entry.targetUrl;
   urlInput.dataset.autoField = 'targetUrl';
   urlInput.addEventListener('input', () => { entry.targetUrl = urlInput.value; markDirty(); });
@@ -2358,7 +2358,7 @@ function buildExpandedAutomationCard(entry) {
 
   gridId.append(
     makeField('Config name', nameInput, 'Optional'),
-    makeField('Target registration URL', urlInput, 'Required'),
+    makeField('Target website or registration URL', urlInput, 'Required'),
     makeField('Primary email', primaryEmailInput, 'Required'),
     makeField('Secondary fallback email', secondaryEmailInput, 'Optional'),
     makeField('Username', usernameInput, 'Required'),

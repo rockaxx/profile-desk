@@ -278,7 +278,7 @@ async function resolveConfigRoute(config, deps, onProgress, { startIndex = 0, di
 }
 
 class CamoufoxManager {
-  constructor({ loadModule, resolveRoute, fillPage, submitAndClassify, classifyPage, onOutcome, onState } = {}) {
+  constructor({ loadModule, resolveRoute, discoverPage, fillPage, submitAndClassify, classifyPage, onOutcome, onState } = {}) {
     this.loadModule = loadModule ?? (() => import('camoucat'));
     this.resolveRoute = resolveRoute ?? (async () => ({
       profileId: null,
@@ -289,6 +289,7 @@ class CamoufoxManager {
       priorityIndex: 0,
       cleanup: null
     }));
+    this.discoverPage = discoverPage ?? null;
     this.fillPage = fillPage ?? null;
     this.submitAndClassify = submitAndClassify ?? null;
     this.classifyPage = classifyPage ?? null;
@@ -561,6 +562,65 @@ class CamoufoxManager {
 
         const retryLabel = attemptRound > 0 ? ` (auto-retry ${attemptRound}/${MAX_AUTO_RETRIES})` : '';
         this.phase = 'fill';
+
+        // On first pass of a page, automatically locate/open the registration form or modal popup
+        // (supports base URLs, popup-only Register buttons, and Register hidden behind Login/Join!)
+        if (attemptRound === 0 && this.discoverPage && !forceSubmit) {
+          this.setState({
+            status: 'running',
+            paused: false,
+            phase: 'fill',
+            needsAttention: false,
+            message: `Finding registration form for ${label} via ${routeTag}${credTag}…`
+          });
+          try {
+            const disc = await this.discoverPage(page, config, {
+              signal,
+              onProgress: note => {
+                if (this.isActionAlive(token, browser, config.id)) {
+                  this.setState({
+                    status: 'running',
+                    paused: false,
+                    phase: 'fill',
+                    needsAttention: false,
+                    message: `${label} via ${routeTag}${credTag} — ${note}`
+                  });
+                }
+              }
+            });
+            if (!this.isActionAlive(token, browser, config.id) || disc?.aborted) {
+              return { filled: null, aborted: true };
+            }
+            if (disc?.kind === 'challenge') {
+              this.phase = 'waiting_manual';
+              this.setState({
+                status: 'running',
+                paused: false,
+                phase: 'waiting_manual',
+                message: `Running ${label} via ${routeTag}${credTag} — Waiting for security check to finish…`
+              });
+              return { filled: { filledCount: 0 } };
+            }
+            if (disc?.found === false && disc?.kind === 'login') {
+              this.phase = 'waiting_manual';
+              this.setState({
+                status: 'running',
+                paused: false,
+                phase: 'waiting_manual',
+                needsAttention: true,
+                message: `Running ${label} via ${routeTag}${credTag} — Login form detected (not Register); open Register manually & click Refill`
+              });
+              return { filled: { filledCount: 0 } };
+            }
+          } catch {
+            // Best-effort discovery: continue to autofill if the form is already present
+          }
+        }
+
+        if (!this.isActionAlive(token, browser, config.id)) {
+          return { filled: null, aborted: true };
+        }
+
         this.setState({
           status: 'running',
           paused: false,

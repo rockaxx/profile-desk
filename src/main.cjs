@@ -44,6 +44,7 @@ const {
   capturePageResponse,
   classifyRegistrationResponse
 } = require('./ai-filler.cjs');
+const { discoverRegistrationForm } = require('./register-discovery.cjs');
 
 const page = path.join(__dirname, 'index.html');
 const active = new Map();
@@ -59,6 +60,10 @@ const camoufox = new CamoufoxManager({
     checkIp,
     startTor: startProfileTor
   }, onProgress, options),
+  discoverPage: async (page, _config, { signal, onProgress } = {}) => {
+    const aiSettings = await aiStore.getRuntime();
+    return discoverRegistrationForm(page, { aiSettings, signal, onProgress });
+  },
   fillPage: async (page, config, options = {}) => {
     const fullConfig = await automationStore.get(config.id);
     const aiSettings = await aiStore.getRuntime();

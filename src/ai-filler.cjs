@@ -944,31 +944,80 @@ async function inspectFrameFields(frame, keyPrefix = 'f') {
       return isVisible(el);
     };
 
-    // Prefer the actual registration <form> instead of header quick-login or site search forms
-    const forms = Array.from(document.querySelectorAll('form'));
-    let bestForm = null;
-    let bestScore = -Infinity;
-    for (const form of forms) {
-      const controls = Array.from(form.querySelectorAll('input, select, textarea')).filter(isFillableControl);
-      if (!controls.length) continue;
-      const meta = [form.getAttribute('action'), form.id, form.getAttribute('name'), form.className].filter(Boolean).join(' ').toLowerCase();
+    // Prefer the active registration modal/form instead of header quick-login, site search, or login modals
+    const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+    const isInsideModal = node => {
+      if (!node) return false;
+      const m = node.closest?.(MODAL_SELECTOR);
+      return Boolean(m && isVisible(m));
+    };
+    const scoreAuthContainer = container => {
+      const controls = Array.from(container.querySelectorAll('input, select, textarea')).filter(isFillableControl);
+      if (!controls.length) return { score: -Infinity, controls };
+      const meta = [container.getAttribute?.('action'), container.id, container.getAttribute?.('name'), typeof container.className === 'string' ? container.className : ''].filter(Boolean).join(' ').toLowerCase();
+      const modalRoot = container.closest?.(MODAL_SELECTOR) || (container.matches?.(MODAL_SELECTOR) ? container : null);
+      const inModal = Boolean(modalRoot && isVisible(modalRoot));
+      const heading = Array.from((inModal ? modalRoot : container).querySelectorAll('h1, h2, h3, h4, .overlay-title, .modal-title, .p-title-value, .blockhead, legend'))
+        .filter(isVisible).slice(0, 2).map(n => (n.innerText || '').trim()).join(' ').toLowerCase();
+      const submitTxt = Array.from(container.querySelectorAll('button, input[type="submit"], input[type="button"]'))
+        .filter(b => !b.disabled && isVisible(b))
+        .map(b => (b.innerText || b.value || '').trim()).join(' ').toLowerCase();
+      const containerText = ((inModal ? modalRoot : container).innerText || '').toLowerCase();
+
+      const pwCount = controls.filter(c => (c.type || '').toLowerCase() === 'password').length;
+      const hasEmail = controls.some(c => (c.type || '').toLowerCase() === 'email' || (/\b(e-?mail|emailaddress)\b/i.test([c.name, c.id, c.placeholder].join(' ')) && !/or\s+e-?mail|e-?mail\s+or/i.test([c.name, c.id, c.placeholder].join(' '))));
+      const hasUser = controls.some(c => /\b(username|user_?name|display_?name|nickname|handle)\b/i.test([c.name, c.id, c.placeholder, c.autocomplete].join(' ')) && !/or\s+e-?mail|e-?mail\s+or/i.test([c.name, c.id, c.placeholder].join(' ')));
+      const hasDobOrTerms = controls.some(c => /(bday|birth|dob|month|year|terms|agree|accept|privacy|rules)/i.test([c.name, c.id, c.autocomplete].join(' ')));
+      const hasNewPw = controls.some(c => (c.getAttribute('autocomplete') || '').toLowerCase() === 'new-password');
+      const hasRemember = controls.some(c => c.type === 'checkbox' && /(remember|stay.?logged|keep.?me)/i.test([c.name, c.id, c.closest('label')?.textContent || ''].join(' ')));
+      const hasForgot = /forgot\s*(your\s*)?password|reset\s*(your\s*)?password|lost\s*(your\s*)?password/i.test(containerText);
+
+      const looksRegister = /(register|sign[\s-]*up|create\s*(an?\s*)?account|new\s*account|newuser|regform)/i.test(`${meta} ${heading} ${submitTxt}`);
+      const looksLogin = /(log[\s-]*in|sign[\s-]*in)/i.test(`${meta} ${heading} ${submitTxt}`) && !looksRegister;
+      const isBareLogin = pwCount === 1 && !hasDobOrTerms && !hasNewPw && !(hasEmail && hasUser) && (looksLogin || hasRemember || hasForgot);
+
+      if (isBareLogin) return { score: -100, controls };
+
       let score = controls.length;
-      if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
+      if (inModal) score += 35;
+      if (looksRegister) score += 24;
+      if (hasEmail && hasUser) score += 22;
+      if (pwCount >= 2 || hasNewPw) score += 20;
+      if (hasDobOrTerms) score += 14;
       if (controls.some(c => /(email|confirm|bday|birth|month|year)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
       if (controls.length >= 4) score += 6;
       if (/(login|signin|sign-in|search|newsletter)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
-      if (form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
+      if (!inModal && container.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
+      return { score, controls };
+    };
+
+    const candidateContainers = Array.from(document.querySelectorAll('form'));
+    for (const modal of document.querySelectorAll(MODAL_SELECTOR)) {
+      if (!isVisible(modal)) continue;
+      if (!modal.querySelector('form') && modal.querySelector('input, select, textarea')) {
+        candidateContainers.push(modal);
+      }
+    }
+
+    let bestForm = null;
+    let bestScore = -Infinity;
+    for (const container of candidateContainers) {
+      const { score } = scoreAuthContainer(container);
       if (score > bestScore) {
         bestScore = score;
-        bestForm = form;
+        bestForm = container;
       }
     }
 
     const useRegForm = Boolean(bestForm && bestScore > 0);
+    // If all visible forms on the page are rejected login/search forms (bestScore <= -50), don't accidentally fill them via document fallback
+    if (!useRegForm && candidateContainers.length > 0 && bestScore <= -50) {
+      return { pageTitle: document.title || '', fields: [] };
+    }
     const root = useRegForm ? bestForm : document;
     const elements = Array.from(root.querySelectorAll('input, select, textarea')).filter(el => {
       if (!isFillableControl(el)) return false;
-      if (!useRegForm && el.closest('header, nav, footer, [role="search"]')) return false;
+      if (!useRegForm && !isInsideModal(el) && el.closest('header, nav, footer, [role="search"]')) return false;
       return true;
     });
 
@@ -1543,19 +1592,30 @@ async function findUnfilledFormFields(page) {
             return isVisible(el);
           };
 
-          const forms = Array.from(document.querySelectorAll('form'));
+          const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+          const candidateContainers = Array.from(document.querySelectorAll('form'));
+          for (const modal of document.querySelectorAll(MODAL_SELECTOR)) {
+            if (!isVisible(modal)) continue;
+            if (!modal.querySelector('form') && modal.querySelector('input, select, textarea')) {
+              candidateContainers.push(modal);
+            }
+          }
+
           let bestForm = null;
           let bestScore = -Infinity;
-          for (const form of forms) {
+          for (const form of candidateContainers) {
             const controls = Array.from(form.querySelectorAll('input, select, textarea')).filter(isFillable);
             if (!controls.length) continue;
-            const meta = [form.getAttribute('action'), form.id, form.getAttribute('name'), form.className].filter(Boolean).join(' ').toLowerCase();
+            const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
+            const inModal = Boolean(modalRoot && isVisible(modalRoot));
+            const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
             let score = controls.length;
+            if (inModal) score += 35;
             if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
             if (controls.some(c => /(email|confirm|bday|birth|month|year)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
             if (controls.length >= 4) score += 6;
             if (/(login|signin|sign-in|search|newsletter)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
-            if (form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
+            if (!inModal && form.closest('header, nav, footer, [role="search"], #navbar, .navbar')) score -= 18;
             if (score > bestScore) {
               bestScore = score;
               bestForm = form;
@@ -1566,7 +1626,7 @@ async function findUnfilledFormFields(page) {
           const root = useRegForm ? bestForm : document;
           const elements = Array.from(root.querySelectorAll('input, select, textarea')).filter(el => {
             if (!isFillable(el)) return false;
-            if (!useRegForm && el.closest('header, nav, footer, [role="search"], #navbar, .navbar')) return false;
+            if (!useRegForm && !el.closest(MODAL_SELECTOR) && el.closest('header, nav, footer, [role="search"], #navbar, .navbar')) return false;
             return true;
           });
 
@@ -1656,24 +1716,36 @@ async function clickRegistrationSubmit(page) {
       return style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
     };
 
-    const forms = Array.from(document.querySelectorAll('form'));
+    const MODAL_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .overlay.is-active, .modal.show, .modal.in, .modal.is-active, .modal.open, .modal-dialog, .xf-overlay, .ipsDialog, .d-modal, .ModalManager .Modal, .popup.open, .popup.active';
+    const candidateContainers = Array.from(document.querySelectorAll('form'));
+    for (const modal of document.querySelectorAll(MODAL_SELECTOR)) {
+      if (!isVisible(modal)) continue;
+      if (!modal.querySelector('form') && modal.querySelector('input, select, textarea')) {
+        candidateContainers.push(modal);
+      }
+    }
+
     let bestForm = null;
     let bestScore = -Infinity;
-    for (const form of forms) {
-      const meta = [form.getAttribute('action'), form.id, form.getAttribute('name'), form.className].filter(Boolean).join(' ').toLowerCase();
+    for (const form of candidateContainers) {
+      const modalRoot = form.closest?.(MODAL_SELECTOR) || (form.matches?.(MODAL_SELECTOR) ? form : null);
+      const inModal = Boolean(modalRoot && isVisible(modalRoot));
+      const meta = [form.getAttribute?.('action'), form.id, form.getAttribute?.('name'), typeof form.className === 'string' ? form.className : ''].filter(Boolean).join(' ').toLowerCase();
       const inputs = Array.from(form.querySelectorAll('input, select, textarea')).filter(el => isVisible(el) && !['hidden', 'submit', 'button'].includes((el.type || '').toLowerCase()));
       if (!inputs.length) continue;
       let score = inputs.length;
+      if (inModal) score += 35;
       if (/(register|signup|sign-up|join|create.?account|newuser|regform)/i.test(meta)) score += 20;
       if (inputs.some(c => /(email|confirm|password)/i.test([c.name, c.id, c.type].join(' ')))) score += 10;
       if (/(login|signin|search)/i.test(meta) && !/register|signup/i.test(meta)) score -= 25;
-      if (form.closest('header, nav, footer')) score -= 18;
+      if (!inModal && form.closest('header, nav, footer')) score -= 18;
       if (score > bestScore) {
         bestScore = score;
         bestForm = form;
       }
     }
 
+    document.querySelectorAll('[data-pd-submit]').forEach(el => el.removeAttribute('data-pd-submit'));
     const scope = (bestForm && bestScore > 0) ? bestForm : document;
     const candidates = Array.from(scope.querySelectorAll('button, input[type="submit"], input[type="button"]'))
       .filter(el => !el.disabled && isVisible(el));
@@ -1681,9 +1753,10 @@ async function clickRegistrationSubmit(page) {
     let bestBtn = null;
     let bestBtnScore = -Infinity;
     for (const btn of candidates) {
+      if (scope === document && btn.closest('header, nav, footer')) continue;
       const type = (btn.getAttribute('type') || (btn.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase();
       const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-      if (/(reset|cancel|clear|back|login|log in|sign in|search)/i.test(text) && !/register|sign up|create/i.test(text)) continue;
+      if (/(reset|cancel|clear|back|close|dismiss|login|log in|sign in|search)/i.test(text) && !/register|sign up|create/i.test(text)) continue;
       let s = 0;
       if (type === 'submit') s += 10;
       if (/(complete\s*registration|register|sign\s*up|create\s*account|join|finish|submit|continue)/i.test(text)) s += 15;
@@ -1743,9 +1816,13 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
       '.blockbody .blockrow',
       '.blockbody .restore',
       '.notice',
+      '.flashMessage',
       '.message',
       '.success',
+      '.overlay',
+      '.overlay-container .overlay',
       '.modal',
+      '[role="dialog"]',
       '[aria-modal="true"]',
       '.blockhead',
       'h1',
@@ -1763,15 +1840,22 @@ async function capturePageResponse(page, dialogs = [], initialUrl = '') {
         if (notices.length >= 15) break;
       }
     }
-    const stillHasRegForm = Boolean(
-      document.querySelector('input[type="password"]') &&
-      document.querySelector('input[type="email"], input[name*="email" i]')
-    );
-    // Prefer main content without navbar/header/footer noise so forum headers ("Welcome to ...") don't drown out the response
+    const visiblePw = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisible);
+    const visibleEmail = Array.from(document.querySelectorAll('input[type="email"], input[name*="email" i]')).some(isVisible);
+    const stillHasRegForm = Boolean(visiblePw && visibleEmail);
+    // Prefer open modal/overlay text first if a popup is still showing response/error, then main content
     let bodyText = '';
+    const activeModal = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], .overlay-container .overlay, .modal.show, .xf-overlay')).find(isVisible);
+    if (activeModal) {
+      const modalText = (activeModal.innerText || '').replace(/\s+/g, ' ').trim();
+      if (modalText.length >= 12) {
+        bodyText = modalText.slice(0, 3000);
+      }
+    }
     const mainRoot = document.querySelector('main, #main_content, #content, .p-body-content, .body_wrapper');
     if (mainRoot) {
-      bodyText = (mainRoot.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 6000);
+      const mainText = (mainRoot.innerText || '').replace(/\s+/g, ' ').trim();
+      bodyText = bodyText ? `${bodyText}\n\n${mainText}`.slice(0, 6000) : mainText.slice(0, 6000);
     }
     if (bodyText.length < 40 && document.body) {
       const clone = document.body.cloneNode(true);
@@ -1941,6 +2025,7 @@ module.exports = {
   generateBuiltinValue,
   resolveCredentialsForMode,
   buildFieldFillPlan,
+  callLlmProvider,
   testAiConnection,
   generateUsBioWithAi,
   autofillPage,
