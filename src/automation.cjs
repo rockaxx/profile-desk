@@ -7,7 +7,7 @@ const MAX_PRIORITY_CONNECTIONS = 5;
 const MAX_HTML_LENGTH = 2_000_000;
 const MAX_OPTIONS_PER_SELECT = 100;
 const MAX_BULK_IMPORT = 500;
-const AUTOMATION_STATUSES = ['not_started', 'finished', 'waiting_for_verification', 'to_be_approved', 'blocked'];
+const AUTOMATION_STATUSES = ['not_started', 'finished', 'waiting_for_verification', 'to_be_approved', 'on_hold', 'blocked'];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_PATTERN = /^[^\x00-\x1f\x7f]{1,128}$/;
 const US_PERSONAS_PATH = path.join(__dirname, 'us-personas.json');
@@ -822,6 +822,11 @@ function validateAutomationConfig(input = {}, profiles = null) {
   const connectionPriority = validateConnectionPriority(input.connectionPriority, profiles);
   const status = validateStatus(input.status, 'not_started');
 
+  const customReport = typeof input.customReport === 'string' ? input.customReport.trim() : '';
+  if (customReport.length > 1000) {
+    throw Error('Custom report can contain up to 1000 characters.');
+  }
+
   let name = typeof input.name === 'string' ? input.name.trim() : '';
   if (!name) {
     name = `${parsedUrl.hostname} · ${username}`.slice(0, 100);
@@ -848,7 +853,8 @@ function validateAutomationConfig(input = {}, profiles = null) {
     dob,
     location,
     timezone,
-    connectionPriority
+    connectionPriority,
+    customReport
   };
 }
 
@@ -869,6 +875,7 @@ function publicConfig(entry, sequenceNumber = 1) {
     location: '',
     timezone: '',
     connectionPriority: [],
+    customReport: '',
     lastResult: null,
     ...rest,
     status: AUTOMATION_STATUSES.includes(rest.status) ? rest.status : 'not_started',
@@ -934,6 +941,7 @@ class AutomationStore {
         ...data,
         htmlFetchError: data.rawHtml ? '' : (input?.htmlFetchError !== undefined ? data.htmlFetchError : (previous?.htmlFetchError || '')),
         status,
+        customReport: input?.customReport !== undefined ? data.customReport : (previous?.customReport || ''),
         lastResult: previous?.lastResult ?? null,
         id: previous?.id ?? randomUUID(),
         createdAt: previous?.createdAt ?? now,
@@ -962,6 +970,36 @@ class AutomationStore {
         ...rows[index],
         status: validated,
         ...(lastResult !== undefined ? { lastResult } : {}),
+        updatedAt: new Date().toISOString()
+      };
+      return publicConfig(rows[index], index + 1);
+    });
+  }
+
+  setCustomReport(id, report) {
+    return this.change(rows => {
+      const text = typeof report === 'string' ? report.trim() : '';
+      if (text.length > 1000) {
+        throw Error('Custom report can contain up to 1000 characters.');
+      }
+      const index = rows.findIndex(item => item.id === id);
+      if (index === -1) throw Error('Automation config not found.');
+      rows[index] = {
+        ...rows[index],
+        customReport: text,
+        updatedAt: new Date().toISOString()
+      };
+      return publicConfig(rows[index], index + 1);
+    });
+  }
+
+  clearLastResult(id) {
+    return this.change(rows => {
+      const index = rows.findIndex(item => item.id === id);
+      if (index === -1) throw Error('Automation config not found.');
+      rows[index] = {
+        ...rows[index],
+        lastResult: null,
         updatedAt: new Date().toISOString()
       };
       return publicConfig(rows[index], index + 1);

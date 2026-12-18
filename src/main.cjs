@@ -742,6 +742,17 @@ if (!app.requestSingleInstanceLock()) {
       }
       return updated;
     });
+    register('automation:set-report', async input => {
+      const updated = await automationStore.setCustomReport(input?.id, input?.report);
+      broadcast();
+      return updated;
+    });
+    register('automation:clear-result', async input => {
+      const id = typeof input === 'string' ? input : input?.id;
+      const updated = await automationStore.clearLastResult(id);
+      broadcast();
+      return updated;
+    });
     register('automation:remove', async id => {
       await automationStore.remove(id);
       broadcast();

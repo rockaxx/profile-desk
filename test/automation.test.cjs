@@ -735,6 +735,48 @@ test('prepareMacCamoucat installs, strips quarantine, and ad-hoc signs unsigned 
   assert.ok(commands.some(c => c.bin === '/usr/bin/codesign' && c.args.includes('--sign')));
 });
 
+test('AutomationStore supports manual on_hold status, customReport, and clearing AI lastResult', async () => {
+  const { OUTCOME_STATUSES } = require('../src/ai-filler.cjs');
+  assert.equal(OUTCOME_STATUSES.includes('on_hold'), false, 'AI must never set on_hold');
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pd-auto-onhold-'));
+  try {
+    const store = new AutomationStore(dir, fakeCrypto);
+    const saved = await store.save({
+      name: 'GolfWRX',
+      primaryEmail: 'user@example.com',
+      username: 'saitama513',
+      targetUrl: 'https://forums.golfwrx.com/'
+    });
+
+    // AI sets to_be_approved + lastResult
+    const afterAi = await store.setStatus(saved.id, 'to_be_approved', {
+      reason: 'The page states that the registration must be approved by an administrator.'
+    });
+    assert.equal(afterAi.status, 'to_be_approved');
+    assert.match(afterAi.lastResult.reason, /approved by an administrator/);
+
+    // User manually sets ON HOLD + writes a custom report
+    const held = await store.setStatus(saved.id, 'on_hold');
+    assert.equal(held.status, 'on_hold');
+    assert.equal(findNextRunnableConfig([held]), null, 'on_hold configs must be skipped by automation');
+
+    const withNote = await store.setCustomReport(saved.id, 'reCAPTCHA loops on VPS proxy — retry manually on residential IP');
+    assert.equal(withNote.customReport, 'reCAPTCHA loops on VPS proxy — retry manually on residential IP');
+
+    // User clicks X to delete the AI lastResult message
+    const clearedAi = await store.clearLastResult(saved.id);
+    assert.equal(clearedAi.lastResult, null);
+    assert.equal(clearedAi.customReport, 'reCAPTCHA loops on VPS proxy — retry manually on residential IP');
+
+    // User clicks X to delete the custom report
+    const clearedCustom = await store.setCustomReport(saved.id, '');
+    assert.equal(clearedCustom.customReport, '');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('camoucat package loads cleanly and exports Camoufox launcher and macOS installer helpers', async () => {
   const mod = await import('camoucat');
   assert.equal(typeof mod.Camoufox, 'function');

@@ -37,6 +37,8 @@ contextBridge.exposeInMainWorld('desk', {
   sshCancelRun: runId => invoke('ssh:run-cancel', runId),
   automationSave: config => invoke('automation:save', config),
   automationSetStatus: (id, status) => invoke('automation:set-status', {id, status}),
+  automationSetReport: (id, report) => invoke('automation:set-report', {id, report}),
+  automationClearResult: id => invoke('automation:clear-result', {id}),
   automationRemove: id => invoke('automation:remove', id),
   automationParseHtml: rawHtml => invoke('automation:parse-html', rawHtml),
   automationPreviewImport: text => invoke('automation:preview-import', {text}),

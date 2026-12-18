@@ -1603,6 +1603,7 @@ const AUTOMATION_STATUS_OPTIONS = [
   ['finished', 'FINISHED'],
   ['waiting_for_verification', 'WAITING FOR VERIFICATION'],
   ['to_be_approved', 'TO BE APPROVED'],
+  ['on_hold', 'ON HOLD'],
   ['blocked', 'BLOCKED']
 ];
 const AUTOMATION_STATUS_LABELS = Object.fromEntries(AUTOMATION_STATUS_OPTIONS);
@@ -1639,6 +1640,7 @@ const AUTOMATION_ROLE_LABELS = {
 let automationDraftSeq = 0;
 let automationDrafts = [];
 const automationEdits = new Map();
+const automationReportEdits = new Set();
 const automationSaving = new Set();
 const automationParseTimers = new Map();
 const automationParseSeq = new Map();
@@ -1702,6 +1704,7 @@ function createAutomationDraft(source = null) {
     },
     location: source?.location ?? '',
     timezone: source?.timezone ?? '',
+    customReport: source?.customReport ?? '',
     connectionPriority: priority,
     error: ''
   };
@@ -1736,6 +1739,7 @@ function cloneSavedForEdit(config) {
     },
     location: config.location ?? '',
     timezone: config.timezone ?? '',
+    customReport: config.customReport ?? '',
     connectionPriority: (config.connectionPriority ?? []).map(item => ({
       profileId: item.profileId,
       profileName: item.profileName
@@ -1967,6 +1971,7 @@ async function saveAutomationEntry(entry, errorNode) {
       },
       location: entry.location,
       timezone: entry.timezone,
+      customReport: entry.customReport,
       connectionPriority: entry.connectionPriority
     });
     if (entry.isDraft) {
@@ -2356,6 +2361,13 @@ function buildExpandedAutomationCard(entry) {
     secPassFieldWrap.append(clearSecLbl);
   }
 
+  const customReportInput = element('input', 'form-control');
+  customReportInput.maxLength = 1000;
+  customReportInput.placeholder = 'Optional note / custom status (e.g. reCAPTCHA broken on proxy, retry later…)';
+  customReportInput.value = entry.customReport ?? '';
+  customReportInput.dataset.autoField = 'customReport';
+  customReportInput.addEventListener('input', () => { entry.customReport = customReportInput.value; markDirty(); });
+
   gridId.append(
     makeField('Config name', nameInput, 'Optional'),
     makeField('Target website or registration URL', urlInput, 'Required'),
@@ -2366,7 +2378,9 @@ function buildExpandedAutomationCard(entry) {
     makeField('Secondary username', secondaryUsernameInput, 'Optional'),
     secPassFieldWrap
   );
-  secIdentity.append(gridId);
+  const reportFieldWrap = makeField('Custom report / note', customReportInput, 'Optional');
+  reportFieldWrap.style.marginTop = '10px';
+  secIdentity.append(gridId, reportFieldWrap);
 
   // Section 2: Date of birth & Location / Timezone
   const secBio = element('div', 'automation-section-box');
@@ -2613,8 +2627,15 @@ function buildCollapsedAutomationCard(config) {
     selectEl.disabled = true;
     try {
       await api.automationSetStatus(config.id, nextStatus);
+      if (nextStatus === 'on_hold' && !config.customReport) {
+        automationReportEdits.add(config.id);
+      }
       await refresh();
       renderAutomation(true);
+      if (nextStatus === 'on_hold' && !config.customReport) {
+        const inputEl = document.querySelector(`[data-auto-report-input="${config.id}"]`);
+        inputEl?.focus();
+      }
     } catch (error) {
       selectEl.value = config.status ?? 'not_started';
       selectEl.dataset.status = selectEl.value;
@@ -2642,6 +2663,19 @@ function buildCollapsedAutomationCard(config) {
     lockPill.append(icon('lock'), document.createTextNode('Password'));
     titleRow.append(lockPill);
   }
+  if (!config.customReport && !automationReportEdits.has(config.id)) {
+    const addReportBtn = element('button', 'automation-report-trigger');
+    addReportBtn.type = 'button';
+    addReportBtn.title = 'Add custom report or note';
+    addReportBtn.append(icon('plus'), document.createTextNode('Report'));
+    addReportBtn.addEventListener('click', () => {
+      automationReportEdits.add(config.id);
+      renderAutomation(true);
+      const inputEl = document.querySelector(`[data-auto-report-input="${config.id}"]`);
+      inputEl?.focus();
+    });
+    titleRow.append(addReportBtn);
+  }
 
   const meta = element('div', 'automation-summary-meta');
   const addMeta = (symbol, text) => {
@@ -2658,10 +2692,126 @@ function buildCollapsedAutomationCard(config) {
   addMeta('world', [config.location, config.timezone].filter(Boolean).join(' · '));
 
   info.append(titleRow, meta, renderPriorityChain(config.connectionPriority));
-  if (config.lastResult?.reason) {
-    const resLine = element('div', 'automation-ai-result');
-    resLine.append(icon('sparkles'), document.createTextNode(' ' + config.lastResult.reason));
-    info.append(resLine);
+  const isEditingReport = automationReportEdits.has(config.id);
+  const hasCustomReport = Boolean(config.customReport);
+  const hasAiResult = Boolean(config.lastResult?.reason);
+  if (isEditingReport || hasCustomReport || hasAiResult) {
+    const reportStack = element('div', 'automation-report-stack');
+
+    if (isEditingReport) {
+      const editorForm = element('form', 'automation-report-editor');
+      const reportInput = element('input', 'form-control');
+      reportInput.type = 'text';
+      reportInput.maxLength = 1000;
+      reportInput.placeholder = 'Write custom report / status note (e.g. reCAPTCHA issue, retry later)…';
+      reportInput.value = config.customReport || '';
+      reportInput.dataset.autoReportInput = config.id;
+
+      const saveReportBtn = element('button', 'btn btn-sm btn-primary');
+      saveReportBtn.type = 'submit';
+      saveReportBtn.append(icon('check'), document.createTextNode('Save'));
+
+      const cancelReportBtn = element('button', 'btn btn-sm');
+      cancelReportBtn.type = 'button';
+      cancelReportBtn.textContent = 'Cancel';
+      cancelReportBtn.addEventListener('click', () => {
+        automationReportEdits.delete(config.id);
+        renderAutomation(true);
+      });
+
+      reportInput.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          automationReportEdits.delete(config.id);
+          renderAutomation(true);
+        }
+      });
+
+      editorForm.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        saveReportBtn.disabled = true;
+        try {
+          await api.automationSetReport(config.id, reportInput.value);
+          automationReportEdits.delete(config.id);
+          await refresh();
+          renderAutomation(true);
+        } catch (error) {
+          notify(error.message, true);
+        } finally {
+          saveReportBtn.disabled = false;
+        }
+      });
+
+      editorForm.append(reportInput, saveReportBtn, cancelReportBtn);
+      reportStack.append(editorForm);
+    } else if (hasCustomReport) {
+      const customLine = element('div', 'automation-ai-result is-custom');
+      const customText = element('span', 'automation-ai-result-text', config.customReport);
+      const customActions = element('span', 'automation-ai-result-actions');
+
+      const editReportBtn = element('button', 'automation-result-btn');
+      editReportBtn.type = 'button';
+      editReportBtn.title = 'Edit custom report';
+      editReportBtn.setAttribute('aria-label', 'Edit custom report');
+      editReportBtn.append(icon('pencil'));
+      editReportBtn.addEventListener('click', () => {
+        automationReportEdits.add(config.id);
+        renderAutomation(true);
+        const inputEl = document.querySelector(`[data-auto-report-input="${config.id}"]`);
+        inputEl?.focus();
+        inputEl?.select();
+      });
+
+      const clearCustomBtn = element('button', 'automation-result-btn');
+      clearCustomBtn.type = 'button';
+      clearCustomBtn.title = 'Delete custom report';
+      clearCustomBtn.setAttribute('aria-label', 'Delete custom report');
+      clearCustomBtn.append(icon('x'));
+      clearCustomBtn.addEventListener('click', async () => {
+        clearCustomBtn.disabled = true;
+        try {
+          await api.automationSetReport(config.id, '');
+          await refresh();
+          renderAutomation(true);
+        } catch (error) {
+          notify(error.message, true);
+        } finally {
+          clearCustomBtn.disabled = false;
+        }
+      });
+
+      customActions.append(editReportBtn, clearCustomBtn);
+      customLine.append(icon('pencil'), customText, customActions);
+      reportStack.append(customLine);
+    }
+
+    if (hasAiResult) {
+      const resLine = element('div', 'automation-ai-result');
+      const resText = element('span', 'automation-ai-result-text', config.lastResult.reason);
+      const resActions = element('span', 'automation-ai-result-actions');
+      const clearResBtn = element('button', 'automation-result-btn');
+      clearResBtn.type = 'button';
+      clearResBtn.title = 'Delete report message';
+      clearResBtn.setAttribute('aria-label', 'Delete report message');
+      clearResBtn.append(icon('x'));
+      clearResBtn.addEventListener('click', async () => {
+        clearResBtn.disabled = true;
+        try {
+          await api.automationClearResult(config.id);
+          await refresh();
+          renderAutomation(true);
+        } catch (error) {
+          notify(error.message, true);
+        } finally {
+          clearResBtn.disabled = false;
+        }
+      });
+      resActions.append(clearResBtn);
+      resLine.append(icon('sparkles'), resText, resActions);
+      reportStack.append(resLine);
+    }
+
+    info.append(reportStack);
   }
   summary.append(avatarCol, info);
 
@@ -2761,7 +2911,7 @@ function renderAutomation(force = false) {
     const priorityNames = (item.connectionPriority ?? []).map(p => resolvePriorityEntry(p).name).join(' ');
     const seqText = item.sequenceNumber ? `#${item.sequenceNumber} ${item.sequenceNumber}` : '';
     const statusLabel = AUTOMATION_STATUS_LABELS[item.status] ?? '';
-    return [item.name, item.primaryEmail, item.secondaryEmail, item.username, item.targetUrl, item.location, item.timezone, priorityNames, seqText, statusLabel]
+    return [item.name, item.primaryEmail, item.secondaryEmail, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, priorityNames, seqText, statusLabel]
       .some(value => value?.toLowerCase().includes(query));
   };
 
