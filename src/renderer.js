@@ -3448,32 +3448,71 @@ const AUTOMATION_COUNTER_STATUSES = [
   ['rejected_account', 'Rejected account'],
   ['blocked', 'Blocked']
 ];
+let automationStatusFilter = 'all';
+
+function setAutomationStatusFilter(nextStatus) {
+  automationStatusFilter = nextStatus || 'all';
+  const select = $('automation-status-filter');
+  if (select && select.value !== automationStatusFilter) {
+    select.value = automationStatusFilter;
+  }
+  renderAutomation(true);
+}
 
 function renderAutomationStatusCounter(saved) {
   const host = $('automation-status-counter');
-  if (!host) return;
   const counts = Object.create(null);
   for (const cfg of saved) {
     const st = cfg.status || 'not_started';
     counts[st] = (counts[st] ?? 0) + 1;
   }
 
-  const group = element('span', 'automation-counter-group');
-  AUTOMATION_COUNTER_STATUSES.forEach(([key, label], idx) => {
-    if (idx > 0) group.append(element('span', 'automation-counter-sep', '/'));
-    const count = counts[key] ?? 0;
-    const num = element('span', 'automation-counter-num', String(count));
-    num.dataset.status = key;
-    num.title = `${label}: ${count}`;
-    group.append(num);
-  });
+  if (host) {
+    const group = element('span', 'automation-counter-group');
+    AUTOMATION_COUNTER_STATUSES.forEach(([key, label], idx) => {
+      if (idx > 0) group.append(element('span', 'automation-counter-sep', '/'));
+      const count = counts[key] ?? 0;
+      const active = automationStatusFilter === key;
+      const num = element('button', 'automation-counter-num' + (active ? ' is-active' : ''), String(count));
+      num.type = 'button';
+      num.dataset.status = key;
+      num.setAttribute('aria-pressed', String(active));
+      num.title = active ? `${label}: ${count} (click to show all)` : `Filter by ${label} (${count})`;
+      num.addEventListener('click', () => {
+        setAutomationStatusFilter(automationStatusFilter === key ? 'all' : key);
+      });
+      group.append(num);
+    });
 
-  const notStartedCount = counts.not_started ?? 0;
-  const ns = element('span', 'automation-counter-ns');
-  ns.title = `Not Started: ${notStartedCount}`;
-  ns.append(document.createTextNode('Not Started: '), element('strong', '', String(notStartedCount)));
+    const notStartedCount = counts.not_started ?? 0;
+    const nsActive = automationStatusFilter === 'not_started';
+    const ns = element('button', 'automation-counter-ns' + (nsActive ? ' is-active' : ''));
+    ns.type = 'button';
+    ns.setAttribute('aria-pressed', String(nsActive));
+    ns.title = nsActive ? `Not Started: ${notStartedCount} (click to show all)` : `Filter by Not Started (${notStartedCount})`;
+    ns.append(document.createTextNode('Not Started: '), element('strong', '', String(notStartedCount)));
+    ns.addEventListener('click', () => {
+      setAutomationStatusFilter(automationStatusFilter === 'not_started' ? 'all' : 'not_started');
+    });
 
-  host.replaceChildren(group, element('span', 'automation-counter-divider'), ns);
+    host.replaceChildren(group, element('span', 'automation-counter-divider'), ns);
+  }
+
+  const filterSelect = $('automation-status-filter');
+  if (filterSelect) {
+    const opts = [];
+    const allOpt = element('option', '', `All statuses (${saved.length})`);
+    allOpt.value = 'all';
+    opts.push(allOpt);
+    for (const [val, label] of AUTOMATION_STATUS_OPTIONS) {
+      const opt = element('option', '', `${label} (${counts[val] ?? 0})`);
+      opt.value = val;
+      opts.push(opt);
+    }
+    filterSelect.replaceChildren(...opts);
+    filterSelect.value = automationStatusFilter;
+    filterSelect.classList.toggle('is-filtered', automationStatusFilter !== 'all');
+  }
 }
 
 function renderAutomation(force = false) {
@@ -3499,6 +3538,8 @@ function renderAutomation(force = false) {
 
   const query = $('automation-search').value.trim().toLowerCase();
   const matchesQuery = item => {
+    const itemStatus = item.status || 'not_started';
+    if (automationStatusFilter !== 'all' && itemStatus !== automationStatusFilter) return false;
     if (!query) return true;
     const priorityNames = (item.connectionPriority ?? []).map(p => resolvePriorityEntry(p).name).join(' ');
     const seqText = item.sequenceNumber ? `#${item.sequenceNumber} ${item.sequenceNumber}` : '';
@@ -3526,9 +3567,12 @@ function renderAutomation(force = false) {
   const totalItems = automationDrafts.length + saved.length;
   $('automation-empty').hidden = Boolean(nodes.length);
   $('automation-empty-add').hidden = Boolean(totalItems);
+  const activeFilterLabel = automationStatusFilter !== 'all' ? (AUTOMATION_STATUS_LABELS[automationStatusFilter] ?? automationStatusFilter) : '';
   $('automation-empty-title').textContent = totalItems ? 'No matching configs' : 'Create your first automation config';
   $('automation-empty-description').textContent = totalItems
-    ? 'Try a different search term.'
+    ? (activeFilterLabel
+        ? `No configs with status ${activeFilterLabel}${query ? ` matching "${$('automation-search').value.trim()}"` : ''}. Choose "All statuses" to show everything.`
+        : 'Try a different search term.')
     : 'Add registration credentials, paste target page HTML to parse all fields, and set connection priority.';
 }
 
@@ -3926,6 +3970,9 @@ $('replace-emails-form').addEventListener('submit', async event => {
   } finally {
     updateReplaceEmailsUI();
   }
+});
+$('automation-status-filter').addEventListener('change', () => {
+  setAutomationStatusFilter($('automation-status-filter').value);
 });
 $('automation-search').addEventListener('input', () => renderAutomation(true));
 $('automation-start').addEventListener('click', async () => {
