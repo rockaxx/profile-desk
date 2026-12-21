@@ -241,3 +241,81 @@ test('exportWorkspace and importWorkspace preserve multiple fallbackEmails with 
     await fs.rm(dstDir, { recursive: true, force: true });
   }
 });
+
+test('exportWorkspace/importWorkspace with scope=configs keeps local profiles untouched and remaps routes by name', async () => {
+  const srcDir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-cfgonly-src-'));
+  const dstDir = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-desk-cfgonly-dst-'));
+  try {
+    const src = createWorkspaceStores(srcDir, 'pc-win');
+    const winGw = await src.store.save({ name: 'Gateway Proxy', scheme: 'socks5', host: '1.1.1.1', port: 1080, username: 'win_gw', password: 'win-gw-secret' });
+    const winDir = await src.store.save({ name: 'Direct', scheme: 'direct' });
+    await src.aiStore.save({ enabled: true, provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'AIzaWinKey' });
+
+    const srcCfg = await src.automationStore.save({
+      name: 'Forum Win',
+      status: 'finished',
+      primaryEmail: 'win@proton.me',
+      username: 'win_user',
+      password: 'WinCfgPassword!1',
+      targetUrl: 'https://forum.example/register',
+      connectionPriority: [
+        { profileId: winGw.id, profileName: 'Gateway Proxy' },
+        { profileId: winDir.id, profileName: 'Direct' }
+      ],
+      fallbackEmails: [
+        {
+          email: 'win2@proton.me',
+          password: 'WinCfgPassword!2',
+          routeMode: 'custom',
+          connectionPriority: [{ profileId: winGw.id, profileName: 'Gateway Proxy' }]
+        }
+      ]
+    }, await src.store.list());
+    await src.automationStore.setStatus(srcCfg.id, 'finished', {
+      status: 'finished',
+      route: 'Gateway Proxy (SOCKS5 · 1.1.1.1)',
+      routeProfileId: winGw.id,
+      routeName: 'Gateway Proxy',
+      routeScheme: 'socks5'
+    });
+
+    // Destination Mac already has its OWN profiles (different IDs!) and its own Gemini key
+    const dst = createWorkspaceStores(dstDir, 'pc-mac');
+    const macGw = await dst.store.save({ name: 'Gateway Proxy', scheme: 'socks5', host: '9.9.9.9', port: 2080, username: 'mac_gw', password: 'mac-gw-secret' });
+    const macDir = await dst.store.save({ name: 'Mac Direct', scheme: 'direct' });
+    await dst.aiStore.save({ enabled: true, provider: 'gemini', model: 'gemini-2.5-flash', apiKey: 'AIzaMacKey' });
+
+    // 1. Export FULL backup from Windows, import with scope='configs' on Mac -> Mac profiles & Gemini key UNTOUCHED, routes remapped to Mac profile IDs!
+    const fullWinExport = await exportWorkspace({ ...src, scope: 'both' });
+    const impRes = await importWorkspace(fullWinExport.text, { ...dst, mode: 'replace', scope: 'configs' });
+    assert.equal(impRes.scope, 'configs');
+    assert.equal(impRes.profiles, 0);
+    assert.equal(impRes.automationConfigs, 1);
+
+    const macProfiles = await dst.store.list();
+    assert.equal(macProfiles.length, 2);
+    assert.equal((await dst.store.get(macGw.id)).host, '9.9.9.9');
+    assert.equal((await dst.store.get(macGw.id)).password, 'mac-gw-secret');
+    assert.equal((await dst.aiStore.getRuntime()).apiKey, 'AIzaMacKey');
+
+    const restoredCfg = await dst.automationStore.get(srcCfg.id);
+    assert.equal(restoredCfg.password, 'WinCfgPassword!1');
+    assert.deepEqual(restoredCfg.connectionPriority.map(c => c.profileId), [macGw.id, macDir.id]);
+    assert.deepEqual(restoredCfg.fallbackEmails[0].connectionPriority.map(c => c.profileId), [macGw.id]);
+    assert.equal(restoredCfg.lastResult.routeProfileId, macGw.id);
+
+    // 2. Export with scope='configs' excludes profiles/SSH/AI, and importing it even with scope='both' never wipes Mac profiles!
+    const configsOnlyExport = await exportWorkspace({ ...src, scope: 'configs' });
+    assert.equal(configsOnlyExport.scope, 'configs');
+    assert.equal(configsOnlyExport.counts.profiles, 0);
+    assert.equal(configsOnlyExport.text.includes('win-gw-secret'), false);
+    assert.equal(configsOnlyExport.text.includes('AIzaWinKey'), false);
+
+    const imp2 = await importWorkspace(configsOnlyExport.text, { ...dst, mode: 'replace', scope: 'both' });
+    assert.equal(imp2.scope, 'configs');
+    assert.equal((await dst.store.list()).length, 2);
+  } finally {
+    await fs.rm(srcDir, { recursive: true, force: true });
+    await fs.rm(dstDir, { recursive: true, force: true });
+  }
+});

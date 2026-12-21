@@ -63,6 +63,15 @@
           <button type="button" class="btn btn-sm tools-danger-btn" id="automation-camoufox-stop" hidden><i class="ti ti-player-stop" aria-hidden="true"></i> Stop</button>
         </div>
       </div>
+      <div class="automation-status-banner" id="automation-login-banner" role="status" hidden>
+        <i class="ti ti-login" aria-hidden="true"></i>
+        <span id="automation-login-message"></span>
+        <div class="automation-banner-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="automation-login-refill" title="Fill login email &amp; password on the open page and submit"><i class="ti ti-sparkles" aria-hidden="true"></i> Refill &amp; Login</button>
+          <button type="button" class="btn btn-sm" id="automation-login-fill-only" title="Fill login email &amp; password on the open page without clicking submit"><i class="ti ti-forms" aria-hidden="true"></i> Fill Only</button>
+          <button type="button" class="btn btn-sm tools-danger-btn" id="automation-login-close" title="Close the Camoucat login browser"><i class="ti ti-x" aria-hidden="true"></i> Close</button>
+        </div>
+      </div>
       <section class="card profile-card" id="profiles-card" aria-labelledby="table-heading">
         <div class="card-header toolbar">
           <h2 id="table-heading">All profiles</h2>
@@ -179,28 +188,35 @@
           </div>
         </div>
         <div class="settings-form">
-          <p class="meta" style="margin: 0;">Export everything into one portable file — all browser/proxy profiles, proxy passwords, automation configs, statuses, account passwords, SSH configs/presets, and Gemini API key — then import it on another PC to continue exactly where you left off.</p>
-          <div class="automation-grid-2">
+          <p class="meta" style="margin: 0;">Export &amp; import either <strong>only Automation configs</strong> (keeps your local profiles untouched and remaps routes by name) or <strong>both Profiles &amp; Automation configs</strong> (full PC transfer with SSH &amp; Gemini key).</p>
+          <div class="automation-grid-3">
             <div class="automation-field">
-              <label class="form-label" for="settings-backup-passphrase">Backup passphrase (optional)</label>
-              <div class="automation-pass-wrap">
-                <input class="form-control" id="settings-backup-passphrase" type="password" maxlength="256" autocomplete="new-password" placeholder="Leave blank for plain JSON, or set password to encrypt">
-                <button type="button" class="icon-button automation-pass-toggle" id="settings-backup-pass-toggle" aria-label="Show passphrase" title="Show passphrase"><i class="ti ti-eye" aria-hidden="true"></i></button>
-              </div>
+              <label class="form-label" for="settings-backup-scope">What to export / import</label>
+              <select class="form-select" id="settings-backup-scope">
+                <option value="configs" selected>Only Automation configs (keep profiles)</option>
+                <option value="both">Both — Profiles &amp; Automation configs</option>
+              </select>
             </div>
             <div class="automation-field">
               <label class="form-label" for="settings-backup-mode">When importing on this PC</label>
               <select class="form-select" id="settings-backup-mode">
-                <option value="replace" selected>Replace current workspace (exact clone)</option>
+                <option value="replace" selected>Replace selected data</option>
                 <option value="merge">Merge with existing data</option>
               </select>
             </div>
+            <div class="automation-field">
+              <label class="form-label" for="settings-backup-passphrase">Backup passphrase (optional)</label>
+              <div class="automation-pass-wrap">
+                <input class="form-control" id="settings-backup-passphrase" type="password" maxlength="256" autocomplete="new-password" placeholder="Plain JSON or AES-256-GCM password">
+                <button type="button" class="icon-button automation-pass-toggle" id="settings-backup-pass-toggle" aria-label="Show passphrase" title="Show passphrase"><i class="ti ti-eye" aria-hidden="true"></i></button>
+              </div>
+            </div>
           </div>
-          <small class="meta">Secrets are decrypted from this device on export and automatically re-encrypted for the new PC on import. If you set a passphrase, keep it safe — AES-256-GCM encryption requires the exact same passphrase on import.</small>
+          <small class="meta">Secrets are decrypted from this device on export and automatically re-encrypted for the new PC on import. When importing <strong>Only Automation configs</strong>, existing Profiles, SSH, and Gemini settings on this PC are never replaced.</small>
           <p class="ssh-config-feedback" id="settings-backup-feedback" role="status" hidden></p>
           <div class="settings-form-actions">
-            <button type="button" class="btn" id="settings-backup-import"><i class="ti ti-upload" aria-hidden="true"></i> Import workspace</button>
-            <button type="button" class="btn btn-primary" id="settings-backup-export"><i class="ti ti-download" aria-hidden="true"></i> Export workspace</button>
+            <button type="button" class="btn" id="settings-backup-import"><i class="ti ti-upload" aria-hidden="true"></i> Import configs</button>
+            <button type="button" class="btn btn-primary" id="settings-backup-export"><i class="ti ti-download" aria-hidden="true"></i> Export configs</button>
           </div>
         </div>
       </section>
@@ -494,6 +510,13 @@
       </div>
       <div class="dialog-body" style="display: grid; gap: 14px;">
         <div class="automation-field">
+          <label class="form-label">Action</label>
+          <div class="manual-launch-mode-tabs" role="tablist" aria-label="Launch mode">
+            <button type="button" class="manual-launch-mode-btn is-active" id="manual-launch-mode-open" data-launch-mode="open"><i class="ti ti-world" aria-hidden="true"></i> Open manually</button>
+            <button type="button" class="manual-launch-mode-btn" id="manual-launch-mode-login" data-launch-mode="login"><i class="ti ti-login" aria-hidden="true"></i> Login (Camoucat only)</button>
+          </div>
+        </div>
+        <div class="automation-field">
           <label class="form-label" for="manual-launch-browser">Browser</label>
           <select class="form-select" id="manual-launch-browser">
             <option value="camoucat">Camoucat / Camoufox (Manual · no automation)</option>
@@ -503,8 +526,12 @@
           </select>
         </div>
         <div class="automation-field" id="manual-launch-route-wrap">
-          <label class="form-label" for="manual-launch-profile">Connection / Proxy</label>
+          <label class="form-label" for="manual-launch-profile">Connection / Proxy <small id="manual-launch-route-hint"></small></label>
           <select class="form-select" id="manual-launch-profile"></select>
+        </div>
+        <div class="automation-field" id="manual-launch-account-wrap" hidden>
+          <label class="form-label" for="manual-launch-account">Login account <small>Uses registered email &amp; password</small></label>
+          <select class="form-select" id="manual-launch-account"></select>
         </div>
         <small class="meta" id="manual-launch-note">Opens only the base website (no /register or /login path) with zero automation for manual browsing.</small>
         <p class="form-error" id="manual-launch-error" role="alert" hidden></p>

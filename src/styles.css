@@ -397,6 +397,13 @@ body:has(#tools[open]) { overflow: hidden; }
 .automation-cred-pill svg { width: 11px; height: 11px; flex: none; }
 .automation-cred-pill.is-primary { background: #e8f5ee; border-color: #b7dec7; color: #1d5c3b; }
 .automation-cred-pill.is-secondary { background: #f3e8ff; border-color: #d8b4fe; color: #6b21a8; }
+.automation-route-used-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 99px; border: 1px solid #cbd9e6; background: #edf5fc; color: #1d4e78; font-size: 10px; font-weight: 700; line-height: 1.5; max-width: 100%; }
+.automation-route-used-pill.is-direct { background: #eef6f1; border-color: #b8d8c5; color: #1e5638; }
+.automation-route-used-pill.is-tor { background: #f3ecfc; border-color: #d4bff7; color: #5b2d99; }
+.manual-launch-mode-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 4px; border: 1px solid var(--line); border-radius: 10px; background: #f4f7f4; }
+.manual-launch-mode-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 650; cursor: pointer; transition: background .14s, color .14s, border-color .14s, box-shadow .14s; }
+.manual-launch-mode-btn:hover { color: var(--ink); }
+.manual-launch-mode-btn.is-active { background: #fff; border-color: #c5d6ca; color: #184830; box-shadow: 0 1px 3px rgba(17, 36, 26, .08); }
 .automation-copy-pass-wrap { position: relative; display: inline-flex; align-items: center; }
 .automation-copy-pass-btn, .automation-copy-pass-caret { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid #d0d7d2; background: #f4f7f5; color: #2b4136; font-size: 10px; font-weight: 700; line-height: 1.5; cursor: pointer; border-radius: 99px; }
 .automation-copy-pass-btn:hover, .automation-copy-pass-caret:hover { background: #e4efe8; border-color: #9ec5ae; color: #173a29; }

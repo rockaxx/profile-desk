@@ -435,6 +435,7 @@ class CamoufoxManager {
     this.routeCleanup = null;
     this.activeConfig = null;
     this.activeRouteTag = 'Direct';
+    this.activeRouteProfileId = null;
     this.activeRouteCountry = '';
     this.activeRouteIndex = 0;
     this.activeCredentialMode = 'primary';
@@ -761,6 +762,10 @@ class CamoufoxManager {
         reason,
         source: lastOutcome?.source || '',
         route: routeTag || this.activeRouteTag,
+        routeProfileId: this.activeRouteProfileId ?? null,
+        routeName: this.state.activeRouteName || '',
+        routeScheme: this.state.activeRouteScheme || '',
+        routeIp: this.state.activeRouteIp || '',
         credentialMode: this.activeCredentialMode,
         attempts: this.blockedAttempts.map(a => ({ ...a })),
         at: new Date().toISOString()
@@ -892,6 +897,10 @@ class CamoufoxManager {
           reason: suffix ? `${reason || statusTitle}${suffix}` : reason,
           source: outcome.source || '',
           route: routeTag,
+          routeProfileId: this.activeRouteProfileId ?? null,
+          routeName: this.state.activeRouteName || '',
+          routeScheme: this.state.activeRouteScheme || '',
+          routeIp: this.state.activeRouteIp || '',
           credentialMode: this.activeCredentialMode,
           registeredEmail: usedEmail,
           registeredUsername: usedUsername,
@@ -1544,6 +1553,7 @@ class CamoufoxManager {
 
       const resolvedIndex = Number.isInteger(route?.priorityIndex) ? route.priorityIndex : startIndex;
       this.activeRouteIndex = resolvedIndex;
+      this.activeRouteProfileId = route?.profileId ?? null;
 
       let installedVersion = '';
       try {

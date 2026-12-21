@@ -20,9 +20,12 @@ const {
   pickRandomUsPersona,
   extractBaseOriginUrl,
   parseBulkAccountsText,
-  fetchPageViewSource
+  fetchPageViewSource,
+  resolveRegisteredRoute,
+  resolveRegisteredCredentials
 } = require('./automation.cjs');
 const {CamoufoxManager, buildCamoufoxProxy, prepareMacCamoucat, resolveConfigRoute} = require('./camoufox.cjs');
+const {runAutoLogin, refillLoginOnCurrentPage} = require('./login-automation.cjs');
 const {exportWorkspace, importWorkspace} = require('./backup.cjs');
 
 if (process.platform === 'darwin') {
@@ -463,6 +466,309 @@ async function openManualBrowser({ configId, browser, profileId }) {
   }
 }
 
+const activeLoginSessions = new Map();
+
+function getPublicLoginSessions() {
+  return [...activeLoginSessions.values()].map(s => ({
+    configId: s.configId,
+    siteName: s.siteName,
+    routeName: s.routeName,
+    email: s.creds.email,
+    credentialLabel: s.creds.label,
+    status: s.status,
+    message: s.message,
+    running: s.running,
+    updatedAt: s.updatedAt
+  }));
+}
+
+function getActiveLoginSession(configId = '') {
+  if (configId && activeLoginSessions.has(configId)) {
+    return activeLoginSessions.get(configId);
+  }
+  const all = [...activeLoginSessions.values()];
+  return all.length ? all[all.length - 1] : null;
+}
+
+async function executeLoginAction(session, runner) {
+  if (!session || !session.page) {
+    throw Error('No open Camoucat login browser found.');
+  }
+  // Abort any in-flight step so Refill immediately takes over cleanly
+  try {
+    session.controller?.abort();
+  } catch {
+    // ignore
+  }
+  const controller = new AbortController();
+  session.controller = controller;
+  session.running = true;
+  session.updatedAt = Date.now();
+  broadcast();
+
+  const emitLoginStatus = payload => {
+    if (window && !window.isDestroyed()) {
+      window.webContents.send('automation:login-status', payload);
+    }
+  };
+
+  try {
+    const aiSettings = await aiStore.getRuntime();
+    const result = await runner({
+      aiSettings,
+      signal: controller.signal,
+      onProgress: note => {
+        if (controller.signal.aborted || session.controller !== controller) return;
+        session.status = 'running';
+        session.message = `${session.siteName} (${session.routeName}): ${note}`;
+        session.updatedAt = Date.now();
+        broadcast();
+      }
+    });
+    if (controller.signal.aborted || session.controller !== controller) {
+      return { ok: false, status: 'aborted', message: 'Interrupted by newer action.' };
+    }
+    session.running = false;
+    session.status = result.status || (result.ok ? 'submitted' : 'not_found');
+    session.message = result.ok
+      ? `${session.siteName} (${session.routeName}): ${result.message}`
+      : `${session.siteName} (${session.routeName}): ${result.message}`;
+    session.updatedAt = Date.now();
+    broadcast();
+    emitLoginStatus({
+      configId: session.configId,
+      siteName: session.siteName,
+      phase: 'done',
+      ok: result.ok,
+      status: session.status,
+      routeName: session.routeName,
+      email: session.creds.email,
+      message: session.message
+    });
+    return result;
+  } catch (err) {
+    if (controller.signal.aborted || session.controller !== controller) {
+      return { ok: false, status: 'aborted', message: 'Interrupted.' };
+    }
+    session.running = false;
+    session.status = 'error';
+    session.message = `${session.siteName} (${session.routeName}) login error: ${err.message}`;
+    session.updatedAt = Date.now();
+    broadcast();
+    emitLoginStatus({
+      configId: session.configId,
+      siteName: session.siteName,
+      phase: 'done',
+      ok: false,
+      status: 'error',
+      message: session.message
+    });
+    return { ok: false, status: 'error', message: err.message };
+  }
+}
+
+async function loginWithCamoucat({ configId, profileId, credentialMode = 'auto' }) {
+  if (!configId) throw Error('Select an automation config first.');
+  const config = await automationStore.get(configId);
+  const creds = resolveRegisteredCredentials(config, credentialMode);
+  if (!creds.email && !creds.username) {
+    throw Error('No email or username saved for this config.');
+  }
+  if (!creds.password) {
+    throw Error(`No password saved for ${creds.label} account — add a password in Edit config first.`);
+  }
+
+  // If this config already has a live Camoucat login window open, refill on it instead of opening a duplicate!
+  const existing = activeLoginSessions.get(configId);
+  if (existing && existing.instance?.isConnected?.() !== false && existing.page) {
+    existing.creds = creds;
+    void executeLoginAction(existing, opts => refillLoginOnCurrentPage(existing.page, existing.creds, { ...opts, autoSubmit: true, allowDiscovery: true }));
+    return {
+      browser: 'camoucat',
+      baseUrl: existing.startUrl,
+      routeName: existing.routeName,
+      scheme: existing.scheme,
+      email: creds.email,
+      credentialMode: creds.mode,
+      credentialLabel: creds.label,
+      reused: true
+    };
+  }
+
+  const profiles = await store.list();
+  let chosenProfileId = profileId && profileId !== 'auto' ? String(profileId) : '';
+  if (!chosenProfileId) {
+    const regRoute = resolveRegisteredRoute(config, profiles);
+    if (regRoute?.profileId) {
+      chosenProfileId = regRoute.profileId;
+    } else if (config.connectionPriority?.[0]?.profileId) {
+      chosenProfileId = config.connectionPriority[0].profileId;
+    } else {
+      chosenProfileId = '__direct__';
+    }
+  }
+
+  const profile = chosenProfileId && chosenProfileId !== '__direct__'
+    ? await store.get(chosenProfileId)
+    : { id: '__direct__', name: 'Direct', scheme: 'direct' };
+
+  const baseUrl = extractBaseOriginUrl(config.targetUrl);
+  const startUrl = /\/(login|signin|sign-in)\b/i.test(config.targetUrl || '') && !/register/i.test(config.targetUrl || '')
+    ? config.targetUrl
+    : baseUrl;
+
+  const mod = await import('camoucat');
+  const launchFn = mod.Camoufox ?? mod.Camoucat;
+  if (typeof launchFn !== 'function') throw Error('Camoucat package is missing the Camoufox launcher.');
+  await prepareMacCamoucat(mod);
+
+  let proxy;
+  let cleanup = null;
+  if (profile.scheme === 'tor') {
+    const session = await startProfileTor({ id: 'login-' + config.id, torExit: profile.torExit ?? 'any' });
+    try {
+      await session.check();
+    } catch (err) {
+      await session.close().catch(() => {});
+      throw err;
+    }
+    proxy = { server: session.url };
+    cleanup = () => session.close();
+  } else if (profile.scheme !== 'direct') {
+    let tempGateway;
+    try {
+      tempGateway = await openProxy(profile);
+      await checkIp(tempGateway.url);
+    } finally {
+      await tempGateway?.close?.().catch(() => {});
+    }
+    proxy = buildCamoufoxProxy(profile);
+  }
+
+  const launchArgs = { headless: false };
+  if (proxy) launchArgs.proxy = proxy;
+  if (config.timezone) launchArgs.config = { timezone: config.timezone };
+  const bounds = getCamoucatWindowBounds();
+  launchArgs.window = [bounds.width, bounds.height];
+  launchArgs.screen = {
+    minWidth: Math.max(800, Math.floor(bounds.screenWidth * 0.9)),
+    maxWidth: bounds.screenWidth,
+    minHeight: Math.max(600, Math.floor(bounds.screenHeight * 0.9)),
+    maxHeight: bounds.screenHeight
+  };
+
+  let instance;
+  try {
+    instance = await launchFn(launchArgs);
+    const page = await instance.newPage();
+    const siteName = config.name || baseUrl;
+    const session = {
+      configId: config.id,
+      siteName,
+      startUrl,
+      routeName: profile.name,
+      scheme: profile.scheme,
+      creds,
+      instance,
+      page,
+      cleanup,
+      controller: null,
+      running: true,
+      status: 'starting',
+      message: `${siteName} (${profile.name}): Opening page for login…`,
+      updatedAt: Date.now()
+    };
+    activeLoginSessions.set(config.id, session);
+    broadcast();
+
+    const teardown = () => {
+      try { session.controller?.abort(); } catch {}
+      if (activeLoginSessions.get(config.id) === session) {
+        activeLoginSessions.delete(config.id);
+        broadcast();
+      }
+      cleanup?.().catch(() => {});
+    };
+
+    instance.once?.('disconnected', teardown);
+    page?.once?.('close', () => {
+      try { session.controller?.abort(); } catch {}
+      setTimeout(() => {
+        const contexts = instance.contexts?.() ?? [];
+        const hasPages = contexts.some(ctx => (ctx.pages?.() ?? []).length > 0);
+        if (!hasPages) {
+          instance.close?.().catch(() => {});
+          teardown();
+        }
+      }, 250);
+    });
+
+    // If initial login couldn't find the form and user manually navigates to a login page,
+    // auto-fill the login form automatically on page load!
+    let initialRunFinished = false;
+    page.on?.('load', () => {
+      if (!initialRunFinished || session.running) return;
+      if (['submitted', 'already_logged_in'].includes(session.status)) return;
+      if (activeLoginSessions.get(config.id) !== session) return;
+      void executeLoginAction(session, opts => refillLoginOnCurrentPage(session.page, session.creds, {
+        ...opts,
+        autoSubmit: true,
+        allowDiscovery: false
+      }));
+    });
+
+    // Run initial navigation + automated login asynchronously while keeping Camoucat open
+    void (async () => {
+      try {
+        if (typeof page.goto === 'function') {
+          await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+        }
+        if (activeLoginSessions.get(config.id) !== session) return;
+        await executeLoginAction(session, opts => runAutoLogin(page, session.creds, opts));
+      } finally {
+        initialRunFinished = true;
+      }
+    })();
+
+    return {
+      browser: 'camoucat',
+      baseUrl: startUrl,
+      routeName: profile.name,
+      scheme: profile.scheme,
+      email: creds.email,
+      credentialMode: creds.mode,
+      credentialLabel: creds.label
+    };
+  } catch (error) {
+    await instance?.close?.().catch(() => {});
+    await cleanup?.().catch(() => {});
+    throw error;
+  }
+}
+
+async function refillCamoucatLogin({ configId = '', autoSubmit = true } = {}) {
+  const session = getActiveLoginSession(configId);
+  if (!session || session.instance?.isConnected?.() === false || !session.page) {
+    throw Error('No open Camoucat login window found.');
+  }
+  return executeLoginAction(session, opts => refillLoginOnCurrentPage(session.page, session.creds, {
+    ...opts,
+    autoSubmit: autoSubmit !== false,
+    allowDiscovery: autoSubmit !== false
+  }));
+}
+
+async function closeCamoucatLogin({ configId = '' } = {}) {
+  const session = getActiveLoginSession(configId);
+  if (!session) return true;
+  try { session.controller?.abort(); } catch {}
+  activeLoginSessions.delete(session.configId);
+  broadcast();
+  await session.instance?.close?.().catch(() => {});
+  await session.cleanup?.().catch(() => {});
+  return true;
+}
+
 async function openProfile(id, {phoneSize = false, browser, install = false} = {}) {
   if (active.has(id)) throw Error('This profile is already open.');
   const profile = await store.get(id);
@@ -623,6 +929,7 @@ if (!app.requestSingleInstanceLock()) {
       })),
       automationConfigs: await automationStore.list(),
       camoufox: camoufox.getState(),
+      loginSessions: getPublicLoginSessions(),
       aiSettings: await aiStore.getPublic()
     }));
     register('profile:save', input => exclusive(input?.id ?? 'new', async () => {
@@ -897,6 +1204,9 @@ if (!app.requestSingleInstanceLock()) {
     register('automation:continue', () => camoufox.resume());
     register('automation:fill-bio-ai', async () => ({ ...pickRandomUsPersona(), source: 'us-personas-json' }));
     register('automation:open-manual', input => exclusive('manual-' + (input?.configId || 'launch'), () => openManualBrowser(input || {})));
+    register('automation:login', input => exclusive('login-' + (input?.configId || 'launch'), () => loginWithCamoucat(input || {})));
+    register('automation:login-refill', input => refillCamoucatLogin(input || {}));
+    register('automation:login-close', input => closeCamoucatLogin(input || {}));
     register('settings:ai-save', async input => {
       const saved = await aiStore.save(input);
       broadcast();
@@ -907,10 +1217,14 @@ if (!app.requestSingleInstanceLock()) {
       return testAiConnection(runtime);
     });
     register('workspace:export-backup', input => exclusive('workspace-backup', async () => {
+      const scope = input?.scope === 'configs' ? 'configs' : 'both';
       const stamp = new Date().toISOString().slice(0, 10);
+      const defaultName = scope === 'configs'
+        ? `profile-desk-configs-${stamp}.json`
+        : `profile-desk-backup-${stamp}.json`;
       const picked = await dialog.showSaveDialog(window, {
-        title: 'Export Profile Desk Workspace Backup',
-        defaultPath: path.join(app.getPath('desktop'), `profile-desk-backup-${stamp}.json`),
+        title: scope === 'configs' ? 'Export Automation Configs Backup' : 'Export Profile Desk Workspace Backup',
+        defaultPath: path.join(app.getPath('desktop'), defaultName),
         filters: [{ name: 'Profile Desk Backup (JSON)', extensions: ['json'] }]
       });
       if (picked.canceled || !picked.filePath) return { canceled: true };
@@ -919,22 +1233,28 @@ if (!app.requestSingleInstanceLock()) {
         automationStore,
         sshStore,
         aiStore,
+        scope,
         passphrase: typeof input?.passphrase === 'string' ? input.passphrase : ''
       });
       await fs.writeFile(picked.filePath, exported.text, { mode: 0o600 });
       return {
         canceled: false,
         filePath: picked.filePath,
+        scope: exported.scope,
         counts: exported.counts,
         encrypted: exported.encrypted
       };
     }));
     register('workspace:import-backup', input => exclusive('workspace-backup', async () => {
-      if (active.size || androidViewer || androidOpening || camoufox.isActive()) {
-        throw Error('Stop open browser, Android, and Camoufox sessions before importing a workspace backup.');
+      const scope = input?.scope === 'configs' ? 'configs' : 'both';
+      if (scope === 'both' && (active.size || androidViewer || androidOpening || camoufox.isActive())) {
+        throw Error('Stop open browser, Android, and Camoufox sessions before importing a full workspace backup.');
+      }
+      if (scope === 'configs' && camoufox.isActive()) {
+        throw Error('Stop the active Camoufox registration run before importing automation configs.');
       }
       const picked = await dialog.showOpenDialog(window, {
-        title: 'Import Profile Desk Workspace Backup',
+        title: scope === 'configs' ? 'Import Automation Configs Backup' : 'Import Profile Desk Workspace Backup',
         properties: ['openFile'],
         filters: [{ name: 'Profile Desk Backup (JSON)', extensions: ['json'] }]
       });
@@ -947,9 +1267,10 @@ if (!app.requestSingleInstanceLock()) {
         sshStore,
         aiStore,
         mode: input?.mode === 'merge' ? 'merge' : 'replace',
+        scope,
         passphrase: typeof input?.passphrase === 'string' ? input.passphrase : ''
       });
-      results.clear();
+      if (summary.scope === 'both') results.clear();
       broadcast();
       return { canceled: false, filePath, ...summary };
     }));

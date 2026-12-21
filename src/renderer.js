@@ -5,6 +5,7 @@ let workspace = {
   profiles: [],
   automationConfigs: [],
   camoufox: {status: 'idle', message: '', version: '', activeConfigId: null, activeSequenceNumber: null, activeConfigName: '', activeUrl: '', activeRouteName: '', activeRouteScheme: '', activeRouteIp: '', activeCredentialMode: 'primary', activeRouteIndex: 0, needsAttention: false, paused: false, phase: 'idle'},
+  loginSessions: [],
   aiSettings: {enabled: true, provider: 'builtin', baseUrl: '', model: 'gemini-2.5-flash', hasApiKey: false}
 };
 let view = 'profiles';
@@ -261,7 +262,10 @@ function render() {
   $('settings-backup-section').hidden = !settings;
   $('profiles-footnote').hidden = nonProfiles;
   $('automation-footnote').hidden = !automation;
-  if (!automation) $('automation-camoufox-banner').hidden = true;
+  if (!automation) {
+    $('automation-camoufox-banner').hidden = true;
+    $('automation-login-banner').hidden = true;
+  }
 
   if (settings) {
     renderSettings(false);
@@ -2546,6 +2550,11 @@ function buildExpandedAutomationCard(entry) {
   }, 'Config status');
   statusSelect.dataset.autoField = 'status';
   titleRow.append(titleEl, statusSelect, pill);
+  const activeLoginSession = (workspace.loginSessions ?? []).find(s => s.configId === config.id) ?? null;
+  if (activeLoginSession) {
+    titleRow.append(element('span', 'automation-active-pill', `LOGIN OPEN · ${activeLoginSession.routeName || 'Camoucat'}`));
+  }
+
   if (activeTask) {
     const prefix = workspace.camoufox?.paused ? 'PAUSED' : workspace.camoufox?.status === 'starting' ? 'STARTING' : 'RUNNING';
     const routeLabel = workspace.camoufox?.activeRouteName ? ' · ' + workspace.camoufox.activeRouteName : '';
@@ -3022,6 +3031,49 @@ function buildExpandedAutomationCard(entry) {
   return card;
 }
 
+function resolveRegisteredRouteForUI(config) {
+  const lr = config?.lastResult;
+  if (!lr || typeof lr !== 'object') return null;
+  const profiles = workspace.profiles ?? [];
+  const rawRoute = String(lr.route || '').trim();
+  const match = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(rawRoute);
+  const parsedName = (match ? match[1] : rawRoute).trim();
+  const detailParts = match ? match[2].split('·').map(p => p.trim()).filter(Boolean) : [];
+  const parsedScheme = (detailParts[0] || '').toLowerCase();
+
+  const rawName = String(lr.routeName || parsedName || '').trim();
+  const rawScheme = String(lr.routeScheme || (['direct', 'tor', 'socks5', 'http', 'https'].includes(parsedScheme) ? parsedScheme : (/\bdirect\b/i.test(rawRoute) ? 'direct' : ''))).trim().toLowerCase();
+  const rawIp = String(lr.routeIp || detailParts[1] || '').trim();
+  const rawProfileId = typeof lr.routeProfileId === 'string' ? lr.routeProfileId.trim() : '';
+  if (!rawProfileId && !rawName && !rawScheme) return null;
+
+  if (rawProfileId) {
+    const byId = profiles.find(p => p.id === rawProfileId);
+    if (byId) return { profileId: byId.id, name: byId.name, scheme: byId.scheme || rawScheme, ip: rawIp, rawRoute: rawRoute || byId.name };
+  }
+  if (rawName) {
+    const low = rawName.toLowerCase();
+    const byName = profiles.find(p => String(p.name || '').trim().toLowerCase() === low);
+    if (byName) return { profileId: byName.id, name: byName.name, scheme: byName.scheme || rawScheme, ip: rawIp, rawRoute: rawRoute || byName.name };
+  }
+  if (rawScheme === 'direct' || /^direct$/i.test(rawName)) {
+    const directP = profiles.find(p => p.scheme === 'direct');
+    return { profileId: directP ? directP.id : '__direct__', name: directP ? directP.name : (rawName || 'Direct'), scheme: 'direct', ip: rawIp, rawRoute: rawRoute || 'Direct' };
+  }
+  if (rawName) {
+    const low = rawName.toLowerCase();
+    if (low.includes('gateway')) {
+      const gw = profiles.find(p => p.scheme !== 'direct' && String(p.name || '').toLowerCase().includes('gateway'));
+      if (gw) return { profileId: gw.id, name: gw.name, scheme: gw.scheme, ip: rawIp, rawRoute: rawRoute || gw.name };
+    }
+    if (low.includes('vps')) {
+      const vps = profiles.find(p => p.scheme !== 'direct' && String(p.name || '').toLowerCase().includes('vps'));
+      if (vps) return { profileId: vps.id, name: vps.name, scheme: vps.scheme, ip: rawIp, rawRoute: rawRoute || vps.name };
+    }
+  }
+  return { profileId: rawProfileId || (rawScheme === 'direct' ? '__direct__' : ''), name: rawName || (rawScheme ? rawScheme.toUpperCase() : 'Direct'), scheme: rawScheme, ip: rawIp, rawRoute: rawRoute || rawName };
+}
+
 function buildCollapsedAutomationCard(config) {
   const activeTask = (workspace.camoufox?.status === 'running' || workspace.camoufox?.status === 'starting') && workspace.camoufox?.activeConfigId === config.id;
   const card = element('article', 'automation-item' + (activeTask ? ' is-active-task' : ''));
@@ -3067,6 +3119,7 @@ function buildCollapsedAutomationCard(config) {
     ? (config.lastResult?.credentialMode
       || (/secondary credentials/i.test(config.lastResult?.reason || '') ? 'secondary' : (config.lastResult ? 'primary' : '')))
     : '';
+
   if (usedCredMode) {
     const isFallback = usedCredMode !== 'primary';
     const fbIdx = usedCredMode === 'secondary'
@@ -3088,6 +3141,27 @@ function buildCollapsedAutomationCard(config) {
       document.createTextNode(usedEmail ? `${modeTitle} · ${usedEmail}` : `${modeTitle} email`)
     );
     titleRow.append(credPill);
+  }
+
+  const regRouteInfo = ['waiting_for_verification', 'to_be_approved', 'finished'].includes(config.status)
+    ? resolveRegisteredRouteForUI(config)
+    : null;
+  if (regRouteInfo && regRouteInfo.name) {
+    const routeClass = regRouteInfo.scheme === 'direct'
+      ? 'is-direct'
+      : regRouteInfo.scheme === 'tor'
+        ? 'is-tor'
+        : 'is-proxy';
+    const routeIcon = regRouteInfo.scheme === 'direct' ? 'world' : regRouteInfo.scheme === 'tor' ? 'shield-lock' : 'server';
+    const routePill = element('span', 'automation-route-used-pill ' + routeClass);
+    routePill.title = `Registered via ${regRouteInfo.rawRoute || regRouteInfo.name}`;
+    routePill.append(icon(routeIcon), document.createTextNode(regRouteInfo.name));
+    titleRow.append(routePill);
+  }
+
+  const activeLoginSession = (workspace.loginSessions ?? []).find(s => s.configId === config.id) ?? null;
+  if (activeLoginSession) {
+    titleRow.append(element('span', 'automation-active-pill', `LOGIN OPEN · ${activeLoginSession.routeName || 'Camoucat'}`));
   }
 
   if (activeTask) {
@@ -3373,8 +3447,29 @@ function buildCollapsedAutomationCard(config) {
   const actions = element('div', 'automation-item-actions');
   const startManualBtn = element('button', 'btn btn-sm btn-primary');
   startManualBtn.type = 'button';
-  startManualBtn.append(icon('player-play'), document.createTextNode('Start'));
-  startManualBtn.addEventListener('click', () => openManualLaunchDialog(config));
+  startManualBtn.append(icon('player-play'), document.createTextNode('Open'));
+  startManualBtn.addEventListener('click', () => openManualLaunchDialog(config, 'open'));
+
+  const loginBtn = element('button', 'btn btn-sm' + (activeLoginSession ? ' btn-outline-primary' : ''));
+  loginBtn.type = 'button';
+  if (activeLoginSession) {
+    loginBtn.title = 'Refill email & password on the currently open Camoucat login page and submit';
+    loginBtn.append(icon('sparkles'), document.createTextNode('Refill Login'));
+    loginBtn.addEventListener('click', async () => {
+      loginBtn.disabled = true;
+      try {
+        await api.automationLoginRefill({ configId: config.id, autoSubmit: true });
+      } catch (error) {
+        notify(error.message, true);
+      } finally {
+        loginBtn.disabled = false;
+      }
+    });
+  } else {
+    loginBtn.title = 'Auto-login with Camoucat using registered email, password, and server';
+    loginBtn.append(icon('login'), document.createTextNode('Login'));
+    loginBtn.addEventListener('click', () => openManualLaunchDialog(config, 'login'));
+  }
 
   const editBtn = element('button', 'btn btn-sm');
   editBtn.type = 'button';
@@ -3386,6 +3481,7 @@ function buildCollapsedAutomationCard(config) {
 
   actions.append(
     startManualBtn,
+    loginBtn,
     editBtn,
     action('Duplicate config', 'copy', () => addAutomationDraft(config), false),
     action('Remove config', 'trash', () => askRemoveAutomationConfig(config), false)
@@ -3438,6 +3534,18 @@ function renderCamoufoxControls() {
   $('automation-camoufox-submit').hidden = !activeTask;
   $('automation-camoufox-eval').hidden = !activeTask;
   $('automation-camoufox-stop').hidden = !(running || busy);
+
+  const loginSessions = workspace.loginSessions ?? [];
+  const activeLogin = loginSessions.length ? loginSessions[loginSessions.length - 1] : null;
+  const loginBanner = $('automation-login-banner');
+  const showLoginBanner = view === 'automation' && Boolean(activeLogin);
+  loginBanner.hidden = !showLoginBanner;
+  if (activeLogin) {
+    loginBanner.dataset.configId = activeLogin.configId;
+    loginBanner.classList.toggle('failed', activeLogin.status === 'error' || activeLogin.status === 'blocked');
+    loginBanner.classList.toggle('paused', activeLogin.status === 'not_found' || activeLogin.status === 'paused_captcha' || activeLogin.status === 'filled_only');
+    $('automation-login-message').textContent = activeLogin.message || `${activeLogin.siteName} (${activeLogin.routeName}) — Camoucat login open`;
+  }
 }
 
 const AUTOMATION_COUNTER_STATUSES = [
@@ -3545,7 +3653,7 @@ function renderAutomation(force = false) {
     const seqText = item.sequenceNumber ? `#${item.sequenceNumber} ${item.sequenceNumber}` : '';
     const statusLabel = AUTOMATION_STATUS_LABELS[item.status] ?? '';
     const fallbackText = (item.fallbackEmails ?? []).map(fb => [fb.email, fb.username].filter(Boolean).join(' ')).join(' ');
-    return [item.name, item.primaryEmail, item.secondaryEmail, fallbackText, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, priorityNames, seqText, statusLabel]
+    return [item.name, item.primaryEmail, item.secondaryEmail, fallbackText, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, item.lastResult?.route, item.lastResult?.routeName, priorityNames, seqText, statusLabel]
       .some(value => value?.toLowerCase().includes(query));
   };
 
@@ -3580,8 +3688,9 @@ for (const id of ['add-automation-config', 'automation-toolbar-add', 'automation
   $(id).addEventListener('click', () => addAutomationDraft());
 }
 
-// --- Manual Browser Launch Popup (per automation config card) ---
+// --- Manual Browser Launch & Camoucat Auto-Login Popup (per automation config card) ---
 let manualLaunchConfig = null;
+let manualLaunchMode = 'open';
 
 function deriveBaseOriginUrl(rawUrl) {
   try {
@@ -3592,22 +3701,61 @@ function deriveBaseOriginUrl(rawUrl) {
   }
 }
 
-function updateManualLaunchNote() {
-  const browser = $('manual-launch-browser').value;
-  const note = $('manual-launch-note');
-  if (browser === 'tor') {
-    note.textContent = 'Opens the base website in Tor Browser routed through Tor (uses selected Tor profile exit region if applicable). Zero automation.';
-  } else if (browser === 'camoucat') {
-    note.textContent = 'Opens only the base website in a clean Camoucat / Camoufox window with your chosen proxy/Direct connection and zero automation.';
-  } else {
-    note.textContent = 'Opens only the base website in an isolated manual browser profile using your chosen proxy/Direct connection and zero automation.';
-  }
+function getRegisteredCredMode(config) {
+  return config?.lastResult?.credentialMode
+    || (/secondary credentials/i.test(config?.lastResult?.reason || '') ? 'secondary' : (config?.lastResult ? 'primary' : ''));
 }
 
-function openManualLaunchDialog(config) {
+function updateManualLaunchUI() {
+  const isLogin = manualLaunchMode === 'login';
+  $('manual-launch-mode-open').classList.toggle('is-active', !isLogin);
+  $('manual-launch-mode-login').classList.toggle('is-active', isLogin);
+
+  const browserSel = $('manual-launch-browser');
+  for (const opt of browserSel.options) {
+    if (opt.value === 'camoucat') {
+      opt.textContent = isLogin
+        ? 'Camoucat / Camoufox (Auto Login — required)'
+        : 'Camoucat / Camoufox (Manual · no automation)';
+      opt.disabled = false;
+    } else {
+      opt.disabled = isLogin;
+    }
+  }
+  if (isLogin) {
+    browserSel.value = 'camoucat';
+  }
+  browserSel.disabled = isLogin;
+
+  $('manual-launch-account-wrap').hidden = !isLogin;
+  const titleName = manualLaunchConfig ? deriveDisplayTitle(manualLaunchConfig) : 'site';
+  $('manual-launch-title').textContent = isLogin ? `Login to ${titleName}` : `Open ${titleName}`;
+
+  const note = $('manual-launch-note');
+  if (isLogin) {
+    note.textContent = 'Opens Camoucat on the exact registered server, finds the Login form, fills the registered email & password, and signs in automatically (browser stays open).';
+  } else {
+    const browser = browserSel.value;
+    if (browser === 'tor') {
+      note.textContent = 'Opens the base website in Tor Browser routed through Tor (uses selected Tor profile exit region if applicable). Zero automation.';
+    } else if (browser === 'camoucat') {
+      note.textContent = 'Opens only the base website in a clean Camoucat / Camoufox window with your chosen proxy/Direct connection and zero automation.';
+    } else {
+      note.textContent = 'Opens only the base website in an isolated manual browser profile using your chosen proxy/Direct connection and zero automation.';
+    }
+  }
+
+  const submitBtn = $('manual-launch-submit');
+  submitBtn.replaceChildren(
+    icon(isLogin ? 'login' : 'player-play'),
+    document.createTextNode(isLogin ? ' Login with Camoucat' : ' Open browser')
+  );
+}
+
+function openManualLaunchDialog(config, initialMode = 'open') {
   manualLaunchConfig = config;
+  manualLaunchMode = initialMode === 'login' ? 'login' : 'open';
   const baseUrl = deriveBaseOriginUrl(config.targetUrl);
-  $('manual-launch-title').textContent = `Open ${deriveDisplayTitle(config)}`;
   $('manual-launch-url').textContent = baseUrl;
   $('manual-launch-error').hidden = true;
 
@@ -3616,36 +3764,92 @@ function openManualLaunchDialog(config) {
 
   const profileSel = $('manual-launch-profile');
   const profiles = workspace.profiles ?? [];
+  const regRoute = resolveRegisteredRouteForUI(config);
+  const regProfileId = regRoute?.profileId || '';
+
   const opts = [];
   const schemeTag = p => p.scheme === 'direct' ? 'Direct' : p.scheme === 'tor' ? 'Tor' : String(p.scheme || '').toUpperCase();
   for (const p of profiles) {
     const opt = document.createElement('option');
     opt.value = p.id;
-    opt.textContent = `${p.name} (${schemeTag(p)})`;
+    const star = regProfileId && p.id === regProfileId ? ' ★ Registered server' : '';
+    opt.textContent = `${p.name} (${schemeTag(p)})${star}`;
     opts.push(opt);
   }
   const hasDirect = profiles.some(p => p.scheme === 'direct');
   if (!hasDirect) {
     const directOpt = document.createElement('option');
     directOpt.value = '__direct__';
-    directOpt.textContent = 'Direct (no proxy)';
+    directOpt.textContent = regProfileId === '__direct__' ? 'Direct (no proxy) ★ Registered server' : 'Direct (no proxy)';
     opts.push(directOpt);
   }
   profileSel.replaceChildren(...opts);
 
-  // Default to the config's #1 configured connection priority profile if present
+  const routeHint = $('manual-launch-route-hint');
+  if (regRoute?.name) {
+    routeHint.textContent = `Registered via ${regRoute.name}`;
+  } else {
+    routeHint.textContent = '';
+  }
+
+  // Prefer exact registered server first, then config #1 connection priority
   const firstPriorityId = config.connectionPriority?.[0]?.profileId;
-  if (firstPriorityId && profiles.some(p => p.id === firstPriorityId)) {
+  if (regProfileId && opts.some(o => o.value === regProfileId)) {
+    profileSel.value = regProfileId;
+  } else if (firstPriorityId && profiles.some(p => p.id === firstPriorityId)) {
     profileSel.value = firstPriorityId;
   } else if (opts.length) {
     profileSel.value = opts[0].value;
   }
 
-  updateManualLaunchNote();
+  // Populate Login account selector (defaulting to the exact registered email/account)
+  const accountSel = $('manual-launch-account');
+  const usedCredMode = getRegisteredCredMode(config);
+  const accountOpts = [];
+  const primaryOpt = document.createElement('option');
+  primaryOpt.value = 'primary';
+  primaryOpt.textContent = `Primary · ${config.primaryEmail || config.username}${usedCredMode === 'primary' ? ' ★ Registered' : ''}${config.hasPassword ? '' : ' (no password)'}`;
+  accountOpts.push(primaryOpt);
+
+  const fbList = Array.isArray(config.fallbackEmails) ? config.fallbackEmails : [];
+  if (fbList.length > 0) {
+    fbList.forEach((fb, idx) => {
+      if (!fb?.email && !fb?.username && !fb?.hasPassword) return;
+      const modeVal = idx === 0 ? 'secondary' : `fallback:${idx}`;
+      const label = idx === 0 ? 'Secondary' : `Email #${idx + 2}`;
+      const opt = document.createElement('option');
+      opt.value = modeVal;
+      opt.textContent = `${label} · ${fb.email || fb.username}${usedCredMode === modeVal ? ' ★ Registered' : ''}${fb.hasPassword || config.hasPassword ? '' : ' (no password)'}`;
+      accountOpts.push(opt);
+    });
+  } else if (config.secondaryEmail || config.secondaryUsername || config.hasSecondaryPassword) {
+    const secOpt = document.createElement('option');
+    secOpt.value = 'secondary';
+    secOpt.textContent = `Secondary · ${config.secondaryEmail || config.secondaryUsername}${usedCredMode === 'secondary' ? ' ★ Registered' : ''}`;
+    accountOpts.push(secOpt);
+  }
+  accountSel.replaceChildren(...accountOpts);
+  if (usedCredMode && accountOpts.some(o => o.value === usedCredMode)) {
+    accountSel.value = usedCredMode;
+  } else {
+    accountSel.value = 'primary';
+  }
+
+  updateManualLaunchUI();
   $('manual-launch-dialog').showModal();
 }
 
-$('manual-launch-browser').addEventListener('change', updateManualLaunchNote);
+$('manual-launch-mode-open').addEventListener('click', () => {
+  manualLaunchMode = 'open';
+  $('manual-launch-error').hidden = true;
+  updateManualLaunchUI();
+});
+$('manual-launch-mode-login').addEventListener('click', () => {
+  manualLaunchMode = 'login';
+  $('manual-launch-error').hidden = true;
+  updateManualLaunchUI();
+});
+$('manual-launch-browser').addEventListener('change', updateManualLaunchUI);
 for (const id of ['manual-launch-dismiss', 'manual-launch-cancel']) {
   $(id).addEventListener('click', () => $('manual-launch-dialog').close());
 }
@@ -3654,23 +3858,79 @@ $('manual-launch-form').addEventListener('submit', async event => {
   if (!manualLaunchConfig) return;
   const submitBtn = $('manual-launch-submit');
   const errEl = $('manual-launch-error');
+  const isLogin = manualLaunchMode === 'login';
   submitBtn.disabled = true;
-  submitBtn.replaceChildren(icon('player-play'), document.createTextNode(' Opening…'));
+  submitBtn.replaceChildren(
+    icon(isLogin ? 'login' : 'player-play'),
+    document.createTextNode(isLogin ? ' Launching login…' : ' Opening…')
+  );
   errEl.hidden = true;
   try {
-    const res = await api.automationOpenManual({
-      configId: manualLaunchConfig.id,
-      browser: $('manual-launch-browser').value,
-      profileId: $('manual-launch-profile').value
-    });
-    $('manual-launch-dialog').close();
-    notify(`Opened ${res.baseUrl} in ${res.browser} via ${res.routeName}`);
+    if (isLogin) {
+      const res = await api.automationLogin({
+        configId: manualLaunchConfig.id,
+        profileId: $('manual-launch-profile').value,
+        credentialMode: $('manual-launch-account').value || 'auto'
+      });
+      $('manual-launch-dialog').close();
+      notify(`Camoucat login started via ${res.routeName} (${res.credentialLabel}: ${res.email})`);
+    } else {
+      const res = await api.automationOpenManual({
+        configId: manualLaunchConfig.id,
+        browser: $('manual-launch-browser').value,
+        profileId: $('manual-launch-profile').value
+      });
+      $('manual-launch-dialog').close();
+      notify(`Opened ${res.baseUrl} in ${res.browser} via ${res.routeName}`);
+    }
   } catch (error) {
     errEl.textContent = error.message;
     errEl.hidden = false;
   } finally {
     submitBtn.disabled = false;
-    submitBtn.replaceChildren(icon('player-play'), document.createTextNode(' Open browser'));
+    updateManualLaunchUI();
+  }
+});
+api.onAutomationLoginStatus?.(payload => {
+  if (!payload?.message) return;
+  if (payload.phase === 'done') {
+    notify(payload.message, !payload.ok);
+  }
+});
+$('automation-login-refill').addEventListener('click', async () => {
+  const btn = $('automation-login-refill');
+  const configId = $('automation-login-banner').dataset.configId || '';
+  btn.disabled = true;
+  try {
+    await api.automationLoginRefill({ configId, autoSubmit: true });
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('automation-login-fill-only').addEventListener('click', async () => {
+  const btn = $('automation-login-fill-only');
+  const configId = $('automation-login-banner').dataset.configId || '';
+  btn.disabled = true;
+  try {
+    await api.automationLoginRefill({ configId, autoSubmit: false });
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('automation-login-close').addEventListener('click', async () => {
+  const btn = $('automation-login-close');
+  const configId = $('automation-login-banner').dataset.configId || '';
+  btn.disabled = true;
+  try {
+    await api.automationLoginClose({ configId });
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -4161,6 +4421,15 @@ $('settings-backup-pass-toggle').addEventListener('click', () => {
   $('settings-backup-pass-toggle').title = show ? 'Hide passphrase' : 'Show passphrase';
 });
 
+function updateBackupScopeLabels() {
+  const scope = $('settings-backup-scope')?.value || 'configs';
+  const configsOnly = scope === 'configs';
+  $('settings-backup-import')?.replaceChildren(icon('upload'), document.createTextNode(configsOnly ? ' Import configs' : ' Import workspace'));
+  $('settings-backup-export')?.replaceChildren(icon('download'), document.createTextNode(configsOnly ? ' Export configs' : ' Export workspace'));
+}
+$('settings-backup-scope').addEventListener('change', updateBackupScopeLabels);
+updateBackupScopeLabels();
+
 $('settings-backup-export').addEventListener('click', async () => {
   const btn = $('settings-backup-export');
   const feedback = $('settings-backup-feedback');
@@ -4168,15 +4437,18 @@ $('settings-backup-export').addEventListener('click', async () => {
   feedback.hidden = true;
   try {
     const passphrase = $('settings-backup-passphrase').value;
-    const res = await api.workspaceExportBackup({ passphrase });
+    const scope = $('settings-backup-scope').value;
+    const res = await api.workspaceExportBackup({ passphrase, scope });
     if (res?.canceled) return;
     const c = res.counts ?? {};
     const encLabel = res.encrypted ? 'encrypted (AES-256-GCM)' : 'portable JSON';
-    const msg = `Exported ${c.profiles ?? 0} profiles, ${c.automationConfigs ?? 0} automation configs, ${c.sshConfigs ?? 0} SSH configs & ${c.sshPresets ?? 0} presets (${encLabel}) → ${res.filePath}`;
+    const msg = res.scope === 'configs'
+      ? `Exported ${c.automationConfigs ?? 0} automation configs only (${encLabel}) → ${res.filePath}`
+      : `Exported ${c.profiles ?? 0} profiles, ${c.automationConfigs ?? 0} automation configs, ${c.sshConfigs ?? 0} SSH configs & ${c.sshPresets ?? 0} presets (${encLabel}) → ${res.filePath}`;
     feedback.className = 'ssh-config-feedback ok';
     feedback.textContent = msg;
     feedback.hidden = false;
-    notify('Workspace backup exported');
+    notify(res.scope === 'configs' ? 'Automation configs exported' : 'Workspace backup exported');
   } catch (error) {
     feedback.className = 'ssh-config-feedback err';
     feedback.textContent = error.message;
@@ -4195,17 +4467,20 @@ $('settings-backup-import').addEventListener('click', async () => {
   try {
     const passphrase = $('settings-backup-passphrase').value;
     const mode = $('settings-backup-mode').value;
-    const res = await api.workspaceImportBackup({ passphrase, mode });
+    const scope = $('settings-backup-scope').value;
+    const res = await api.workspaceImportBackup({ passphrase, mode, scope });
     if (res?.canceled) return;
     automationDrafts = [];
     automationEdits.clear();
     await refresh();
     renderSettings(true);
-    const msg = `Imported (${res.mode}) ${res.profiles ?? 0} profiles, ${res.automationConfigs ?? 0} automation configs, ${res.sshConfigs ?? 0} SSH configs & ${res.sshPresets ?? 0} presets${res.aiRestored ? ' + AI settings' : ''}.`;
+    const msg = res.scope === 'configs'
+      ? `Imported (${res.mode}) ${res.automationConfigs ?? 0} automation configs only (local profiles kept untouched).`
+      : `Imported (${res.mode}) ${res.profiles ?? 0} profiles, ${res.automationConfigs ?? 0} automation configs, ${res.sshConfigs ?? 0} SSH configs & ${res.sshPresets ?? 0} presets${res.aiRestored ? ' + AI settings' : ''}.`;
     feedback.className = 'ssh-config-feedback ok';
     feedback.textContent = msg;
     feedback.hidden = false;
-    notify('Workspace backup imported');
+    notify(res.scope === 'configs' ? 'Automation configs imported (profiles kept)' : 'Workspace backup imported');
   } catch (error) {
     feedback.className = 'ssh-config-feedback err';
     feedback.textContent = error.message;

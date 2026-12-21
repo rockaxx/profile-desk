@@ -1,12 +1,51 @@
 const crypto = require('node:crypto');
 const { randomUUID } = crypto;
 const { validateProfile } = require('./core.cjs');
-const { validateAutomationConfig, validateStatus, parseRegistrationHtml, normalizeStoredFallbackEmails } = require('./automation.cjs');
+const { validateAutomationConfig, validateStatus, parseRegistrationHtml, normalizeStoredFallbackEmails, resolveRegisteredRoute } = require('./automation.cjs');
 const { validateAiSettings } = require('./ai-filler.cjs');
 
 const BACKUP_FORMAT = 'profile-desk-workspace-backup';
 const BACKUP_VERSION = 1;
+const BACKUP_SCOPES = ['configs', 'both'];
 const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+
+function remapPriorityForLiveProfiles(priorityList, liveProfiles) {
+  if (!Array.isArray(priorityList) || !priorityList.length) return [];
+  const profiles = Array.isArray(liveProfiles) ? liveProfiles : [];
+  if (!profiles.length) return priorityList;
+  const byId = new Map(profiles.map(p => [p.id, p]));
+  const seen = new Set();
+  const remapped = [];
+
+  for (const item of priorityList) {
+    if (!item || typeof item !== 'object') continue;
+    const rawId = typeof item.profileId === 'string' ? item.profileId.trim() : '';
+    const rawName = typeof item.profileName === 'string' ? item.profileName.trim() : '';
+    let matched = rawId ? byId.get(rawId) : null;
+    if (!matched && rawName) {
+      const low = rawName.toLowerCase();
+      matched = profiles.find(p => String(p.name || '').trim().toLowerCase() === low) || null;
+      if (!matched && low.includes('gateway')) {
+        matched = profiles.find(p => p.scheme !== 'direct' && String(p.name || '').toLowerCase().includes('gateway')) || null;
+      }
+      if (!matched && low.includes('vps')) {
+        matched = profiles.find(p => p.scheme !== 'direct' && String(p.name || '').toLowerCase().includes('vps')) || null;
+      }
+      if (!matched && (low.includes('direct') || low === 'pay gorn')) {
+        matched = profiles.find(p => p.scheme === 'direct') || null;
+      }
+      if (!matched && low.includes('tor')) {
+        matched = profiles.find(p => p.scheme === 'tor') || null;
+      }
+    }
+    const finalId = matched ? matched.id : rawId;
+    const finalName = matched ? matched.name : (rawName || rawId);
+    if (!finalId || seen.has(finalId)) continue;
+    seen.add(finalId);
+    remapped.push({ profileId: finalId, profileName: finalName });
+  }
+  return remapped;
+}
 
 function encryptPayload(plainJson, passphrase) {
   const salt = crypto.randomBytes(16);
@@ -44,26 +83,34 @@ function decryptPayload(envelope, passphrase) {
   }
 }
 
-async function exportWorkspace({ store, automationStore, sshStore, aiStore, passphrase = '' }) {
+async function exportWorkspace({ store, automationStore, sshStore, aiStore, passphrase = '', scope = 'both' }) {
+  const normalizedScope = scope === 'configs' ? 'configs' : 'both';
+  if (!BACKUP_SCOPES.includes(normalizedScope)) {
+    throw Error('Choose either configs-only or full workspace backup scope.');
+  }
+  const includeProfiles = normalizedScope === 'both';
+
   const decryptOpt = async (adapter, b64) => {
     if (!b64) return '';
     return adapter.decrypt(Buffer.from(b64, 'base64'));
   };
 
-  // 1. Profiles (preserve exact IDs so connectionPriority references stay intact on the new PC)
-  await store.writes;
-  const rawProfiles = await store.read();
+  // 1. Profiles (included only when scope === 'both')
   const profiles = [];
-  for (const row of rawProfiles) {
-    const { secret, rotationSecret, ...rest } = row;
-    profiles.push({
-      ...rest,
-      password: await decryptOpt(store.crypto, secret),
-      changeIpUrl: await decryptOpt(store.crypto, rotationSecret)
-    });
+  if (includeProfiles) {
+    await store.writes;
+    const rawProfiles = await store.read();
+    for (const row of rawProfiles) {
+      const { secret, rotationSecret, ...rest } = row;
+      profiles.push({
+        ...rest,
+        password: await decryptOpt(store.crypto, secret),
+        changeIpUrl: await decryptOpt(store.crypto, rotationSecret)
+      });
+    }
   }
 
-  // 2. Automation configs (preserve exact IDs, order, status, lastResult, priority, passwords, HTML)
+  // 2. Automation configs (always included — preserve exact IDs, order, status, lastResult, priority, passwords, HTML)
   await automationStore.writes;
   const rawConfigs = await automationStore.read();
   const automationConfigs = [];
@@ -86,22 +133,25 @@ async function exportWorkspace({ store, automationStore, sshStore, aiStore, pass
     });
   }
 
-  // 3. SSH configs & presets
-  await sshStore.writes;
-  const rawSsh = await sshStore.read();
+  // 3. SSH configs & presets (included only when scope === 'both')
   const sshConfigs = {};
-  for (const [profileId, cfg] of Object.entries(rawSsh.configs ?? {})) {
-    if (!cfg || typeof cfg !== 'object') continue;
-    const { secret, ...rest } = cfg;
-    sshConfigs[profileId] = {
-      ...rest,
-      password: await decryptOpt(sshStore.crypto, secret)
-    };
+  let sshPresets = [];
+  if (includeProfiles) {
+    await sshStore.writes;
+    const rawSsh = await sshStore.read();
+    for (const [profileId, cfg] of Object.entries(rawSsh.configs ?? {})) {
+      if (!cfg || typeof cfg !== 'object') continue;
+      const { secret, ...rest } = cfg;
+      sshConfigs[profileId] = {
+        ...rest,
+        password: await decryptOpt(sshStore.crypto, secret)
+      };
+    }
+    sshPresets = (rawSsh.presets ?? []).map(p => ({ ...p }));
   }
-  const sshPresets = (rawSsh.presets ?? []).map(p => ({ ...p }));
 
-  // 4. AI settings
-  const aiSettings = await aiStore.getRuntime();
+  // 4. AI settings (included only when scope === 'both')
+  const aiSettings = includeProfiles ? await aiStore.getRuntime() : null;
 
   const data = {
     profiles,
@@ -125,6 +175,7 @@ async function exportWorkspace({ store, automationStore, sshStore, aiStore, pass
     ? {
         format: BACKUP_FORMAT,
         version: BACKUP_VERSION,
+        scope: normalizedScope,
         encrypted: true,
         exportedAt,
         counts,
@@ -133,6 +184,7 @@ async function exportWorkspace({ store, automationStore, sshStore, aiStore, pass
     : {
         format: BACKUP_FORMAT,
         version: BACKUP_VERSION,
+        scope: normalizedScope,
         encrypted: false,
         exportedAt,
         counts,
@@ -142,12 +194,13 @@ async function exportWorkspace({ store, automationStore, sshStore, aiStore, pass
   return {
     text: JSON.stringify(envelope, null, 2),
     counts,
+    scope: normalizedScope,
     encrypted: Boolean(cleanPass),
     exportedAt
   };
 }
 
-async function importWorkspace(rawText, { store, automationStore, sshStore, aiStore, mode = 'replace', passphrase = '' }) {
+async function importWorkspace(rawText, { store, automationStore, sshStore, aiStore, mode = 'replace', scope = 'both', passphrase = '' }) {
   if (typeof rawText !== 'string' || !rawText.trim()) {
     throw Error('Backup file is empty.');
   }
@@ -166,6 +219,9 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
   if (!['replace', 'merge'].includes(mode)) {
     throw Error('Choose either replace or merge import mode.');
   }
+  if (!BACKUP_SCOPES.includes(scope)) {
+    throw Error('Choose either configs-only or full workspace import scope.');
+  }
 
   const data = envelope.encrypted
     ? decryptPayload(envelope, typeof passphrase === 'string' ? passphrase.trim() : '')
@@ -174,6 +230,9 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
   if (!data || typeof data !== 'object') {
     throw Error('Backup data payload is missing.');
   }
+
+  const effectiveScope = (scope === 'configs' || envelope.scope === 'configs') ? 'configs' : 'both';
+  const importProfiles = effectiveScope === 'both';
 
   const incomingProfiles = Array.isArray(data.profiles) ? data.profiles : [];
   const incomingConfigs = Array.isArray(data.automationConfigs) ? data.automationConfigs : [];
@@ -188,47 +247,68 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
     return (await adapter.encrypt(String(text))).toString('base64');
   };
 
-  // 1. Restore Profiles (preserving exact IDs so Automation connectionPriority links stay intact!)
-  const importedProfilesCount = await store.change(async rows => {
-    const nextRows = mode === 'replace' ? [] : [...rows];
-    const indexById = new Map(nextRows.map((r, i) => [r.id, i]));
-    let count = 0;
+  // 1. Restore Profiles ONLY when scope === 'both' (never touch existing profiles in 'configs' mode!)
+  let importedProfilesCount = 0;
+  if (importProfiles) {
+    importedProfilesCount = await store.change(async rows => {
+      const nextRows = mode === 'replace' ? [] : [...rows];
+      const indexById = new Map(nextRows.map((r, i) => [r.id, i]));
+      let count = 0;
 
-    for (const item of incomingProfiles) {
-      if (!item || typeof item !== 'object') continue;
-      const { password, changeIpUrl, ...validated } = validateProfile(item);
-      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID();
-      const record = {
-        ...validated,
-        id,
-        createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
-        secret: await encryptOpt(store.crypto, password),
-        rotationSecret: await encryptOpt(store.crypto, changeIpUrl)
-      };
-      if (indexById.has(id)) {
-        nextRows[indexById.get(id)] = record;
-      } else {
-        indexById.set(id, nextRows.length);
-        nextRows.push(record);
+      for (const item of incomingProfiles) {
+        if (!item || typeof item !== 'object') continue;
+        const { password, changeIpUrl, ...validated } = validateProfile(item);
+        const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID();
+        const record = {
+          ...validated,
+          id,
+          createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+          secret: await encryptOpt(store.crypto, password),
+          rotationSecret: await encryptOpt(store.crypto, changeIpUrl)
+        };
+        if (indexById.has(id)) {
+          nextRows[indexById.get(id)] = record;
+        } else {
+          indexById.set(id, nextRows.length);
+          nextRows.push(record);
+        }
+        count++;
       }
-      count++;
-    }
 
-    rows.length = 0;
-    rows.push(...nextRows);
-    return count;
-  });
+      rows.length = 0;
+      rows.push(...nextRows);
+      return count;
+    });
+  }
 
   const liveProfiles = await store.list();
 
   // 2. Restore Automation Configs (preserving exact IDs, order, status, lastResult, priority, passwords, HTML)
+  // When keeping local profiles ('configs' mode), remap connectionPriority & routeProfileId to local profiles by name/scheme!
   const importedConfigsCount = await automationStore.change(async rows => {
     const nextRows = mode === 'replace' ? [] : [...rows];
     const indexById = new Map(nextRows.map((r, i) => [r.id, i]));
     let count = 0;
 
-    for (const item of incomingConfigs) {
-      if (!item || typeof item !== 'object') continue;
+    for (const rawItem of incomingConfigs) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = !importProfiles
+        ? {
+            ...rawItem,
+            connectionPriority: remapPriorityForLiveProfiles(rawItem.connectionPriority, liveProfiles),
+            fallbackEmails: Array.isArray(rawItem.fallbackEmails)
+              ? rawItem.fallbackEmails.map(fb => (fb && typeof fb === 'object'
+                  ? {
+                      ...fb,
+                      connectionPriority: fb.routeMode === 'custom'
+                        ? remapPriorityForLiveProfiles(fb.connectionPriority, liveProfiles)
+                        : []
+                    }
+                  : fb))
+              : rawItem.fallbackEmails
+          }
+        : rawItem;
+
       const validated = validateAutomationConfig(item, liveProfiles);
       const {
         password,
@@ -270,6 +350,13 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
       const firstFallback = storedFallbacks[0] ?? null;
       const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : randomUUID();
       const now = new Date().toISOString();
+      let lastResult = item.lastResult && typeof item.lastResult === 'object' ? { ...item.lastResult } : null;
+      if (!importProfiles && lastResult) {
+        const remappedRoute = resolveRegisteredRoute({ lastResult }, liveProfiles);
+        if (remappedRoute?.matched && remappedRoute.profileId) {
+          lastResult.routeProfileId = remappedRoute.profileId === '__direct__' ? null : remappedRoute.profileId;
+        }
+      }
       const record = {
         ...cleanData,
         secondaryEmail: firstFallback?.email || '',
@@ -277,7 +364,7 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
         fallbackEmails: storedFallbacks,
         parsedHtml: parseRegistrationHtml(cleanData.rawHtml || ''),
         status: validateStatus(item.status, 'not_started'),
-        lastResult: item.lastResult && typeof item.lastResult === 'object' ? { ...item.lastResult } : null,
+        lastResult,
         id,
         createdAt: typeof item.createdAt === 'string' ? item.createdAt : now,
         updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : now,
@@ -298,54 +385,57 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
     return count;
   });
 
-  // 3. Restore SSH Configs & Presets
-  const sshSummary = await sshStore.change(async sshData => {
-    const nextConfigs = mode === 'replace' ? {} : { ...(sshData.configs ?? {}) };
-    let configsCount = 0;
-    for (const [profileId, cfg] of Object.entries(incomingSshConfigs)) {
-      if (!profileId || !cfg || typeof cfg !== 'object') continue;
-      const port = Number(cfg.port);
-      nextConfigs[profileId] = {
-        host: typeof cfg.host === 'string' ? cfg.host.trim() : '',
-        port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 22,
-        username: typeof cfg.username === 'string' && cfg.username.trim() ? cfg.username.trim() : 'root',
-        secret: await encryptOpt(sshStore.crypto, cfg.password),
-        updatedAt: typeof cfg.updatedAt === 'string' ? cfg.updatedAt : new Date().toISOString()
-      };
-      configsCount++;
-    }
-
-    const nextPresets = mode === 'replace' ? [] : [...(sshData.presets ?? [])];
-    const presetIdx = new Map(nextPresets.map((p, i) => [p.id, i]));
-    let presetsCount = 0;
-    for (const preset of incomingSshPresets) {
-      if (!preset || typeof preset !== 'object' || !preset.name || !preset.command) continue;
-      const id = typeof preset.id === 'string' && preset.id.trim() ? preset.id.trim() : randomUUID();
-      const now = new Date().toISOString();
-      const record = {
-        id,
-        name: String(preset.name).trim().slice(0, 80),
-        command: String(preset.command).trim().slice(0, 4000),
-        createdAt: typeof preset.createdAt === 'string' ? preset.createdAt : now,
-        updatedAt: typeof preset.updatedAt === 'string' ? preset.updatedAt : now
-      };
-      if (presetIdx.has(id)) {
-        nextPresets[presetIdx.get(id)] = record;
-      } else {
-        presetIdx.set(id, nextPresets.length);
-        nextPresets.push(record);
+  // 3. Restore SSH Configs & Presets ONLY when scope === 'both'
+  let sshSummary = { sshConfigs: 0, sshPresets: 0 };
+  if (importProfiles) {
+    sshSummary = await sshStore.change(async sshData => {
+      const nextConfigs = mode === 'replace' ? {} : { ...(sshData.configs ?? {}) };
+      let configsCount = 0;
+      for (const [profileId, cfg] of Object.entries(incomingSshConfigs)) {
+        if (!profileId || !cfg || typeof cfg !== 'object') continue;
+        const port = Number(cfg.port);
+        nextConfigs[profileId] = {
+          host: typeof cfg.host === 'string' ? cfg.host.trim() : '',
+          port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 22,
+          username: typeof cfg.username === 'string' && cfg.username.trim() ? cfg.username.trim() : 'root',
+          secret: await encryptOpt(sshStore.crypto, cfg.password),
+          updatedAt: typeof cfg.updatedAt === 'string' ? cfg.updatedAt : new Date().toISOString()
+        };
+        configsCount++;
       }
-      presetsCount++;
-    }
 
-    sshData.configs = nextConfigs;
-    sshData.presets = nextPresets;
-    return { sshConfigs: configsCount, sshPresets: presetsCount };
-  });
+      const nextPresets = mode === 'replace' ? [] : [...(sshData.presets ?? [])];
+      const presetIdx = new Map(nextPresets.map((p, i) => [p.id, i]));
+      let presetsCount = 0;
+      for (const preset of incomingSshPresets) {
+        if (!preset || typeof preset !== 'object' || !preset.name || !preset.command) continue;
+        const id = typeof preset.id === 'string' && preset.id.trim() ? preset.id.trim() : randomUUID();
+        const now = new Date().toISOString();
+        const record = {
+          id,
+          name: String(preset.name).trim().slice(0, 80),
+          command: String(preset.command).trim().slice(0, 4000),
+          createdAt: typeof preset.createdAt === 'string' ? preset.createdAt : now,
+          updatedAt: typeof preset.updatedAt === 'string' ? preset.updatedAt : now
+        };
+        if (presetIdx.has(id)) {
+          nextPresets[presetIdx.get(id)] = record;
+        } else {
+          presetIdx.set(id, nextPresets.length);
+          nextPresets.push(record);
+        }
+        presetsCount++;
+      }
 
-  // 4. Restore AI Settings
+      sshData.configs = nextConfigs;
+      sshData.presets = nextPresets;
+      return { sshConfigs: configsCount, sshPresets: presetsCount };
+    });
+  }
+
+  // 4. Restore AI Settings ONLY when scope === 'both'
   let aiRestored = false;
-  if (incomingAi) {
+  if (importProfiles && incomingAi) {
     const validatedAi = validateAiSettings(incomingAi);
     const shouldApplyAi = mode === 'replace' || Boolean(validatedAi.apiKey || validatedAi.provider !== 'builtin');
     if (shouldApplyAi) {
@@ -363,6 +453,7 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
 
   return {
     mode,
+    scope: effectiveScope,
     profiles: importedProfilesCount,
     automationConfigs: importedConfigsCount,
     sshConfigs: sshSummary.sshConfigs,

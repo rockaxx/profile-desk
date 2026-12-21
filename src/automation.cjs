@@ -1035,6 +1035,163 @@ function findNextRunnableConfig(configs = []) {
   return ordered.find(config => (config.status || 'not_started') === 'not_started') ?? null;
 }
 
+function parseRouteTagString(rawRoute) {
+  const text = String(rawRoute || '').trim();
+  if (!text) return null;
+  // Format produced by formatRouteTag: "Gateway Proxy (SOCKS5 · 1.2.3.4)" or "Direct (Direct)"
+  const match = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(text);
+  const name = (match ? match[1] : text).trim();
+  const detail = match ? match[2].trim() : '';
+  const detailParts = detail.split('·').map(p => p.trim()).filter(Boolean);
+  const schemeRaw = (detailParts[0] || '').toLowerCase();
+  const scheme = ['direct', 'tor', 'socks5', 'http', 'https'].includes(schemeRaw)
+    ? schemeRaw
+    : (/\bdirect\b/i.test(text) ? 'direct' : (/\btor\b/i.test(text) ? 'tor' : ''));
+  const ip = detailParts[1] || '';
+  return { name, scheme, ip };
+}
+
+function resolveRegisteredRoute(config, profiles = []) {
+  const lr = config?.lastResult;
+  if (!lr || typeof lr !== 'object') return null;
+
+  const list = Array.isArray(profiles) ? profiles : [];
+  const parsed = parseRouteTagString(lr.route);
+  const rawName = String(lr.routeName || parsed?.name || '').trim();
+  const rawScheme = String(lr.routeScheme || parsed?.scheme || '').trim().toLowerCase();
+  const rawIp = String(lr.routeIp || parsed?.ip || '').trim();
+  const rawProfileId = typeof lr.routeProfileId === 'string' && lr.routeProfileId.trim() ? lr.routeProfileId.trim() : '';
+
+  if (!rawProfileId && !rawName && !rawScheme) return null;
+
+  // 1. Exact profile ID match
+  if (rawProfileId) {
+    const byId = list.find(p => p.id === rawProfileId);
+    if (byId) {
+      return {
+        profileId: byId.id,
+        name: byId.name,
+        scheme: byId.scheme || rawScheme,
+        ip: rawIp,
+        rawRoute: lr.route || `${byId.name} (${byId.scheme || ''})`,
+        matched: true
+      };
+    }
+  }
+
+  // 2. Exact profile name match (case-insensitive)
+  if (rawName) {
+    const low = rawName.toLowerCase();
+    const byName = list.find(p => String(p.name || '').trim().toLowerCase() === low);
+    if (byName) {
+      return {
+        profileId: byName.id,
+        name: byName.name,
+        scheme: byName.scheme || rawScheme,
+        ip: rawIp,
+        rawRoute: lr.route || byName.name,
+        matched: true
+      };
+    }
+  }
+
+  // 3. Direct scheme match (or synthetic __direct__)
+  if (rawScheme === 'direct' || /^direct$/i.test(rawName)) {
+    const directProfile = list.find(p => p.scheme === 'direct');
+    return {
+      profileId: directProfile ? directProfile.id : '__direct__',
+      name: directProfile ? directProfile.name : (rawName || 'Direct'),
+      scheme: 'direct',
+      ip: rawIp,
+      rawRoute: lr.route || 'Direct',
+      matched: true
+    };
+  }
+
+  // 4. Keyword match for renamed Gateway / VPS / Tor profiles
+  if (rawName) {
+    const low = rawName.toLowerCase();
+    if (low.includes('gateway')) {
+      const gw = list.find(p => p.scheme !== 'direct' && String(p.name || '').toLowerCase().includes('gateway'));
+      if (gw) return { profileId: gw.id, name: gw.name, scheme: gw.scheme, ip: rawIp, rawRoute: lr.route || gw.name, matched: true };
+    }
+    if (low.includes('vps')) {
+      const vps = list.find(p => p.scheme !== 'direct' && String(p.name || '').toLowerCase().includes('vps'));
+      if (vps) return { profileId: vps.id, name: vps.name, scheme: vps.scheme, ip: rawIp, rawRoute: lr.route || vps.name, matched: true };
+    }
+    if (rawScheme === 'tor' || low.includes('tor')) {
+      const tor = list.find(p => p.scheme === 'tor');
+      if (tor) return { profileId: tor.id, name: tor.name, scheme: 'tor', ip: rawIp, rawRoute: lr.route || tor.name, matched: true };
+    }
+  }
+
+  // Fallback: still report the recorded route info even if profile was deleted
+  return {
+    profileId: rawProfileId || (rawScheme === 'direct' ? '__direct__' : ''),
+    name: rawName || (rawScheme ? rawScheme.toUpperCase() : 'Direct'),
+    scheme: rawScheme || '',
+    ip: rawIp,
+    rawRoute: lr.route || rawName,
+    matched: false
+  };
+}
+
+function resolveRegisteredCredentials(config, requestedMode = 'auto') {
+  const fallbacks = Array.isArray(config?.fallbackEmails) ? config.fallbackEmails : [];
+  const usedCredMode = config?.lastResult?.credentialMode
+    || (/secondary credentials/i.test(config?.lastResult?.reason || '') ? 'secondary' : (config?.lastResult ? 'primary' : ''));
+
+  const parseFbIdx = m => {
+    if (m === 'secondary') return 0;
+    if (typeof m === 'string' && m.startsWith('fallback:')) {
+      const n = Number.parseInt(m.slice('fallback:'.length), 10);
+      return Number.isInteger(n) && n >= 0 ? n : -1;
+    }
+    return -1;
+  };
+
+  let mode = requestedMode === 'auto' ? (usedCredMode || 'primary') : String(requestedMode || 'primary');
+  const fbIdx = parseFbIdx(mode);
+  if (fbIdx >= 0) {
+    const fb = fallbacks[fbIdx] ?? (fbIdx === 0
+      ? {
+          email: config?.secondaryEmail || '',
+          username: config?.secondaryUsername || '',
+          password: config?.secondaryPassword || '',
+          hasPassword: Boolean(config?.hasSecondaryPassword || config?.secondaryPassword)
+        }
+      : null);
+    const email = fb?.email || (fbIdx === 0 ? config?.secondaryEmail : '') || config?.primaryEmail || '';
+    const username = fb?.username || config?.secondaryUsername || config?.username || '';
+    const password = fb?.password || config?.password || '';
+    return {
+      mode: fbIdx === 0 ? 'secondary' : `fallback:${fbIdx}`,
+      label: fbIdx === 0 ? 'Secondary' : `Email #${fbIdx + 2}`,
+      email,
+      username,
+      password,
+      hasPassword: Boolean(password || fb?.hasPassword || config?.hasPassword)
+    };
+  }
+
+  mode = 'primary';
+  const email = (usedCredMode === 'primary' && config?.lastResult?.registeredEmail)
+    ? config.lastResult.registeredEmail
+    : (config?.primaryEmail || '');
+  const username = (usedCredMode === 'primary' && config?.lastResult?.registeredUsername)
+    ? config.lastResult.registeredUsername
+    : (config?.username || '');
+  const password = config?.password || '';
+  return {
+    mode,
+    label: 'Primary',
+    email,
+    username,
+    password,
+    hasPassword: Boolean(password || config?.hasPassword)
+  };
+}
+
 class AutomationStore {
   constructor(root, crypto) {
     this.file = path.join(root, 'automation-configs.json');
@@ -1526,5 +1683,7 @@ module.exports = {
   normalizeStoredFallbackEmails,
   validateAutomationConfig,
   findNextRunnableConfig,
+  resolveRegisteredRoute,
+  resolveRegisteredCredentials,
   AutomationStore
 };

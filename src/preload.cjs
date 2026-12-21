@@ -56,6 +56,9 @@ contextBridge.exposeInMainWorld('desk', {
   automationContinue: () => invoke('automation:continue'),
   automationFillBioAi: () => invoke('automation:fill-bio-ai'),
   automationOpenManual: options => invoke('automation:open-manual', options),
+  automationLogin: options => invoke('automation:login', options),
+  automationLoginRefill: options => invoke('automation:login-refill', options),
+  automationLoginClose: options => invoke('automation:login-close', options),
   settingsAiSave: settings => invoke('settings:ai-save', settings),
   settingsAiTest: settings => invoke('settings:ai-test', settings),
   workspaceExportBackup: options => invoke('workspace:export-backup', options),
@@ -65,6 +68,7 @@ contextBridge.exposeInMainWorld('desk', {
   onSshRunData: callback => {ipcRenderer.on('ssh:run-data', (_event, payload) => callback(payload));},
   onSshRunDone: callback => {ipcRenderer.on('ssh:run-done', (_event, payload) => callback(payload));},
   onAndroidSetup: callback => {ipcRenderer.on('android:setup-progress', (_event, snapshot) => callback(snapshot));},
+  onAutomationLoginStatus: callback => {ipcRenderer.on('automation:login-status', (_event, payload) => callback(payload));},
   onChange: callback => {ipcRenderer.on('profiles:changed', () => callback());},
   onQuitBlocked: callback => {ipcRenderer.on('workspace:quit-blocked', (_event, message) => callback(message));}
 });

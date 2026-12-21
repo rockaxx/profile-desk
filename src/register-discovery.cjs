@@ -1183,9 +1183,14 @@ module.exports = {
   DIRECT_REGISTER_PATTERNS,
   AMBIGUOUS_JOIN_PATTERNS,
   LOGIN_ENTRY_PATTERNS,
+  LOGIN_URL_PATTERN,
+  LOGIN_HEADING_OR_SUBMIT_PATTERN,
   EXCLUDED_TRIGGER_PATTERN,
+  isSameSiteHref,
   classifyFormCandidate,
   scoreDiscoveryCandidate,
+  collectClickableCandidates,
+  waitForPageOrDomUpdate,
   inspectPageRegistrationState,
   discoverRegistrationForm
 };
