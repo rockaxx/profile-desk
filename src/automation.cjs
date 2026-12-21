@@ -9,6 +9,7 @@ const MAX_HTML_LENGTH = 2_000_000;
 const MAX_OPTIONS_PER_SELECT = 100;
 const MAX_BULK_IMPORT = 500;
 const AUTOMATION_STATUSES = ['not_started', 'finished', 'waiting_for_verification', 'to_be_approved', 'on_hold', 'rejected_account', 'blocked'];
+const REGISTERED_STATUSES = ['finished', 'waiting_for_verification', 'to_be_approved'];
 const FALLBACK_ROUTE_MODES = ['direct', 'all', 'custom'];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_PATTERN = /^[^\x00-\x1f\x7f]{1,128}$/;
@@ -1002,6 +1003,10 @@ function publicConfig(entry, sequenceNumber = 1) {
   }));
   const firstFallback = storedFallbacks[0] ?? null;
   const hasSecondaryPassword = firstFallback ? Boolean(firstFallback.secret) : Boolean(secondarySecret);
+  const normalizedStatus = AUTOMATION_STATUSES.includes(rest.status) ? rest.status : 'not_started';
+  const registeredAt = typeof rest.registeredAt === 'string' && rest.registeredAt
+    ? rest.registeredAt
+    : (REGISTERED_STATUSES.includes(normalizedStatus) ? (rest.lastResult?.at || rest.updatedAt || null) : null);
   return {
     name: '',
     status: 'not_started',
@@ -1023,7 +1028,8 @@ function publicConfig(entry, sequenceNumber = 1) {
     secondaryEmail: firstFallback ? firstFallback.email : (rest.secondaryEmail || ''),
     secondaryUsername: firstFallback ? firstFallback.username : (rest.secondaryUsername || ''),
     fallbackEmails: publicFallbacks,
-    status: AUTOMATION_STATUSES.includes(rest.status) ? rest.status : 'not_started',
+    status: normalizedStatus,
+    registeredAt,
     sequenceNumber,
     hasPassword: Boolean(secret),
     hasSecondaryPassword
@@ -1318,11 +1324,17 @@ class AutomationStore {
       const secondarySecret = firstFallback?.secret;
       const now = new Date().toISOString();
       const status = input?.status !== undefined ? data.status : (previous?.status ?? 'not_started');
+      const registeredAt = status === 'not_started'
+        ? null
+        : (REGISTERED_STATUSES.includes(status)
+            ? (previous?.registeredAt || previous?.lastResult?.at || now)
+            : (previous?.registeredAt ?? null));
       const record = {
         ...data,
         secondaryEmail: firstFallback?.email || '',
         secondaryUsername: firstFallback?.username || '',
         fallbackEmails: storedFallbacks,
+        registeredAt,
         htmlFetchError: data.rawHtml ? '' : (input?.htmlFetchError !== undefined ? data.htmlFetchError : (previous?.htmlFetchError || '')),
         status,
         customReport: input?.customReport !== undefined ? data.customReport : (previous?.customReport || ''),
@@ -1436,11 +1448,21 @@ class AutomationStore {
       const validated = validateStatus(status);
       const index = rows.findIndex(item => item.id === id);
       if (index === -1) throw Error('Automation config not found.');
+      const now = new Date().toISOString();
+      const prev = rows[index];
+      const nextResult = lastResult !== undefined ? lastResult : prev.lastResult;
+      let registeredAt = prev.registeredAt ?? null;
+      if (validated === 'not_started') {
+        registeredAt = null;
+      } else if (REGISTERED_STATUSES.includes(validated)) {
+        registeredAt = nextResult?.at || prev.registeredAt || prev.lastResult?.at || now;
+      }
       rows[index] = {
-        ...rows[index],
+        ...prev,
         status: validated,
+        registeredAt,
         ...(lastResult !== undefined ? { lastResult } : {}),
-        updatedAt: new Date().toISOString()
+        updatedAt: now
       };
       return publicConfig(rows[index], index + 1);
     });

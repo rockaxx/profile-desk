@@ -357,13 +357,20 @@ async function importWorkspace(rawText, { store, automationStore, sshStore, aiSt
           lastResult.routeProfileId = remappedRoute.profileId === '__direct__' ? null : remappedRoute.profileId;
         }
       }
+      const importedStatus = validateStatus(item.status, 'not_started');
+      const registeredAt = typeof item.registeredAt === 'string' && item.registeredAt
+        ? item.registeredAt
+        : (['finished', 'waiting_for_verification', 'to_be_approved'].includes(importedStatus)
+            ? (lastResult?.at || (typeof item.updatedAt === 'string' ? item.updatedAt : null))
+            : null);
       const record = {
         ...cleanData,
         secondaryEmail: firstFallback?.email || '',
         secondaryUsername: firstFallback?.username || '',
         fallbackEmails: storedFallbacks,
         parsedHtml: parseRegistrationHtml(cleanData.rawHtml || ''),
-        status: validateStatus(item.status, 'not_started'),
+        status: importedStatus,
+        registeredAt,
         lastResult,
         id,
         createdAt: typeof item.createdAt === 'string' ? item.createdAt : now,

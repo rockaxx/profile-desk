@@ -1849,6 +1849,20 @@ function formatDobDisplay(dob) {
   return String(dob.day).padStart(2, '0') + '/' + String(dob.month).padStart(2, '0') + '/' + dob.year;
 }
 
+function formatRegisteredAtDisplay(isoString, includeSeconds = false) {
+  if (!isoString) return '';
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  if (!includeSeconds) return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
+  const sec = String(d.getSeconds()).padStart(2, '0');
+  return `${dd}.${mm}.${yyyy} ${hh}:${min}:${sec}`;
+}
+
 function deriveDisplayTitle(entry) {
   if (entry.name?.trim()) return entry.name.trim();
   const host = (() => {
@@ -3319,6 +3333,14 @@ function buildCollapsedAutomationCard(config) {
   addMeta('user', config.secondaryUsername ? `${config.username} (+1 fallback)` : config.username);
   addMeta('calendar', formatDobDisplay(config.dob));
   addMeta('world', [config.location, config.timezone].filter(Boolean).join(' · '));
+  const regAtIso = config.registeredAt || (['waiting_for_verification', 'to_be_approved', 'finished'].includes(config.status) ? (config.lastResult?.at || config.updatedAt) : '');
+  const regAtText = formatRegisteredAtDisplay(regAtIso, false);
+  if (regAtText) {
+    const regItem = element('span');
+    regItem.title = `Registered: ${formatRegisteredAtDisplay(regAtIso, true)}`;
+    regItem.append(icon('clock'), document.createTextNode(`Reg: ${regAtText}`));
+    meta.append(regItem);
+  }
 
   info.append(titleRow, meta, renderPriorityChain(config.connectionPriority));
   const isEditingReport = automationReportEdits.has(config.id);
@@ -3653,7 +3675,8 @@ function renderAutomation(force = false) {
     const seqText = item.sequenceNumber ? `#${item.sequenceNumber} ${item.sequenceNumber}` : '';
     const statusLabel = AUTOMATION_STATUS_LABELS[item.status] ?? '';
     const fallbackText = (item.fallbackEmails ?? []).map(fb => [fb.email, fb.username].filter(Boolean).join(' ')).join(' ');
-    return [item.name, item.primaryEmail, item.secondaryEmail, fallbackText, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, item.lastResult?.route, item.lastResult?.routeName, priorityNames, seqText, statusLabel]
+    const regAtText = formatRegisteredAtDisplay(item.registeredAt || item.lastResult?.at || '', false);
+    return [item.name, item.primaryEmail, item.secondaryEmail, fallbackText, item.username, item.targetUrl, item.location, item.timezone, item.customReport, item.lastResult?.reason, item.lastResult?.route, item.lastResult?.routeName, regAtText, priorityNames, seqText, statusLabel]
       .some(value => value?.toLowerCase().includes(query));
   };
 
